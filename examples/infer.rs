@@ -5,7 +5,7 @@
 //! difference) and throughput for batch sizes 1, 16 and 64 (first run excluded: warm-up).
 //!
 //! Usage: cargo run --release --features spikes-native --example infer -- <onnx-dir> <out.md>
-//!        [--ep cpu,dml,cuda] [--models sscd_disc_mixup,...] [--images N]
+//!        [--ep cpu,dml,cuda,cuda-fp32] [--models sscd_disc_mixup,...] [--images N]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,9 +33,12 @@ fn session(env: &ort::environment::Environment, model: &Path, ep: &str) -> ort::
             .with_memory_pattern(false)?
             .with_parallel_execution(false)?
             .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])?,
-        "cuda" => {
-            b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?
-        }
+        // `cuda` keeps ONNX Runtime's default (TF32 math on Ampere and newer); `cuda-fp32` turns
+        // TF32 off for full fp32 precision.
+        "cuda" | "cuda-fp32" => b.with_execution_providers([ort::ep::CUDA::default()
+            .with_tf32(ep == "cuda")
+            .build()
+            .error_on_failure()])?,
         other => panic!("unknown EP {other}"),
     };
     b.commit_from_file(model)
