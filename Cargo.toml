@@ -21,9 +21,11 @@ blake3 = { version = "1.8.9", optional = true }
 fast_image_resize = { version = "6.2.0", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"], optional = true }
 imagesize = { version = "0.15.0", optional = true }
+matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true }
 mozjpeg = { version = "0.10.13", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"], optional = true }
 rayon = { version = "1.12.0", optional = true }
+usearch = { version = "2.26.6", optional = true }
 winapi-util = { version = "0.1.11", optional = true }
 windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"], optional = true }
 zune-jpeg = { version = "0.5.15", optional = true }
@@ -31,7 +33,7 @@ zune-jpeg = { version = "0.5.15", optional = true }
 [features]
 spikes = ["dep:blake3", "dep:image", "dep:imagesize", "dep:rayon", "dep:winapi-util"]
 # Native code (mozjpeg = libjpeg-turbo fork, built with cc and NASM), WIC and Win32 I/O: not built in CI.
-spikes-native = ["spikes", "dep:ort", "dep:mozjpeg", "dep:zune-jpeg", "dep:fast_image_resize", "dep:windows"]
+spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:ort", "dep:mozjpeg", "dep:zune-jpeg", "dep:fast_image_resize", "dep:windows"]
 
 [[example]]
 name = "inventory"
@@ -47,6 +49,14 @@ required-features = ["spikes-native"]
 
 [[example]]
 name = "infer"
+required-features = ["spikes-native"]
+
+[[example]]
+name = "knn"
+required-features = ["spikes-native"]
+
+[[example]]
+name = "knn_gpu"
 required-features = ["spikes-native"]
 
 [dev-dependencies]
