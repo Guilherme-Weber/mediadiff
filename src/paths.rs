@@ -17,6 +17,17 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
 
+/// The drive or share part of a path (`f:`, `\\server\share`), as a key; empty when the path
+/// has none. Two volumes cloned from one disk keep the same serial and file ids, so a file key
+/// alone does not tell `D:\x` from `E:\x`: the prefix does.
+#[must_use]
+pub fn volume_prefix(p: &Path) -> String {
+    match p.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => path_key(Path::new(prefix.as_os_str())),
+        _ => String::new(),
+    }
+}
+
 /// Whether `child` is `parent` itself or lies inside it (component-wise, so `C:\fotos2` is not
 /// inside `C:\fotos`).
 #[must_use]
@@ -56,6 +67,17 @@ mod tests {
         assert!(is_within(Path::new(r"F:\a\b"), Path::new(r"f:\a\b\")));
         assert!(!is_within(Path::new(r"F:\a\bc"), Path::new(r"F:\a\b")));
         assert!(!is_within(Path::new(r"F:\a"), Path::new(r"F:\a\b")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_prefixes() {
+        assert_eq!(volume_prefix(Path::new(r"D:\Photos\a.png")), "f:");
+        assert_eq!(
+            volume_prefix(Path::new(r"\\Server\Share\a.png")),
+            r"\\server\share"
+        );
+        assert_eq!(volume_prefix(Path::new(r"relative\a.png")), "");
     }
 
     #[cfg(windows)]

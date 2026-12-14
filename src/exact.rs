@@ -2,14 +2,14 @@
 //! collapsed into one physical file (the same file is never a duplicate of itself).
 //!
 //! Grouping is deterministic and does not depend on the input order: physical files are
-//! identified by their [`FileKey`] when known (by the path otherwise), paths inside a physical
+//! identified by their volume and [`FileKey`] when known (by the path otherwise), paths inside a physical
 //! file and copies inside a group are sorted by path key, and groups are sorted by the space
 //! their extra copies take (then by hash).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use crate::paths::path_key;
+use crate::paths::{path_key, volume_prefix};
 use crate::scan::FileKey;
 
 /// One image as the grouping sees it.
@@ -63,10 +63,11 @@ pub struct Grouping {
 /// A physical file being built: its (path key, path) pairs, size, key and hash.
 type PhysicalEntry = (Vec<(String, PathBuf)>, u64, Option<FileKey>, [u8; 32]);
 
-/// Identity of a physical file: its key, or its path when the key is unknown.
+/// Identity of a physical file: its volume prefix and key (with the hash: two records of one key
+/// that disagree are never merged), or its path when the key is unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Physical {
-    Key(FileKey),
+    Key(String, FileKey, [u8; 32]),
     Path(String),
 }
 
@@ -77,9 +78,10 @@ pub fn group(files: &[HashedFile]) -> Grouping {
     let mut physical: HashMap<Physical, PhysicalEntry> = HashMap::new();
     for f in files {
         let key = path_key(&f.path);
-        let id = f
-            .file_key
-            .map_or_else(|| Physical::Path(key.clone()), Physical::Key);
+        let id = f.file_key.map_or_else(
+            || Physical::Path(key.clone()),
+            |k| Physical::Key(volume_prefix(&f.path), k, f.hash),
+        );
         let entry = physical
             .entry(id)
             .or_insert_with(|| (Vec::new(), f.size, f.file_key, f.hash));
@@ -172,6 +174,34 @@ mod tests {
         assert_eq!(g.groups[0].extra_bytes(), 100);
         assert_eq!(g.hard_links.len(), 2);
         assert_eq!(g.representatives.len(), 3);
+    }
+
+    #[test]
+    fn one_key_with_two_hashes_is_never_merged() {
+        // A stale record for one hard link must not drag its physical file into another group.
+        let files = [
+            f(r"F:\a.png", 1, Some(1)),
+            f(r"F:\link.png", 2, Some(1)),
+            f(r"F:\other.png", 2, Some(9)),
+        ];
+        let g = group(&files);
+        assert_eq!(g.groups.len(), 1);
+        let paths: Vec<&PathBuf> = g.groups[0].copies.iter().map(|c| &c.paths[0]).collect();
+        assert_eq!(
+            paths,
+            [
+                &PathBuf::from(r"F:\link.png"),
+                &PathBuf::from(r"F:\other.png")
+            ]
+        );
+    }
+
+    #[test]
+    fn cloned_volumes_are_not_hard_links() {
+        let files = [f(r"D:\x.png", 1, Some(1)), f(r"E:\x.png", 1, Some(1))];
+        let g = group(&files);
+        assert_eq!(g.groups.len(), 1);
+        assert!(g.hard_links.is_empty());
     }
 
     #[test]

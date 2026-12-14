@@ -2,8 +2,10 @@
 //!
 //! The filesystem is behind [`FsView`], so the
 //! rules are tested on an in-memory tree ([`MemFs`]) without touching a disk. Rules:
-//! - reparse points (junctions, symlinks, mount points) are **never** followed or listed: a
-//!   linked folder would show the same files twice and make a file a "duplicate of itself";
+//! - links (name-surrogate reparse points: junctions, symlinks, mount points) are **never**
+//!   followed or listed: a linked folder would show the same files twice and make a file a
+//!   "duplicate of itself". Other reparse points (files compressed by `compact /EXE`,
+//!   deduplicated files, downloaded cloud files) are plain files and folders;
 //! - folders that are hidden **and** system (`$RECYCLE.BIN`, `System Volume Information`) and
 //!   names starting with `.` are skipped;
 //! - files the cloud has not downloaded (offline / recall on data access) are skipped: reading
@@ -113,7 +115,10 @@ fn std_read_dir(dir: &Path) -> io::Result<Vec<EntryInfo>> {
         let entry = entry?;
         let meta = entry.metadata()?;
         let attributes = attributes_of(&meta);
-        let kind = if meta.file_type().is_symlink() || attributes & ATTR_REPARSE != 0 {
+        // `is_symlink` is true for name-surrogate reparse points only (symlinks, junctions,
+        // mount points), the same rule as `win::list_dir`: compressed (WOF), deduplicated and
+        // cloud files are reparse points too, and they are plain files.
+        let kind = if meta.file_type().is_symlink() {
             EntryKind::Link
         } else if meta.is_dir() {
             EntryKind::Dir
@@ -134,6 +139,17 @@ fn std_read_dir(dir: &Path) -> io::Result<Vec<EntryInfo>> {
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`.
 pub const ATTR_REPARSE: u32 = 0x400;
+
+/// The bit of a reparse tag that marks a name surrogate: the entry stands for another file or
+/// folder (symlink `0xA000000C`, junction and mount point `0xA0000003`). Only those are links;
+/// other reparse points (WOF compression `0x80000017`, dedup, cloud files) are the file itself.
+pub const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// Whether an entry with these attributes and reparse tag is a link that must not be followed.
+#[must_use]
+pub const fn is_link(attributes: u32, reparse_tag: u32) -> bool {
+    attributes & ATTR_REPARSE != 0 && reparse_tag & TAG_NAME_SURROGATE != 0
+}
 
 #[cfg(windows)]
 fn attributes_of(meta: &std::fs::Metadata) -> u32 {
@@ -382,6 +398,11 @@ impl MemFs {
         self.insert(path, EntryKind::Link, 10, ATTR_REPARSE);
     }
 
+    /// A folder that is a reparse point but not a link (a cloud or deduplicated folder).
+    pub fn add_reparse_dir(&mut self, path: &Path) {
+        self.insert(path, EntryKind::Dir, 0, ATTR_DIRECTORY | ATTR_REPARSE);
+    }
+
     pub fn set_error(&mut self, dir: &Path, err: &str) {
         self.errors.insert(path_key(dir), err.to_owned());
     }
@@ -409,6 +430,14 @@ impl MemFs {
                     e.mtime = mtime;
                 }
             }
+        }
+    }
+
+    /// Changes what the listing says about a file (not its contents).
+    pub fn set_listing(&mut self, path: &Path, size: u64, mtime: i64) {
+        if let Some(e) = self.entries.get_mut(&path_key(path)) {
+            e.size = size;
+            e.mtime = mtime;
         }
     }
 
@@ -553,6 +582,18 @@ mod tests {
             }]
         );
         assert_eq!(out.counts.links, 1);
+    }
+
+    #[test]
+    fn reparse_points_that_are_not_links_are_walked() {
+        let mut fs = MemFs::default();
+        fs.add_reparse_dir(&p(r"F:\lib\cloud"));
+        fs.add_file(&p(r"F:\lib\cloud\a.jpg"), 5);
+        let out = scan(&fs, &[p(r"F:\lib")], ScanOptions::default());
+        assert_eq!(names(&out), [r"F:\lib\cloud\a.jpg"]);
+        assert!(is_link(ATTR_REPARSE, 0xA000_0003));
+        assert!(!is_link(ATTR_REPARSE, 0x8000_0017));
+        assert!(!is_link(0, 0xA000_0003));
     }
 
     #[test]
