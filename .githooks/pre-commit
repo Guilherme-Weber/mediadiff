@@ -1,0 +1,17 @@
+#!/bin/sh
+# Rejects a commit whose staged text files hold control characters (other than tab and line
+# ends): that is what a backslash becomes when an edit goes through a shell or a string escape
+# (`C:\temp` -> TAB). CI runs the same check (ci.yml), for clones without the hook.
+# Enable once per clone: git config core.hooksPath .githooks
+# -z keeps names with accents or spaces intact (without it git quotes and escapes them, `git show`
+# fails and the file passes unchecked).
+bad=$(git diff --cached --name-only -z --diff-filter=ACM -- \
+    '*.rs' '*.md' '*.ps1' '*.toml' '*.json' '*.yml' '*.txt' '*.slint' '*.py' '*.csv' |
+  while IFS= read -r -d '' f; do
+    git show ":$f" | grep -nP '[\x00-\x08\x0b\x0c\x0e-\x1f]' | sed "s|^|$f:|"
+  done)
+if [ -n "$bad" ]; then
+  echo "Control characters in staged files (a broken backslash?):" >&2
+  echo "$bad" | cat -A | cut -c1-160 >&2
+  exit 1
+fi

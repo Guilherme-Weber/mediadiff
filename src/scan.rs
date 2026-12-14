@@ -1,0 +1,527 @@
+//! Recursive enumeration of the folders the user picked.
+//!
+//! The filesystem is behind [`FsView`], so the
+//! rules are tested on an in-memory tree ([`MemFs`]) without touching a disk. Rules:
+//! - reparse points (junctions, symlinks, mount points) are **never** followed or listed: a
+//!   linked folder would show the same files twice and make a file a "duplicate of itself";
+//! - folders that are hidden **and** system (`$RECYCLE.BIN`, `System Volume Information`) and
+//!   names starting with `.` are skipped;
+//! - files the cloud has not downloaded (offline / recall on data access) are skipped: reading
+//!   them would download the whole library;
+//! - excluded folders (and everything under them) are skipped;
+//! - size and date come from the directory listing itself, with no extra I/O per file;
+//! - the order is deterministic (children sorted by name), and a path reached twice (a root
+//!   inside another root) is listed once.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use crate::paths::{is_within, path_key};
+
+/// `FILE_ATTRIBUTE_HIDDEN`.
+pub const ATTR_HIDDEN: u32 = 0x2;
+/// `FILE_ATTRIBUTE_SYSTEM`.
+pub const ATTR_SYSTEM: u32 = 0x4;
+/// `FILE_ATTRIBUTE_OFFLINE`.
+pub const ATTR_OFFLINE: u32 = 0x1000;
+/// `FILE_ATTRIBUTE_RECALL_ON_OPEN`.
+pub const ATTR_RECALL_ON_OPEN: u32 = 0x4_0000;
+/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`.
+pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+
+/// What a directory entry is, without following it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    /// A reparse point of any kind (symlink, junction, mount point): never followed.
+    Link,
+}
+
+/// One entry of a directory listing.
+#[derive(Debug, Clone)]
+pub struct EntryInfo {
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// Windows file attributes (`FILE_ATTRIBUTE_*`); 0 elsewhere.
+    pub attributes: u32,
+}
+
+/// The filesystem as the scan sees it.
+pub trait FsView {
+    /// The entries of `dir`, in any order.
+    ///
+    /// # Errors
+    /// When the folder cannot be listed.
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<EntryInfo>>;
+}
+
+/// The real filesystem. On Windows the listing (`FindNextFileW`) already carries size, date and
+/// attributes, so no file is opened.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealFs;
+
+impl FsView for RealFs {
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<EntryInfo>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            let attributes = attributes_of(&meta);
+            let kind = if meta.file_type().is_symlink() || attributes & ATTR_REPARSE != 0 {
+                EntryKind::Link
+            } else if meta.is_dir() {
+                EntryKind::Dir
+            } else {
+                EntryKind::File
+            };
+            out.push(EntryInfo {
+                path: entry.path(),
+                kind,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+                attributes,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const ATTR_REPARSE: u32 = 0x400;
+
+#[cfg(windows)]
+fn attributes_of(meta: &std::fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes()
+}
+
+#[cfg(not(windows))]
+fn attributes_of(_meta: &std::fs::Metadata) -> u32 {
+    0
+}
+
+/// Why a folder or file was left out (only folders and errors are recorded one by one; skipped
+/// files are counted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Junction, symlink or mount point: never followed.
+    ReparsePoint,
+    /// Hidden and system (`$RECYCLE.BIN`, `System Volume Information`).
+    SystemFolder,
+    /// Name starts with `.`.
+    DotName,
+    /// Inside an excluded folder.
+    Excluded,
+    /// The folder could not be listed.
+    Unreadable(String),
+}
+
+/// A folder (or a root) left out of the scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub reason: SkipReason,
+}
+
+/// A file found by the scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// Counts of files left out without a record each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkipCounts {
+    pub empty: u64,
+    pub links: u64,
+    pub dot_names: u64,
+    pub cloud_placeholders: u64,
+}
+
+/// What [`scan`] found.
+#[derive(Debug, Default)]
+pub struct ScanOutcome {
+    pub files: Vec<FoundFile>,
+    pub skipped: Vec<Skipped>,
+    pub counts: SkipCounts,
+    pub folders: u64,
+    pub cancelled: bool,
+}
+
+/// Options of a scan.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ScanOptions<'a> {
+    pub exclude: &'a [PathBuf],
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Lists every file under `roots`, following the rules in the module docs. The roots themselves
+/// are walked as given (the user picked them), even if one is a link.
+pub fn scan(fs: &impl FsView, roots: &[PathBuf], opts: ScanOptions<'_>) -> ScanOutcome {
+    let mut out = ScanOutcome::default();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let excluded = |p: &Path| opts.exclude.iter().any(|e| is_within(p, e));
+
+    for root in roots {
+        if excluded(root) {
+            out.skipped.push(Skipped {
+                path: root.clone(),
+                reason: SkipReason::Excluded,
+            });
+            continue;
+        }
+        // Depth-first, children in reverse-sorted order on the stack so they pop sorted.
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                out.cancelled = true;
+                return out;
+            }
+            if !seen_dirs.insert(path_key(&dir)) {
+                continue;
+            }
+            let mut entries = match fs.read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    out.skipped.push(Skipped {
+                        path: dir,
+                        reason: SkipReason::Unreadable(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            out.folders += 1;
+            entries.sort_by_cached_key(|e| path_key(&e.path));
+            let mut subdirs = Vec::new();
+            for e in entries {
+                let dot = e
+                    .path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                match e.kind {
+                    EntryKind::Link => {
+                        if e.attributes & ATTR_DIRECTORY != 0 {
+                            out.skipped.push(Skipped {
+                                path: e.path,
+                                reason: SkipReason::ReparsePoint,
+                            });
+                        } else {
+                            out.counts.links += 1;
+                        }
+                    }
+                    EntryKind::Dir => {
+                        let reason = if dot {
+                            Some(SkipReason::DotName)
+                        } else if e.attributes & (ATTR_HIDDEN | ATTR_SYSTEM)
+                            == ATTR_HIDDEN | ATTR_SYSTEM
+                        {
+                            Some(SkipReason::SystemFolder)
+                        } else if excluded(&e.path) {
+                            Some(SkipReason::Excluded)
+                        } else {
+                            None
+                        };
+                        match reason {
+                            Some(reason) => out.skipped.push(Skipped {
+                                path: e.path,
+                                reason,
+                            }),
+                            None => subdirs.push(e.path),
+                        }
+                    }
+                    EntryKind::File => {
+                        if dot {
+                            out.counts.dot_names += 1;
+                        } else if e.attributes
+                            & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS)
+                            != 0
+                        {
+                            out.counts.cloud_placeholders += 1;
+                        } else if e.size == 0 {
+                            out.counts.empty += 1;
+                        } else if seen_files.insert(path_key(&e.path)) {
+                            out.files.push(FoundFile {
+                                path: e.path,
+                                size: e.size,
+                                modified: e.modified,
+                            });
+                        }
+                    }
+                }
+            }
+            stack.extend(subdirs.into_iter().rev());
+        }
+    }
+    out
+}
+
+/// `FILE_ATTRIBUTE_DIRECTORY`.
+pub const ATTR_DIRECTORY: u32 = 0x10;
+
+/// In-memory filesystem for tests (and, later, fuzzing).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct MemFs {
+    entries: std::collections::BTreeMap<String, EntryInfo>,
+    errors: std::collections::HashMap<String, String>,
+}
+
+#[cfg(test)]
+impl MemFs {
+    fn insert(&mut self, path: &Path, kind: EntryKind, size: u64, attributes: u32) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !self.entries.contains_key(&path_key(parent))
+        {
+            self.add_dir(parent);
+        }
+        self.entries.insert(
+            path_key(path),
+            EntryInfo {
+                path: path.to_path_buf(),
+                kind,
+                size,
+                modified: None,
+                attributes,
+            },
+        );
+    }
+
+    pub fn add_dir(&mut self, path: &Path) {
+        self.insert(path, EntryKind::Dir, 0, ATTR_DIRECTORY);
+    }
+
+    pub fn add_dir_with(&mut self, path: &Path, attributes: u32) {
+        self.insert(path, EntryKind::Dir, 0, ATTR_DIRECTORY | attributes);
+    }
+
+    pub fn add_file(&mut self, path: &Path, size: u64) {
+        self.insert(path, EntryKind::File, size, 0);
+    }
+
+    pub fn add_file_with(&mut self, path: &Path, size: u64, attributes: u32) {
+        self.insert(path, EntryKind::File, size, attributes);
+    }
+
+    pub fn add_link_dir(&mut self, path: &Path) {
+        self.insert(path, EntryKind::Link, 0, ATTR_DIRECTORY | ATTR_REPARSE);
+    }
+
+    pub fn add_link_file(&mut self, path: &Path) {
+        self.insert(path, EntryKind::Link, 10, ATTR_REPARSE);
+    }
+
+    pub fn set_error(&mut self, dir: &Path, err: &str) {
+        self.errors.insert(path_key(dir), err.to_owned());
+    }
+}
+
+#[cfg(test)]
+impl FsView for MemFs {
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<EntryInfo>> {
+        let key = path_key(dir);
+        if let Some(err) = self.errors.get(&key) {
+            return Err(io::Error::other(err.clone()));
+        }
+        match self.entries.get(&key) {
+            Some(e) if e.kind == EntryKind::Dir || e.kind == EntryKind::Link => {}
+            Some(_) => return Err(io::Error::other("not a directory")),
+            None => return Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
+        }
+        Ok(self
+            .entries
+            .values()
+            .filter(|e| e.path.parent().is_some_and(|p| path_key(p) == key))
+            .cloned()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    fn names(out: &ScanOutcome) -> Vec<String> {
+        out.files
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn walks_recursively_in_sorted_order() {
+        let mut fs = MemFs::default();
+        fs.add_file(&p(r"F:\lib\b.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\A\z.png"), 5);
+        fs.add_file(&p(r"F:\lib\a.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\A\B\c.gif"), 5);
+        let out = scan(&fs, &[p(r"F:\lib")], ScanOptions::default());
+        assert_eq!(
+            names(&out),
+            [
+                r"F:\lib\a.jpg",
+                r"F:\lib\b.jpg",
+                r"F:\lib\A\z.png",
+                r"F:\lib\A\B\c.gif"
+            ]
+        );
+        assert_eq!(out.folders, 3);
+        assert!(out.skipped.is_empty());
+    }
+
+    #[test]
+    fn never_follows_reparse_points() {
+        let mut fs = MemFs::default();
+        fs.add_file(&p(r"F:\lib\a.jpg"), 5);
+        fs.add_link_dir(&p(r"F:\lib\junction"));
+        fs.add_file(&p(r"F:\lib\junction\a.jpg"), 5);
+        fs.add_link_file(&p(r"F:\lib\link.jpg"));
+        let out = scan(&fs, &[p(r"F:\lib")], ScanOptions::default());
+        assert_eq!(names(&out), [r"F:\lib\a.jpg"]);
+        assert_eq!(
+            out.skipped,
+            [Skipped {
+                path: p(r"F:\lib\junction"),
+                reason: SkipReason::ReparsePoint
+            }]
+        );
+        assert_eq!(out.counts.links, 1);
+    }
+
+    #[test]
+    fn skips_system_dot_excluded_cloud_and_empty() {
+        let mut fs = MemFs::default();
+        fs.add_dir_with(&p(r"F:\lib\$RECYCLE.BIN"), ATTR_HIDDEN | ATTR_SYSTEM);
+        fs.add_file(&p(r"F:\lib\$RECYCLE.BIN\x.jpg"), 5);
+        // Hidden only (not system) is the user's own folder: walked.
+        fs.add_dir_with(&p(r"F:\lib\hidden"), ATTR_HIDDEN);
+        fs.add_file(&p(r"F:\lib\hidden\h.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\.thumbs\t.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\.x.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\skip\s.jpg"), 5);
+        fs.add_file_with(&p(r"F:\lib\cloud.jpg"), 5, ATTR_RECALL_ON_DATA_ACCESS);
+        fs.add_file(&p(r"F:\lib\empty.jpg"), 0);
+        let exclude = [p(r"f:/LIB/skip/")];
+        let out = scan(
+            &fs,
+            &[p(r"F:\lib")],
+            ScanOptions {
+                exclude: &exclude,
+                cancel: None,
+            },
+        );
+        assert_eq!(names(&out), [r"F:\lib\hidden\h.jpg"]);
+        let reasons: Vec<_> = out.skipped.iter().map(|s| s.reason.clone()).collect();
+        assert_eq!(
+            reasons,
+            [
+                SkipReason::SystemFolder,
+                SkipReason::DotName,
+                SkipReason::Excluded
+            ]
+        );
+        assert_eq!(
+            out.counts,
+            SkipCounts {
+                empty: 1,
+                links: 0,
+                dot_names: 1,
+                cloud_placeholders: 1
+            }
+        );
+    }
+
+    #[test]
+    fn nested_roots_list_each_file_once() {
+        let mut fs = MemFs::default();
+        fs.add_file(&p(r"F:\lib\a.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\sub\b.jpg"), 5);
+        let out = scan(
+            &fs,
+            &[p(r"F:\lib\sub"), p(r"F:\LIB")],
+            ScanOptions::default(),
+        );
+        assert_eq!(names(&out), [r"F:\lib\sub\b.jpg", r"F:\lib\a.jpg"]);
+    }
+
+    #[test]
+    fn unreadable_folder_is_recorded_and_the_rest_continues() {
+        let mut fs = MemFs::default();
+        fs.add_file(&p(r"F:\lib\locked\a.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\ok\b.jpg"), 5);
+        fs.set_error(&p(r"F:\lib\locked"), "access denied");
+        let out = scan(&fs, &[p(r"F:\lib")], ScanOptions::default());
+        assert_eq!(names(&out), [r"F:\lib\ok\b.jpg"]);
+        assert_eq!(
+            out.skipped[0].reason,
+            SkipReason::Unreadable("access denied".into())
+        );
+    }
+
+    #[test]
+    fn excluded_root_and_cancel() {
+        let mut fs = MemFs::default();
+        fs.add_file(&p(r"F:\lib\a.jpg"), 5);
+        let exclude = [p(r"F:\")];
+        let out = scan(
+            &fs,
+            &[p(r"F:\lib")],
+            ScanOptions {
+                exclude: &exclude,
+                cancel: None,
+            },
+        );
+        assert!(out.files.is_empty());
+        assert_eq!(out.skipped[0].reason, SkipReason::Excluded);
+
+        let cancel = AtomicBool::new(true);
+        let out = scan(
+            &fs,
+            &[p(r"F:\lib")],
+            ScanOptions {
+                exclude: &[],
+                cancel: Some(&cancel),
+            },
+        );
+        assert!(out.cancelled && out.files.is_empty());
+    }
+
+    #[test]
+    fn real_fs_lists_a_temp_tree() {
+        let dir = std::env::temp_dir().join(format!("mediadiff-scan-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for (name, body) in [("a.jpg", &b"x"[..]), ("sub/b.png", b"yy"), ("e.gif", b"")] {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join(name))
+                .unwrap();
+            f.write_all(body).unwrap();
+        }
+        let out = scan(&RealFs, std::slice::from_ref(&dir), ScanOptions::default());
+        let sizes: Vec<u64> = out.files.iter().map(|f| f.size).collect();
+        assert_eq!(sizes, [1, 2]);
+        assert_eq!(out.counts.empty, 1);
+        assert!(out.files.iter().all(|f| f.modified.is_some()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "removes the test's own temp folder"
+        )]
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

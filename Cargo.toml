@@ -1,0 +1,74 @@
+[package]
+name = "mediadiff"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/Guilherme-Weber/mediadiff"
+description = "Finds duplicate images (same picture in another format, compression or size) with few false positives"
+publish = false
+
+# All unit tests live in the lib; the binary stays a thin shell over it.
+[[bin]]
+name = "mediadiff"
+path = "src/main.rs"
+test = false
+
+# The library has no dependencies yet. Everything below is optional and only used by the
+# Stage 0 spikes in examples/ (feature `spikes`), so the base build and CI stay lean.
+[dependencies]
+blake3 = { version = "1.8.9", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"], optional = true }
+imagesize = { version = "0.15.0", optional = true }
+rayon = { version = "1.12.0", optional = true }
+winapi-util = { version = "0.1.11", optional = true }
+
+[features]
+spikes = ["dep:blake3", "dep:image", "dep:imagesize", "dep:rayon", "dep:winapi-util"]
+
+[[example]]
+name = "inventory"
+required-features = ["spikes"]
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# Lint policy (cargo clippy --all-targets --locked -- -D warnings).
+[lints.rust]
+unsafe_code = "deny"
+
+# The optional dependencies serve only the examples (feature `spikes`), which this lint does not
+# see. Turn it back to "warn" when the spike dependencies leave (end of Stage 0).
+[lints.cargo]
+unused_dependencies = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+assigning_clones = "warn"
+cast_lossless = "warn"
+if_not_else = "warn"
+ignore_without_reason = "warn"
+large_enum_variant = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+single_match_else = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+# Unwind (not abort): one bad file is caught per unit of work (catch_unwind) instead of
+# ending a scan of a million images.
+panic = "unwind"
+strip = true
+debug = "line-tables-only"
+
+# Spikes (examples/) are optimized even in dev builds: their numbers are measurements.
+[profile.dev.package."*"]
+opt-level = 3
+

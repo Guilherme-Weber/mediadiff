@@ -1,0 +1,22 @@
+# Architecture rules checked by clippy. The `reason` shows in the lint message, where the rule is
+# broken. Authorized call sites carry `#[expect(clippy::disallowed_methods, reason = "...")]`: if
+# the call moves away, the unfulfilled `expect` becomes a warning too (an error with -D warnings).
+
+disallowed-methods = [
+    # The user's library is never destroyed: the only way out for a file is the Recycle Bin or a
+    # move, both through the safe action executor (manifest per batch, undo, one copy survives).
+    { path = "std::fs::remove_file", reason = "never delete the user's files: send to the Recycle Bin or move through the action executor" },
+    { path = "std::fs::remove_dir", reason = "never delete the user's folders: only the action executor may tidy up its own empty folders" },
+    { path = "std::fs::remove_dir_all", reason = "never delete the user's folders" },
+    { path = "std::fs::rename", reason = "moves go through the action executor (create_new at the target, manifest, undo)" },
+
+    # Writing never overwrites: File::create and fs::write truncate an existing file.
+    { path = "std::fs::File::create", reason = "truncates an existing file: use OpenOptions::new().write(true).create_new(true)" },
+    { path = "std::fs::write", reason = "truncates an existing file: use OpenOptions::create_new or an atomic write helper" },
+
+    # Existence checks that swallow I/O errors (an offline share reads as \"not there\").
+    { path = "std::path::Path::exists", reason = "hides I/O errors: use Path::try_exists" },
+
+    # Shutdown: exit() skips the Drops (cache flush, manifest).
+    { path = "std::process::exit", reason = "skips Drops (cache, manifest): return an ExitCode from main" },
+]
