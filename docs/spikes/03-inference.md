@@ -1,7 +1,7 @@
 # Spike c: embedding inference on the RTX 5070 Ti
 
-Date: 2026-12-14. Status: **SSCD, DINOv2, neighbor search and the real pipeline measured;
-Windows ML and letterbox vs squash pending** (next session). Export: `scripts/export-models.py`. Example: `examples/infer.rs` (feature
+Date: 2026-12-14. Status: **done**: SSCD, DINOv2, neighbor search, the real pipeline, Windows
+ML, letterbox vs squash and CUDA (neighbor search, DINOv2, TF32) measured. Export: `scripts/export-models.py`. Example: `examples/infer.rs` (feature
 `spikes-native`). Raw output: `bench/infer-sscd.md` (out of git).
 
 ## Setup
@@ -58,9 +58,9 @@ abs difference 7.1e-5 (S) and 3.0e-5 (B). ONNX files 88.4 MB (S) and 346.5 MB (B
 1. **DirectML is the default** (plan v2 candidate confirmed): ~600 images/s, exact parity,
    about 20 MB of DLLs (`DirectML.dll`), any DX12 GPU. That is twice the CPU decoding rate of
    spike b, so the GPU is not the bottleneck.
-2. **CUDA: measured, not adopted.** At most 1.2x DirectML here, for 1.6 GB of CUDA/cuDNN DLLs
-   that must match the ONNX Runtime build (CUDA 13 for ORT 1.31). Reopen only if a heavier model
-   (DINOv2 ViT-B) leaves DirectML below the decoding rate.
+2. **CUDA for the embeddings: no gain worth a backend** (see "CUDA, second look" below for the
+   decision on the neighbor search). The first look measured SSCD only (at most 1.2x
+   DirectML); package size is no longer a reason to refuse it (the user accepts 1.6 GB).
 3. **CPU fallback is viable but slow:** 35 images/s, about 8 hours for 1 million images. It
    stays as the path for machines without a DX12 GPU.
 4. **Build: the prebuilt ONNX Runtime links the dynamic C runtime** (`/MD`), which conflicts
@@ -184,9 +184,92 @@ Findings:
     bursts, same scene) is decided by spike d on labeled pairs; if it does, ViT-S is the
     default and ViT-B only if it is clearly better there.
 
-## Pending (next session)
+## Windows ML (TensorRT-RTX) vs DirectML
 
-- Windows ML (Windows App SDK; TensorRT-RTX EP for NVIDIA) vs plain DirectML.
-- Letterbox vs squash on extreme aspect ratios (9:20 phone captures, panoramas).
-- Spike d turns the cosine bands above into labeled pairs (true green / yellow / different)
-  and measures the layered checks on them.
+Script: `scripts/winml-bench.py` (separate venv in `<work-dir>\winml`:
+`onnxruntime-windowsml` 1.30.1 = ONNX Runtime 1.30.1, `wasdk` Windows ML 2.3.0 projection; the
+`[all]` extra pins an ORT build with no Python 3.14 wheel, so it was installed without it). Windows
+ML's `ExecutionProviderCatalog` offered two certified EPs on this machine and downloaded them from
+Microsoft as app packages: **NVIDIA TensorRT-RTX** (`Microsoft.WinML.NVIDIA.TRT-RTX.EP.Framework.2`
+2.50.53, 280 MB under `WindowsApps`) and **WebGPU** (0.6.0). DirectML ships inside the runtime.
+Raw: `bench/winml/results.md`, `bench/winml/knn.txt`. Idle machine; Python feeding the inputs.
+
+| Model | EP | session s | parity cos min | max abs diff | batch 1 img/s | batch 16 | batch 64 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SSCD | DirectML | 0.4 | 1.000000 | 4.4e-7 | 351 | 394 | 782 |
+| SSCD | TensorRT-RTX | 1.1 | 0.999976 | 1.1e-3 | 719 | 1766 | **1780** |
+| SSCD | WebGPU | 0.3 | 1.000000 | 5.1e-7 | 165 | 442 | 395 |
+| DINOv2 ViT-S | DirectML | 0.5 | 1.000000 | 8.7e-5 | 163 | 294 | 599 |
+| DINOv2 ViT-S | TensorRT-RTX | 3.3 | 0.999997 | 1.8e-2 | 710 | 1776 | **1609** |
+| DINOv2 ViT-S | WebGPU | 0.4 | 1.000000 | 1.4e-4 | 110 | 448 | 518 |
+| DINOv2 ViT-B | DirectML | 0.8 | 1.000000 | 2.3e-5 | 114 | 194 | 280 |
+| DINOv2 ViT-B | TensorRT-RTX | 4.1 | 0.999998 | 1.3e-2 | 392 | 598 | **584** |
+| DINOv2 ViT-B | WebGPU | 0.7 | 1.000000 | 2.6e-5 | 97 | 177 | 156 |
+| top-k graph (250k chunk) | DirectML | 0.8 | | | | | 5,441 queries/s (1M self-join ~735 s) |
+| top-k graph (250k chunk) | TensorRT-RTX | | | | | | **fails**: Myelin has no kernel for the fused Cast + TopK over 250,000 columns |
+
+Findings:
+
+13. **TensorRT-RTX is 2.1-2.7x DirectML on the models**, with no CUDA DLLs to ship (Windows
+    downloads and updates the EP), but it is not bit-exact (TF32/FP16 math: cosine 0.99998), it
+    needs the Windows App SDK runtime and a Store download on first use, and **it cannot run the
+    exact top-k graph**. Inference is not the bottleneck (DirectML already does 600-950 SSCD/s
+    against the HDD's 161), so **Windows ML: measured, not adopted for v1**. Worth a second look
+    if a heavier model enters (none does: spike d leaves DINOv2 out).
+14. WebGPU: slower than DirectML everywhere; not adopted.
+
+## Letterbox vs squash
+
+Measured in spike d on the labeled corpus (`docs/spikes/04-corpus.md`), where the embedding
+works: proposing candidates. SSCD >= 0.8 finds 100% of the extreme aspect ratio greens with
+letterbox (padded with the ImageNet mean) against 91.3% with squash; the green AUC on those pairs
+goes from 0.79 to 0.87 (SSCD) and 0.76 to 0.85 (DINOv2 ViT-B); yellow vs different is unchanged
+(AUC 0.961 vs 0.960). **Decision: letterbox.** It costs nothing at inference.
+
+## CUDA, second look: neighbor search, DINOv2, TF32
+
+The first look measured CUDA on SSCD only. Same examples (`examples/infer.rs` now takes
+`--ep cuda` with ONNX Runtime's default TF32 math and `--ep cuda-fp32` with TF32 off;
+`examples/knn_gpu.rs` unchanged), same CUDA 13 + cuDNN 9 DLLs from `<work-dir>\venv`,
+idle machine. Raw: `bench/cuda/infer.md`, `bench/cuda/run-final.log`.
+
+| Model (batch 64) | DirectML | CUDA, TF32 on | CUDA, TF32 off | parity TF32 on (cos min / max diff) | TF32 off |
+| --- | ---: | ---: | ---: | --- | --- |
+| SSCD | 634 | 706 | 540 | 0.999953 / 1.3e-3 | 1.000000 / 5.2e-7 |
+| DINOv2 ViT-S | 556 | **1,166** | 882 | 0.999998 / 1.5e-2 | 1.000000 / 9.0e-5 |
+| DINOv2 ViT-B | 266 | **428** | 348 | 0.999999 / 6.5e-3 | 1.000000 / 3.2e-5 |
+
+| Exact top-10, 1M x 1M, f16 | DirectML | CUDA |
+| --- | ---: | ---: |
+| batch 256 | (1,240-1,300 queries/s) | **19,773 queries/s: full self-join ~51 s** |
+| batch 512 | 1,308 queries/s: full self-join **~764 s** | 17,232 queries/s: ~58 s |
+| incremental: 8,192 new vs the 1M base | 6.3 s | **0.4 s** |
+| agreement with exact f32 top-10 | 0.9885 | 0.9935 |
+
+TF32 does not touch the top-k graphs (their MatMul is f16).
+
+Findings:
+
+15. **CUDA wins the neighbor search by 15x** (51 s against 764 s for the full self-join; 0.4 s
+    against 6.3 s for 8,192 new images): DirectML's `TopK` over 250,000 columns is the cost, and
+    CUDA's kernel does not have that problem.
+16. **On the models CUDA gains only where the model is heavy**: ViT-B 1.6x and ViT-S 2.1x with
+    TF32 on (bit-inexact), 1.3x and 1.6x with TF32 off; SSCD with TF32 off is slower than
+    DirectML. The models that v1 runs (SSCD only, spike d) gain nothing that matters: the HDD
+    (161 images/s) is the bottleneck by 4x.
+17. **Decision, by total scan time** (size and distribution are no longer reasons to refuse).
+    First scan of `D:\Photos`: about 80 minutes of HDD reading, plus the self-join: 12.7 minutes on
+    DirectML against under 1 minute on CUDA, so **CUDA saves about 12 minutes of a ~93 minute
+    first scan (13%)**. Incremental scans: the read of the new files dominates; the top-k is
+    seconds either way. Against that, costs that stay:
+    - versions pinned to each other (ONNX Runtime <-> CUDA <-> cuDNN <-> driver), with an audit
+      at every update;
+    - NVIDIA only: two backends to maintain and test;
+    - TF32 is not bit-identical: if CUDA ever runs the embeddings, the cache must record which
+      backend made each vector (and TF32 stays off for them, fp32 parity).
+    **Proposal: CUDA as an optional backend for the neighbor search only, used automatically when
+    an NVIDIA GPU and the pinned CUDA runtime are present, with DirectML as the fallback** (and
+    the reference: the f16 top-k results are re-scored in f32 on the CPU either way, so both
+    backends give the same candidate cosines). Embeddings stay on DirectML. Before Stage 3 builds
+    it, try the cheaper alternative of finding 7 (a custom partial top-k or a fused MatMul +
+    threshold on DirectML): if that brings DirectML near CUDA, the second backend is not needed.
