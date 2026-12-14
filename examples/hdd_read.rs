@@ -97,21 +97,50 @@ fn main() -> std::io::Result<()> {
         });
     }
 
-    let variants: Vec<(Order, usize)> = vec![
-        (Order::Listing, 1),
-        (Order::Listing, 2),
-        (Order::Listing, 4),
-        (Order::Listing, 8),
-        (Order::FileId, 1),
-        (Order::FileId, 4),
-        (Order::Lcn, 1),
-        (Order::Lcn, 4),
-        (Order::Random, 1),
-        (Order::Random, 4),
-    ];
+    // `--variants Listing:8,FileId:16,...` replaces the default set.
+    let parse_order = |o: &str| match o {
+        "Listing" => Order::Listing,
+        "FileId" => Order::FileId,
+        "Lcn" => Order::Lcn,
+        _ => Order::Random,
+    };
+    let variants: Vec<(Order, usize)> = args
+        .iter()
+        .position(|a| a == "--variants")
+        .and_then(|i| args.get(i + 1))
+        .map_or_else(
+            || {
+                vec![
+                    (Order::Listing, 1),
+                    (Order::Listing, 2),
+                    (Order::Listing, 4),
+                    (Order::Listing, 8),
+                    (Order::FileId, 1),
+                    (Order::FileId, 4),
+                    (Order::Lcn, 1),
+                    (Order::Lcn, 4),
+                    (Order::Random, 1),
+                    (Order::Random, 4),
+                ]
+            },
+            |v| {
+                v.split(',')
+                    .map(|p| {
+                        let (o, t) = p.split_once(':').expect("Order:threads");
+                        (parse_order(o), t.parse().expect("threads"))
+                    })
+                    .collect()
+            },
+        );
 
     // Deal shuffled folders round-robin until every variant has enough files.
-    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    // `--seed` deals other folders (a second round never rereads the first one's files).
+    let mut rng = args
+        .iter()
+        .position(|a| a == "--seed")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x2545_F491_4F6C_DD1Du64);
     let mut shuffled = folder_order.clone();
     shuffle(&mut shuffled, &mut rng);
     let mut sets: Vec<Vec<Item>> = vec![Vec::new(); variants.len()];
