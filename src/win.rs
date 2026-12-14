@@ -25,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileIdExtdDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandleEx,
 };
 
-use crate::scan::{ATTR_DIRECTORY, ATTR_REPARSE, EntryInfo, EntryKind, FileKey};
+use crate::scan::{ATTR_DIRECTORY, EntryInfo, EntryKind, FileKey, is_link};
 
 /// Size of the listing buffer: one call returns as many records as fit.
 const LIST_BUF: usize = LIST_BUF_U32 as usize;
@@ -116,6 +116,7 @@ mod off {
     pub const END_OF_FILE: usize = 40;
     pub const ATTRIBUTES: usize = 56;
     pub const NAME_LEN: usize = 60;
+    pub const REPARSE_TAG: usize = 68;
     pub const FILE_ID: usize = 72;
     pub const NAME: usize = 88;
 }
@@ -134,12 +135,13 @@ pub fn parse_extd_dir_info(buf: &[u8], dir: &Path, volume: u64, out: &mut Vec<En
     let mut at = 0usize;
     loop {
         let Some(rec) = buf.get(at..) else { return };
-        let (Some(next), Some(mtime), Some(size), Some(attributes), Some(name_len)) = (
+        let (Some(next), Some(mtime), Some(size), Some(attributes), Some(name_len), Some(tag)) = (
             u32_at(rec, off::NEXT),
             i64_at(rec, off::LAST_WRITE),
             i64_at(rec, off::END_OF_FILE),
             u32_at(rec, off::ATTRIBUTES),
             u32_at(rec, off::NAME_LEN),
+            u32_at(rec, off::REPARSE_TAG),
         ) else {
             return;
         };
@@ -163,7 +165,7 @@ pub fn parse_extd_dir_info(buf: &[u8], dir: &Path, volume: u64, out: &mut Vec<En
             .collect();
         let name = OsString::from_wide(&wide);
         if name != "." && name != ".." {
-            let kind = if attributes & ATTR_REPARSE != 0 {
+            let kind = if is_link(attributes, tag) {
                 EntryKind::Link
             } else if attributes & ATTR_DIRECTORY != 0 {
                 EntryKind::Dir
@@ -221,6 +223,10 @@ mod tests {
             offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength),
             off::NAME_LEN
         );
+        assert_eq!(
+            offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag),
+            off::REPARSE_TAG
+        );
         assert_eq!(offset_of!(FILE_ID_EXTD_DIR_INFO, FileId), off::FILE_ID);
         assert_eq!(offset_of!(FILE_ID_EXTD_DIR_INFO, FileName), off::NAME);
     }
@@ -242,6 +248,39 @@ mod tests {
         r
     }
 
+    fn with_tag(mut r: Vec<u8>, tag: u32) -> Vec<u8> {
+        r[off::REPARSE_TAG..off::REPARSE_TAG + 4].copy_from_slice(&tag.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn only_name_surrogates_are_links() {
+        use crate::scan::ATTR_REPARSE;
+        let mut buf = Vec::new();
+        for (name, attrs, tag) in [
+            ("wof.png", ATTR_REPARSE, 0x8000_0017),
+            ("symlink.png", ATTR_REPARSE, 0xA000_000C),
+            ("cloud", ATTR_DIRECTORY | ATTR_REPARSE, 0x9000_601A),
+            ("junction", ATTR_DIRECTORY | ATTR_REPARSE, 0xA000_0003),
+        ] {
+            let r = record(name, attrs, 1, 1, 0);
+            let len = u32::try_from(r.len()).unwrap();
+            buf.extend_from_slice(&with_tag(record(name, attrs, 1, 1, len), tag));
+        }
+        let mut out = Vec::new();
+        parse_extd_dir_info(&buf, Path::new("x"), 0, &mut out);
+        let kinds: Vec<EntryKind> = out.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::File,
+                EntryKind::Link,
+                EntryKind::Dir,
+                EntryKind::Link
+            ]
+        );
+    }
+
     #[test]
     fn parses_a_chain_of_records() {
         let mut buf = Vec::new();
@@ -257,7 +296,16 @@ mod tests {
             u32::try_from(b.len()).unwrap(),
         );
         buf.extend_from_slice(&b);
-        buf.extend_from_slice(&record("junction", ATTR_DIRECTORY | ATTR_REPARSE, 0, 5, 0));
+        buf.extend_from_slice(&with_tag(
+            record(
+                "junction",
+                ATTR_DIRECTORY | crate::scan::ATTR_REPARSE,
+                0,
+                5,
+                0,
+            ),
+            0xA000_0003,
+        ));
         let mut out = Vec::new();
         parse_extd_dir_info(&buf, Path::new(r"F:\lib"), 42, &mut out);
         assert_eq!(out.len(), 2);

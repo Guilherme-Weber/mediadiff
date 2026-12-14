@@ -26,6 +26,9 @@ use crate::scan::FileKey;
 /// place: the user deletes it, or a later version migrates it explicitly).
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// `PRAGMA application_id` of a mediadiff cache ("mdif"): a file without it is never written.
+pub const APPLICATION_ID: i64 = 0x6D64_6966;
+
 /// Errors of the cache.
 #[derive(Debug)]
 pub enum CacheError {
@@ -34,6 +37,8 @@ pub enum CacheError {
     Schema {
         found: i64,
     },
+    /// The file is a database of another program (or not a database): left untouched.
+    NotACache,
 }
 
 impl std::fmt::Display for CacheError {
@@ -43,6 +48,9 @@ impl std::fmt::Display for CacheError {
             Self::Schema { found } => write!(
                 f,
                 "cache layout {found} is not {SCHEMA_VERSION}: use another cache file"
+            ),
+            Self::NotACache => f.write_str(
+                "the file is not a mediadiff cache (left untouched): use another cache file",
             ),
         }
     }
@@ -179,6 +187,21 @@ impl Cache {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Read-only checks first: another program's database (or any other file) is refused
+        // before anything is written to it.
+        let app_id: i64 = conn
+            .query_row("PRAGMA application_id", [], |r| r.get(0))
+            .map_err(|_| CacheError::NotACache)?;
+        let objects: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .map_err(|_| CacheError::NotACache)?;
+        match (app_id, objects) {
+            (APPLICATION_ID, _) => {}
+            (0, 0) => {
+                conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+            }
+            _ => return Err(CacheError::NotACache),
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // WAL + NORMAL: a commit survives a crash of the process; a power loss may drop the
         // last commits but never corrupts the file. Right for a cache.
@@ -506,6 +529,39 @@ mod tests {
             Cache::open(&path),
             Err(CacheError::Schema { found: 99 })
         ));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "removes the test's own temp folder"
+        )]
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_databases_and_files_are_refused_untouched() {
+        let dir = std::env::temp_dir().join(format!("mediadiff-foreign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("other.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("CREATE TABLE photos (id INTEGER)").unwrap();
+        }
+        let before = std::fs::read(&db).unwrap();
+        assert!(matches!(Cache::open(&db), Err(CacheError::NotACache)));
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let jpeg = dir.join("x.jpg");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&jpeg)
+                .unwrap();
+            f.write_all(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4].repeat(200))
+                .unwrap();
+        }
+        let before = std::fs::read(&jpeg).unwrap();
+        assert!(matches!(Cache::open(&jpeg), Err(CacheError::NotACache)));
+        assert_eq!(std::fs::read(&jpeg).unwrap(), before);
         #[expect(
             clippy::disallowed_methods,
             reason = "removes the test's own temp folder"

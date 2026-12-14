@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mediadiff::cache::Cache;
-use mediadiff::engine::{self, EngineOptions, Phase, Progress, ScanReport};
-use mediadiff::paths::is_drive_root;
+use mediadiff::engine::{self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop};
+use mediadiff::paths::{is_drive_root, is_within, same_path};
 use mediadiff::read::ReadOptions;
 use mediadiff::report;
 use mediadiff::scan::RealFs;
@@ -149,17 +149,42 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         .iter()
         .map(std::path::absolute)
         .collect::<Result<_, _>>()?;
-    for out in [&args.json, &args.csv].into_iter().flatten() {
-        if out.try_exists()? {
-            return Err(
-                format!("{} already exists (reports never overwrite)", out.display()).into(),
-            );
-        }
-    }
-    let cache_path = match &args.cache {
+    let cache_path = std::path::absolute(match &args.cache {
         Some(p) => p.clone(),
         None => default_cache()?,
-    };
+    })?;
+    // Stage 1 writes nothing inside the scanned folders: not the cache, not the reports.
+    let mut outputs = vec![("cache", cache_path.clone())];
+    for (what, out) in [("JSON report", &args.json), ("CSV report", &args.csv)] {
+        if let Some(out) = out {
+            let out = std::path::absolute(out)?;
+            if out.try_exists()? {
+                return Err(
+                    format!("{} already exists (reports never overwrite)", out.display()).into(),
+                );
+            }
+            let parent_ok = out.parent().is_some_and(Path::is_dir);
+            if !parent_ok {
+                return Err(
+                    format!("the folder of the {what} does not exist: {}", out.display()).into(),
+                );
+            }
+            outputs.push((what, out));
+        }
+    }
+    for (i, (what, out)) in outputs.iter().enumerate() {
+        if let Some(root) = roots.iter().find(|r| is_within(out, r)) {
+            return Err(format!(
+                "the {what} {} is inside the scanned folder {}: put it elsewhere",
+                out.display(),
+                root.display()
+            )
+            .into());
+        }
+        if outputs[..i].iter().any(|(_, o)| same_path(o, out)) {
+            return Err(format!("{} is given twice", out.display()).into());
+        }
+    }
     if let Some(dir) = cache_path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -189,9 +214,9 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let done = AtomicBool::new(false);
     let report = std::thread::scope(|s| {
         s.spawn(|| show_progress(&progress, &done, start));
-        let r = engine::run(&RealFs, &mut cache, &opts, |_, _| {});
-        done.store(true, Ordering::Relaxed);
-        r
+        // Set even if the engine panics, so the progress thread ends.
+        let _done = SetOnDrop(&done);
+        engine::run(&RealFs, &mut cache, &opts, |_, _| {})
     })?;
     print_summary(&report, start.elapsed(), &cache_path);
 

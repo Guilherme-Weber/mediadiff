@@ -20,9 +20,18 @@ use std::time::{Duration, Instant};
 use crate::cache::{Cache, CacheError, FileRecord};
 use crate::exact::{self, Grouping, HashedFile};
 use crate::format::Kind;
-use crate::paths::path_key;
+use crate::paths::{path_key, volume_prefix};
 use crate::read::{self, Opener, ReadError, ReadFile, ReadOptions};
 use crate::scan::{self, FileKey, FoundFile, FsView, ScanOptions, ScanOutcome, ScanProgress};
+
+/// Sets a flag when dropped (also during a panic).
+pub struct SetOnDrop<'a>(pub &'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// What the engine is doing now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,9 +177,12 @@ pub fn run<F: FsView + Opener>(
             records[i] = Some(rec);
         }
     })?;
-    report.stats.from_cache = records.iter().filter(|r| r.is_some()).count() as u64;
-    let mut pending: Vec<(String, FileRecord)> = Vec::new();
+    let mut moved = vec![false; files.len()];
     for (i, f) in files.iter().enumerate() {
+        if opts.cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
         if records[i].is_some() {
             continue;
         }
@@ -181,8 +193,43 @@ pub fn run<F: FsView + Opener>(
             .find(|(_, r)| r.matches(f.size, f.mtime, Some(key)))
         {
             records[i] = Some(rec);
-            pending.push((keys[i].clone(), rec));
-            report.stats.moved += 1;
+            moved[i] = true;
+        }
+    }
+    // Hard links are one physical file. The listing of a hard link keeps the size and time of
+    // the last write through *that* name, so a hit on one path proves nothing for the others:
+    // when any path of a physical file misses, or its paths disagree, all of them are read
+    // again (once).
+    let mut physical: HashMap<(String, FileKey), Vec<usize>> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        if let Some(k) = f.file_key {
+            physical
+                .entry((volume_prefix(&f.path), k))
+                .or_default()
+                .push(i);
+        }
+    }
+    for members in physical.values().filter(|m| m.len() > 1) {
+        let first = records[members[0]].map(|r| (r.kind, r.hash));
+        let consistent = first.is_some()
+            && members
+                .iter()
+                .all(|&j| records[j].map(|r| (r.kind, r.hash)) == first);
+        if !consistent {
+            for &j in members {
+                records[j] = None;
+            }
+        }
+    }
+    let mut pending: Vec<(String, FileRecord)> = Vec::new();
+    for (i, rec) in records.iter().enumerate() {
+        match (rec, moved[i]) {
+            (Some(rec), true) => {
+                pending.push((keys[i].clone(), *rec));
+                report.stats.moved += 1;
+            }
+            (Some(_), false) => report.stats.from_cache += 1,
+            (None, _) => {}
         }
     }
     report.stats.lookup = t.elapsed();
@@ -194,14 +241,18 @@ pub fn run<F: FsView + Opener>(
     // 3. Reading: one path per physical file; its hard links take the same record.
     let mut readers: Vec<usize> = Vec::new();
     let mut links: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut first_of: HashMap<FileKey, usize> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         if records[i].is_some() {
             continue;
         }
-        match f.file_key.map(|k| *first_of.entry(k).or_insert(i)) {
-            Some(first) if first != i => links.entry(first).or_default().push(i),
-            _ => readers.push(i),
+        let first = f
+            .file_key
+            .and_then(|k| physical.get(&(volume_prefix(&f.path), k)))
+            .map_or(i, |m| m[0]);
+        if first == i {
+            readers.push(i);
+        } else {
+            links.entry(first).or_default().push(i);
         }
     }
     report.stats.hard_link_reuse = links.values().map(|v| v.len() as u64).sum();
@@ -213,6 +264,8 @@ pub fn run<F: FsView + Opener>(
     let paths: Vec<&std::path::Path> = readers.iter().map(|&i| files[i].path.as_path()).collect();
     let stop = AtomicBool::new(false);
     let reading_done = AtomicBool::new(false);
+    // Set even if the sink panics, so the watcher ends and the scope can unwind.
+    let reading_done_guard = SetOnDrop(&reading_done);
     let mut cache_error: Option<CacheError> = None;
     let batch = opts.batch.max(1);
     std::thread::scope(|s| {
@@ -243,9 +296,33 @@ pub fn run<F: FsView + Opener>(
                         kind: rf.kind,
                         hash: rf.hash,
                     };
-                    for &j in std::iter::once(&i).chain(links.get(&i).into_iter().flatten()) {
-                        records[j] = Some(rec);
-                        pending.push((keys[j].clone(), rec));
+                    records[i] = Some(rec);
+                    pending.push((keys[i].clone(), rec));
+                    // The links take the result only if the file read is still the one listed
+                    // (a path replaced between the listing and the read is another file).
+                    let same = match (rf.meta.file_key, files[i].file_key) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    };
+                    for &j in links.get(&i).into_iter().flatten() {
+                        if same {
+                            // Each name keeps the size and time its own listing shows, so the
+                            // next scan hits; the contents are the physical file's.
+                            let link = FileRecord {
+                                size: files[j].size,
+                                mtime: files[j].mtime,
+                                ..rec
+                            };
+                            records[j] = Some(link);
+                            pending.push((keys[j].clone(), link));
+                        } else {
+                            report.failures.push(Failure {
+                                path: files[j].path.clone(),
+                                reason:
+                                    "a hard link of it was replaced during the scan: scan again"
+                                        .into(),
+                            });
+                        }
                     }
                     on_read(&files[i], &mut rf);
                 }
@@ -268,7 +345,7 @@ pub fn run<F: FsView + Opener>(
                 pending.clear();
             }
         });
-        reading_done.store(true, Ordering::Relaxed);
+        drop(reading_done_guard);
     });
     report.stats.reading = t.elapsed();
     if let Some(e) = cache_error {
@@ -299,7 +376,7 @@ pub fn run<F: FsView + Opener>(
             hashed.push(HashedFile {
                 path: f.path.clone(),
                 size: rec.size,
-                file_key: rec.file_key,
+                file_key: f.file_key.or(rec.file_key),
                 hash,
             });
         }
@@ -436,6 +513,32 @@ mod tests {
         assert_eq!(cache.get(r"f:\lib\d\3.png").unwrap(), None);
         assert_eq!(cache.file_count().unwrap(), 5);
         assert_eq!(r.report.grouping.groups[0].copies.len(), 2);
+    }
+
+    #[test]
+    fn a_stale_hard_link_is_read_again_with_its_physical_file() {
+        let mut fs = MemFs::default();
+        fs.put(Path::new(r"F:\lib\a.png"), &png(1), 10, key(1));
+        fs.put(Path::new(r"F:\lib\b.png"), &png(1), 10, key(1));
+        fs.put(Path::new(r"F:\lib\c.png"), &png(1), 10, key(2));
+        let mut cache = Cache::in_memory().unwrap();
+        run_on(&fs, &mut cache, &AtomicBool::new(false));
+        // a.png is rewritten through its own name: NTFS updates that entry only, so b.png
+        // still lists the old size and time while its contents are the new ones.
+        let mut new = png(7);
+        new.push(0);
+        fs.put(Path::new(r"F:\lib\a.png"), &new, 20, key(1));
+        fs.set_listing(Path::new(r"F:\lib\b.png"), png(1).len() as u64, 10);
+        let r = run_on(&fs, &mut cache, &AtomicBool::new(false));
+        assert_eq!(r.opens, 1, "one read for the physical file");
+        assert!(
+            r.report.grouping.groups.is_empty(),
+            "the physical file a+b must not join c: {:?}",
+            r.report.grouping.groups
+        );
+        assert_eq!(r.report.grouping.hard_links.len(), 1);
+        let again = run_on(&fs, &mut cache, &AtomicBool::new(false));
+        assert_eq!(again.opens, 0, "each name is cached with its own listing");
     }
 
     #[test]
