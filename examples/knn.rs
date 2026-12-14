@@ -7,8 +7,11 @@
 //! fixed sample of queries; the full brute-force self-join time is extrapolated from that
 //! sample. The vectors are also written to disk for the GPU brute-force test.
 //!
+//! `--load <vectors.f32>` uses real embeddings (from `examples/embed.rs`) instead, with random
+//! queries.
+//!
 //! Usage: cargo run --release --features spikes-native --example knn -- <out-dir> [--n N]
-//!        [--queries Q]
+//!        [--queries Q] [--load vectors.f32]
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -43,27 +46,13 @@ fn normalize(v: &mut [f32]) {
     v.iter_mut().for_each(|x| *x /= n);
 }
 
-fn main() -> std::io::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let out_dir = PathBuf::from(args.get(1).expect("out dir"));
-    let flag = |name: &str, default: usize| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    };
-    let n = flag("--n", 1_000_000);
-    let q = flag("--queries", 2000);
-    std::fs::create_dir_all(&out_dir)?;
-    let mut report = String::new();
-    let mut log = |s: String| {
-        println!("{s}");
-        report.push_str(&s);
-        report.push('\n');
-    };
-
-    // Data: centers, members with noise, every 10th member a near-copy of the previous one.
+/// Clumpy synthetic unit vectors: centers, members with noise, every 10th member a near-copy
+/// of the previous one. Also written to `<out-dir>/vectors.f32` for the GPU test.
+fn synthetic(
+    n: usize,
+    out_dir: &std::path::Path,
+    log: &mut impl FnMut(String),
+) -> std::io::Result<Vec<f32>> {
     let t = Instant::now();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut data = vec![0f32; n * DIM];
@@ -104,11 +93,58 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    Ok(data)
+}
+
+fn main() -> std::io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let out_dir = PathBuf::from(args.get(1).expect("out dir"));
+    let flag = |name: &str, default: usize| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let load = args
+        .iter()
+        .position(|a| a == "--load")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    let mut n = flag("--n", 1_000_000);
+    let q = flag("--queries", 2000);
+    std::fs::create_dir_all(&out_dir)?;
+    let mut report = String::new();
+    let mut log = |s: String| {
+        println!("{s}");
+        report.push_str(&s);
+        report.push('\n');
+    };
+
+    let t = Instant::now();
+    let data = if let Some(path) = &load {
+        let bytes = std::fs::read(path)?;
+        let data: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        n = data.len() / DIM;
+        log(format!(
+            "data: {n} x {DIM} f32 loaded from {} in {:.1} s",
+            path.display(),
+            t.elapsed().as_secs_f64()
+        ));
+        data
+    } else {
+        synthetic(n, &out_dir, &mut log)?
+    };
     // Exact top-K for the query sample: blocked SGEMM (queries x block of the base).
     // Half of the queries are near-copies (index % 10 == 1), half anything.
     let queries: Vec<usize> = (0..q)
         .map(|i| {
-            if i % 2 == 0 {
+            if i % 2 == 0 || load.is_some() {
                 (i * 7919 + 13) % n
             } else {
                 ((i * 7919) % n) / 10 * 10 + 1
@@ -197,22 +233,31 @@ fn main() -> std::io::Result<()> {
         for ef in [64usize, 128, 256] {
             index.change_expansion_search(ef);
             // Recall@K on the sample.
-            // Also the recall of near-copies only (cosine >= 0.9: re-encodes), what the
-            // duplicate finder needs; ties inside a burst group make plain recall@K noisy.
-            let (mut hit, mut near, mut near_hit, mut self_hit) = (0usize, 0usize, 0usize, 0usize);
+            // Recall by score, not by id: exact copies tie, and with more than K tied vectors
+            // any K of them are a correct answer. A returned key counts when its exact cosine
+            // reaches the true K-th score; near-copies (cosine >= 0.9) are what the duplicate
+            // finder must not miss, so they are also counted per query.
+            let (mut hit, mut near, mut near_hit, mut self_hit, mut short_q) =
+                (0usize, 0usize, 0usize, 0usize, 0usize);
             for (qi, &i) in queries.iter().enumerate() {
-                let m = index
-                    .search(&data[i * DIM..(i + 1) * DIM], K)
-                    .expect("search");
+                let qv = &data[i * DIM..(i + 1) * DIM];
+                let m = index.search(qv, K).expect("search");
                 self_hit += usize::from(m.keys.contains(&(i as u64)));
-                for &(s, j) in &best[qi] {
-                    let found = m.keys.contains(&(j as u64));
-                    hit += usize::from(found);
-                    if s >= 0.9 && j != i {
-                        near += 1;
-                        near_hit += usize::from(found);
-                    }
-                }
+                let got: Vec<f32> = m
+                    .keys
+                    .iter()
+                    .map(|&k| {
+                        let d = &data[k as usize * DIM..(k as usize + 1) * DIM];
+                        qv.iter().zip(d).map(|(a, b)| a * b).sum::<f32>()
+                    })
+                    .collect();
+                let kth = best[qi].iter().map(|x| x.0).fold(f32::MAX, f32::min);
+                hit += got.iter().filter(|&&g| g >= kth - 1e-4).count().min(K);
+                let want = best[qi].iter().filter(|x| x.0 >= 0.9).count();
+                let have = got.iter().filter(|&&g| g >= 0.9).count().min(want);
+                near += want;
+                near_hit += have;
+                short_q += usize::from(have < want);
             }
             // Full self-join time (every vector queries its K neighbors).
             let t = Instant::now();
@@ -233,7 +278,7 @@ fn main() -> std::io::Result<()> {
                 }
             });
             log(format!(
-                "  ef_search={ef}: recall@{K} {:.4}, near-copy recall {near_hit}/{near}, query itself found {self_hit}/{q}, self-join of {n} in {:.0} s",
+                "  ef_search={ef}: recall@{K} {:.4}, near-copy recall {near_hit}/{near} ({short_q} queries short), query itself found {self_hit}/{q}, self-join of {n} in {:.0} s",
                 hit as f64 / (q * K) as f64,
                 t.elapsed().as_secs_f64()
             ));
