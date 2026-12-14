@@ -1,6 +1,7 @@
-//! mediadiff command line (Stage 1): `mediadiff scan <folder>...` lists, reads and caches the
-//! files and reports the exact duplicates among the images. Read-only: nothing in the scanned
-//! folders is written, moved or deleted.
+//! mediadiff command line (Stage 2): `mediadiff scan <folder>...` lists, reads, decodes and
+//! caches image features (attributes, native pixel hash, 8-orientation perceptual hashes) and
+//! reports exact and same-pixel duplicates. Read-only: nothing in the scanned folders is written,
+//! moved or deleted.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use mediadiff::scan::RealFs;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-mediadiff: finds duplicate images (Stage 1: exact copies only, read-only)
+mediadiff: finds duplicate images (Stage 2: exact + same-pixels + image features, read-only)
 
 Usage:
   mediadiff scan <folder>... [options]
@@ -29,12 +30,14 @@ Options:
   --json <file>          Write the JSON report (the file must not exist)
   --csv <file>           Write the CSV of the exact groups (the file must not exist)
   --threads <n>          Files read at the same time (default 8)
+  --decode-threads <n>   Decoder worker threads (default: auto, up to 16)
+  --exact-only           Skip Stage 2 image decoding (exact byte duplicates only)
   --memory-mib <n>       Bytes in transit at most, in MiB (default 1024)
   --allow-drive-root     Allow scanning a whole drive
   -h, --help             This help
   -V, --version          Version
 
-Ctrl+C stops the scan; what was read stays in the cache and the next scan resumes.";
+Ctrl+C stops the scan; what was read and decoded stays in the cache and the next scan resumes.";
 
 struct Args {
     roots: Vec<PathBuf>,
@@ -43,6 +46,8 @@ struct Args {
     json: Option<PathBuf>,
     csv: Option<PathBuf>,
     threads: usize,
+    decode_threads: usize,
+    exact_only: bool,
     memory_mib: u64,
     allow_drive_root: bool,
 }
@@ -64,6 +69,8 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         json: None,
         csv: None,
         threads: 8,
+        decode_threads: 0,
+        exact_only: false,
         memory_mib: 1024,
         allow_drive_root: false,
     };
@@ -76,6 +83,8 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             Long("json") => a.json = Some(p.value()?.into()),
             Long("csv") => a.csv = Some(p.value()?.into()),
             Long("threads") => a.threads = p.value()?.parse()?,
+            Long("decode-threads") => a.decode_threads = p.value()?.parse()?,
+            Long("exact-only") => a.exact_only = true,
             Long("memory-mib") => a.memory_mib = p.value()?.parse()?,
             Long("allow-drive-root") => a.allow_drive_root = true,
             Value(v) if command.is_none() => {
@@ -203,8 +212,10 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         read: ReadOptions {
             threads: args.threads,
             budget: args.memory_mib.saturating_mul(1024 * 1024),
-            keep_bytes: false,
+            keep_bytes: !args.exact_only,
         },
+        decode: !args.exact_only,
+        decode_threads: args.decode_threads,
         batch: 5000,
         cancel: &CANCEL,
         progress: &progress,
@@ -273,9 +284,11 @@ fn show_progress(p: &Progress, done: &AtomicBool, start: Instant) {
                     String::new()
                 };
                 format!(
-                    "Reading: {n}/{total} files, {:.0} MiB, {rate:.0} files/s, {eta} ({} from cache)",
+                    "Reading: {n}/{total} files, {:.0} MiB, {rate:.0} files/s, {eta} ({} cached, {} decoded, {} skipped)",
                     mib(bytes),
-                    r(&p.cached)
+                    r(&p.cached),
+                    r(&p.decoded),
+                    r(&p.skipped_images)
                 )
             }
             Phase::Saving => "Saving the cache".to_owned(),
@@ -321,7 +334,7 @@ fn print_summary(r: &ScanReport, elapsed: Duration, cache: &Path) {
         .collect();
     println!("Formats: {}", kinds.join(", "));
     println!(
-        "Images: {}; exact groups: {}, extra copies: {} ({:.1} MiB); hard-link sets: {}",
+        "Images: {}; exact groups: {}, extra copies: {} ({:.1} MiB); same-pixels groups: {}; hard-link sets: {}",
         r.images,
         r.grouping.groups.len(),
         report::extra_copies(r),
@@ -331,8 +344,18 @@ fn print_summary(r: &ScanReport, elapsed: Duration, cache: &Path) {
             .iter()
             .map(mediadiff::exact::ExactGroup::extra_bytes)
             .sum()),
+        r.same_pixels.len(),
         r.grouping.hard_links.len()
     );
+    if s.decoded > 0 || s.features_from_cache > 0 || !r.skipped_images.is_empty() {
+        println!(
+            "Features: {} decoded, {} from cache, {} skipped images ({} unique)",
+            s.decoded,
+            s.features_from_cache,
+            r.skipped_images.len(),
+            s.skipped_images
+        );
+    }
     println!(
         "Time: {:.1}s (listing {:.1}s, cache {:.1}s, reading {:.1}s, saving {:.1}s); pruned {} rows, {} features; cache {}",
         elapsed.as_secs_f64(),

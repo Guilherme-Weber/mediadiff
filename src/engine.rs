@@ -18,10 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cache::{Cache, CacheError, FileRecord};
+use crate::decode;
 use crate::exact::{self, Grouping, HashedFile};
+use crate::features::{
+    self, ImageFeatures, STAGE2_MODEL, STAGE2_PIPELINE, SamePixelsGroup, SkipKind, Stage2Result,
+};
 use crate::format::Kind;
 use crate::paths::{path_key, volume_prefix};
-use crate::read::{self, Opener, ReadError, ReadFile, ReadOptions};
+use crate::read::{self, Bytes, Opener, ReadError, ReadFile, ReadOptions};
 use crate::scan::{self, FileKey, FoundFile, FsView, ScanOptions, ScanOutcome, ScanProgress};
 
 /// Sets a flag when dropped (also during a panic).
@@ -56,6 +60,12 @@ pub struct Progress {
     pub read_bytes: AtomicU64,
     /// Files answered by the cache.
     pub cached: AtomicU64,
+    /// Distinct image contents decoded in Stage 2 so far.
+    pub decoded: AtomicU64,
+    /// Distinct image contents whose Stage 2 features came from the cache.
+    pub features_cached: AtomicU64,
+    /// Distinct image contents skipped by the decoder (with reason).
+    pub skipped_images: AtomicU64,
 }
 
 impl Progress {
@@ -81,10 +91,24 @@ pub struct EngineOptions<'a> {
     pub roots: &'a [PathBuf],
     pub exclude: &'a [PathBuf],
     pub read: ReadOptions,
+    /// Run Stage 2 feature extraction (bounded decode, green-blocking attributes, native pixel
+    /// hash, 8-orientation pHash/dHash, cached per content hash).
+    pub decode: bool,
+    /// Worker threads for Stage 2 decoding (`0` = available parallelism, capped at 16).
+    pub decode_threads: usize,
     /// Cache rows per commit.
     pub batch: usize,
     pub cancel: &'a AtomicBool,
     pub progress: &'a Progress,
+}
+
+/// An image skipped by Stage 2 decoding (too large, corrupt, unsupported format, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedImage {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub skip_kind: SkipKind,
+    pub reason: String,
 }
 
 /// A file that could not be read (the scan goes on; it is not cached, so the next scan tries it
@@ -109,6 +133,12 @@ pub struct Stats {
     /// Paths answered by the read of a hard link of theirs.
     pub hard_link_reuse: u64,
     pub bytes_read: u64,
+    /// Distinct image contents whose Stage 2 features came from the cache.
+    pub features_from_cache: u64,
+    /// Distinct image contents decoded in this run (ok + skipped).
+    pub decoded: u64,
+    /// Distinct image contents skipped by Stage 2 decoding (cache + this run).
+    pub skipped_images: u64,
     pub pruned_files: u64,
     pub pruned_features: u64,
     pub listing: Duration,
@@ -125,6 +155,10 @@ pub struct ScanReport {
     pub kinds: BTreeMap<Kind, u64>,
     pub images: u64,
     pub grouping: Grouping,
+    /// Distinct image contents with identical native pixels and green-compatible attributes.
+    pub same_pixels: Vec<SamePixelsGroup>,
+    /// Image files skipped during Stage 2 decoding, with reason.
+    pub skipped_images: Vec<SkippedImage>,
     pub failures: Vec<Failure>,
     pub stats: Stats,
     /// Cancelled: what was read so far is in the cache, but there are no groups and nothing was
@@ -232,17 +266,70 @@ pub fn run<F: FsView + Opener>(
             (None, _) => {}
         }
     }
+
+    // Stage 2 feature cache lookup for images already known from the `files` cache.
+    let mut features_map: HashMap<[u8; 32], Stage2Result> = HashMap::new();
+    let mut need_decode_hash: HashSet<[u8; 32]> = HashSet::new();
+    if opts.decode {
+        let mut cached_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut seen_h: HashSet<[u8; 32]> = HashSet::new();
+        for rec in records.iter().flatten() {
+            if rec.kind.is_image()
+                && let Some(h) = rec.hash
+                && seen_h.insert(h)
+            {
+                cached_hashes.push(h);
+            }
+        }
+        cache.get_features_many(
+            cached_hashes.iter(),
+            STAGE2_PIPELINE,
+            STAGE2_MODEL,
+            |idx, blob| {
+                if let Some(res) = Stage2Result::decode(&blob) {
+                    let retry = matches!(
+                        res,
+                        Stage2Result::Skipped {
+                            kind: SkipKind::CodecUnavailable,
+                            ..
+                        }
+                    );
+                    if !retry {
+                        features_map.insert(cached_hashes[idx], res);
+                    }
+                }
+            },
+        )?;
+        for h in cached_hashes {
+            if !features_map.contains_key(&h) {
+                need_decode_hash.insert(h);
+            }
+        }
+        report.stats.features_from_cache = features_map.len() as u64;
+        progress
+            .features_cached
+            .store(report.stats.features_from_cache, Ordering::Relaxed);
+    }
+
     report.stats.lookup = t.elapsed();
     progress.cached.store(
         report.stats.from_cache + report.stats.moved,
         Ordering::Relaxed,
     );
 
-    // 3. Reading: one path per physical file; its hard links take the same record.
+    // 3. Reading (and parallel Stage 2 decoding): one path per physical file; its hard links take
+    //    the same record. Cached files missing Stage 2 features read one representative per hash.
     let mut readers: Vec<usize> = Vec::new();
     let mut links: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
-        if records[i].is_some() {
+        if let Some(rec) = records[i] {
+            if opts.decode
+                && rec.kind.is_image()
+                && let Some(h) = rec.hash
+                && need_decode_hash.remove(&h)
+            {
+                readers.push(i);
+            }
             continue;
         }
         let first = f
@@ -262,14 +349,66 @@ pub fn run<F: FsView + Opener>(
     progress.set_phase(Phase::Reading);
     let t = Instant::now();
     let paths: Vec<&std::path::Path> = readers.iter().map(|&i| files[i].path.as_path()).collect();
+    let mut read_opts = opts.read;
+    if opts.decode {
+        read_opts.keep_bytes = true;
+    }
     let stop = AtomicBool::new(false);
     let reading_done = AtomicBool::new(false);
     // Set even if the sink panics, so the watcher ends and the scope can unwind.
     let reading_done_guard = SetOnDrop(&reading_done);
     let mut cache_error: Option<CacheError> = None;
+    let mut pending_features: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    let mut queued_hashes: HashSet<[u8; 32]> = features_map.keys().copied().collect();
     let batch = opts.batch.max(1);
+
+    struct DecodeJob {
+        hash: [u8; 32],
+        kind: Kind,
+        bytes: Bytes,
+    }
+
+    let drain_features = |rx: &crossbeam_channel::Receiver<([u8; 32], Stage2Result)>,
+                          features_map: &mut HashMap<[u8; 32], Stage2Result>,
+                          pending_features: &mut Vec<([u8; 32], Vec<u8>)>,
+                          cache: &mut Cache,
+                          cache_error: &mut Option<CacheError>,
+                          stop: &AtomicBool,
+                          decoded_count: &mut u64,
+                          blocking: bool| {
+        loop {
+            let item = if blocking {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
+            let Some((hash, res)) = item else { break };
+            *decoded_count += 1;
+            let cacheable = !matches!(
+                res,
+                Stage2Result::Skipped {
+                    kind: SkipKind::CodecUnavailable,
+                    ..
+                }
+            );
+            if cacheable {
+                pending_features.push((hash, res.encode()));
+            }
+            features_map.insert(hash, res);
+            if pending_features.len() >= batch && cache_error.is_none() {
+                if let Err(e) =
+                    cache.put_features_batch(pending_features, STAGE2_PIPELINE, STAGE2_MODEL)
+                {
+                    *cache_error = Some(e);
+                    stop.store(true, Ordering::Relaxed);
+                }
+                pending_features.clear();
+            }
+        }
+    };
+
     std::thread::scope(|s| {
-        // The readers watch `stop`: the user's cancel, or a cache error below.
+        // The readers and decoders watch `stop`: the user's cancel, or a cache error below.
         s.spawn(|| {
             while !reading_done.load(Ordering::Relaxed) {
                 if opts.cancel.load(Ordering::Relaxed) {
@@ -279,7 +418,56 @@ pub fn run<F: FsView + Opener>(
                 std::thread::sleep(Duration::from_millis(25));
             }
         });
-        read::read_files(fs, &paths, &opts.read, &stop, |done| {
+
+        // Bounded jobs channel -> worker pool -> unbounded results channel (no deadlock possible:
+        // workers never block on sending results and always drop `Bytes` to release read permits).
+        let (mut dec_tx, res_rx) = if opts.decode {
+            let workers = if opts.decode_threads == 0 {
+                std::thread::available_parallelism()
+                    .map_or(8, usize::from)
+                    .clamp(1, 16)
+            } else {
+                opts.decode_threads.clamp(1, 64)
+            };
+            let (dtx, drx) = crossbeam_channel::bounded::<DecodeJob>(workers * 2);
+            let (rtx, rrx) = crossbeam_channel::unbounded::<([u8; 32], Stage2Result)>();
+            for _ in 0..workers {
+                let drx = drx.clone();
+                let rtx = rtx.clone();
+                let stop = &stop;
+                s.spawn(move || {
+                    for job in drx {
+                        if stop.load(Ordering::Relaxed) {
+                            drop(job.bytes);
+                            break;
+                        }
+                        let res = match decode::decode_image(job.kind, &job.bytes) {
+                            Ok(d) => Stage2Result::Ok(Box::new(d.features)),
+                            Err(skip) => {
+                                progress.skipped_images.fetch_add(1, Ordering::Relaxed);
+                                Stage2Result::Skipped {
+                                    kind: skip.kind,
+                                    reason: skip.reason,
+                                }
+                            }
+                        };
+                        // Return the read memory budget permit before sending the result.
+                        drop(job.bytes);
+                        progress.decoded.fetch_add(1, Ordering::Relaxed);
+                        if rtx.send((job.hash, res)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(drx);
+            drop(rtx);
+            (Some(dtx), Some(rrx))
+        } else {
+            (None, None)
+        };
+
+        read::read_files(fs, &paths, &read_opts, &stop, |done| {
             let i = readers[done.job];
             progress.read.fetch_add(1, Ordering::Relaxed);
             match done.result {
@@ -296,8 +484,10 @@ pub fn run<F: FsView + Opener>(
                         kind: rf.kind,
                         hash: rf.hash,
                     };
-                    records[i] = Some(rec);
-                    pending.push((keys[i].clone(), rec));
+                    if records[i] != Some(rec) {
+                        records[i] = Some(rec);
+                        pending.push((keys[i].clone(), rec));
+                    }
                     // The links take the result only if the file read is still the one listed
                     // (a path replaced between the listing and the read is another file).
                     let same = match (rf.meta.file_key, files[i].file_key) {
@@ -325,6 +515,33 @@ pub fn run<F: FsView + Opener>(
                         }
                     }
                     on_read(&files[i], &mut rf);
+                    if let Some(dtx) = &dec_tx
+                        && !stop.load(Ordering::Relaxed)
+                        && rf.kind.is_image()
+                        && let Some(hash) = rf.hash
+                        && queued_hashes.insert(hash)
+                    {
+                        if let Some(bytes) = rf.bytes.take() {
+                            let _ = dtx.send(DecodeJob {
+                                hash,
+                                kind: rf.kind,
+                                bytes,
+                            });
+                        } else {
+                            let res = Stage2Result::Skipped {
+                                kind: SkipKind::ExceedsReadBudget,
+                                reason: format!(
+                                    "file ({} bytes) exceeds read memory budget",
+                                    rf.meta.size
+                                ),
+                            };
+                            report.stats.decoded += 1;
+                            progress.decoded.fetch_add(1, Ordering::Relaxed);
+                            progress.skipped_images.fetch_add(1, Ordering::Relaxed);
+                            pending_features.push((hash, res.encode()));
+                            features_map.insert(hash, res);
+                        }
+                    }
                 }
                 Err(ReadError::Cancelled) => {}
                 Err(e) => {
@@ -337,6 +554,18 @@ pub fn run<F: FsView + Opener>(
                     }
                 }
             }
+            if let Some(rrx) = &res_rx {
+                drain_features(
+                    rrx,
+                    &mut features_map,
+                    &mut pending_features,
+                    cache,
+                    &mut cache_error,
+                    &stop,
+                    &mut report.stats.decoded,
+                    false,
+                );
+            }
             if pending.len() >= batch && cache_error.is_none() {
                 if let Err(e) = cache.put_batch(&pending) {
                     cache_error = Some(e);
@@ -345,6 +574,20 @@ pub fn run<F: FsView + Opener>(
                 pending.clear();
             }
         });
+        // Close the job channel so workers finish in-flight images and exit, then drain results.
+        drop(dec_tx.take());
+        if let Some(rrx) = &res_rx {
+            drain_features(
+                rrx,
+                &mut features_map,
+                &mut pending_features,
+                cache,
+                &mut cache_error,
+                &stop,
+                &mut report.stats.decoded,
+                true,
+            );
+        }
         drop(reading_done_guard);
     });
     report.stats.reading = t.elapsed();
@@ -357,6 +600,8 @@ pub fn run<F: FsView + Opener>(
     let t = Instant::now();
     cache.put_batch(&pending)?;
     drop(pending);
+    cache.put_features_batch(&pending_features, STAGE2_PIPELINE, STAGE2_MODEL)?;
+    drop(pending_features);
     report.cancelled = opts.cancel.load(Ordering::Relaxed);
     if !report.cancelled {
         let seen: HashSet<String> = keys.into_iter().collect();
@@ -367,8 +612,9 @@ pub fn run<F: FsView + Opener>(
     cache.checkpoint()?;
     report.stats.saving = t.elapsed();
 
-    // 5. Exact duplicates.
+    // 5. Exact duplicates & Stage 2 same-pixels groups / skipped images.
     let mut hashed = Vec::new();
+    let mut skipped_hashes: HashSet<[u8; 32]> = HashSet::new();
     for (f, rec) in report.scan.files.iter().zip(&records) {
         let Some(rec) = rec else { continue };
         *report.kinds.entry(rec.kind).or_default() += 1;
@@ -379,11 +625,38 @@ pub fn run<F: FsView + Opener>(
                 file_key: f.file_key.or(rec.file_key),
                 hash,
             });
+            if opts.decode
+                && let Some(Stage2Result::Skipped { kind, reason }) = features_map.get(&hash)
+            {
+                skipped_hashes.insert(hash);
+                report.skipped_images.push(SkippedImage {
+                    path: f.path.clone(),
+                    kind: rec.kind,
+                    skip_kind: *kind,
+                    reason: reason.clone(),
+                });
+            }
         }
     }
+    report
+        .skipped_images
+        .sort_by_cached_key(|s| path_key(&s.path));
+    report.stats.skipped_images = skipped_hashes.len() as u64;
     report.images = hashed.len() as u64;
     if !report.cancelled {
         report.grouping = exact::group(&hashed);
+        if opts.decode {
+            let items: Vec<(PathBuf, [u8; 32], &ImageFeatures)> = report
+                .grouping
+                .representatives
+                .iter()
+                .filter_map(|(path, hash)| match features_map.get(hash) {
+                    Some(Stage2Result::Ok(feat)) => Some((path.clone(), *hash, feat.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            report.same_pixels = features::group_same_pixels(&items);
+        }
     }
     progress.set_phase(Phase::Done);
     Ok(report)
@@ -424,6 +697,8 @@ mod tests {
                 threads: 3,
                 ..ReadOptions::default()
             },
+            decode: false,
+            decode_threads: 0,
             batch: 2,
             cancel,
             progress: &progress,
@@ -578,6 +853,120 @@ mod tests {
         assert_eq!((r.opens, cache.file_count().unwrap()), (0, 0));
     }
 
+    fn real_png(w: u32, h: u32, seed: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x as u8).wrapping_add(seed);
+                let g = (y as u8).wrapping_mul(3);
+                let b = (x.wrapping_add(y) as u8).wrapping_add(seed);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let mut png_bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut png_bytes, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+        drop(writer);
+        let bmp_img = image::RgbImage::from_raw(w, h, rgb).unwrap();
+        let mut bmp_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(bmp_img)
+            .write_to(&mut bmp_bytes, image::ImageFormat::Bmp)
+            .unwrap();
+        (png_bytes, bmp_bytes.into_inner())
+    }
+
+    fn run_stage2(fs: &MemFs, cache: &mut Cache) -> Run {
+        let before = fs.open_count();
+        let roots = [PathBuf::from(r"F:\lib")];
+        let progress = Progress::default();
+        let cancel = AtomicBool::new(false);
+        let opts = EngineOptions {
+            roots: &roots,
+            exclude: &[],
+            read: ReadOptions {
+                threads: 2,
+                ..ReadOptions::default()
+            },
+            decode: true,
+            decode_threads: 2,
+            batch: 2,
+            cancel: &cancel,
+            progress: &progress,
+        };
+        let report = run(fs, cache, &opts, |_, _| {}).unwrap();
+        Run {
+            report,
+            opens: fs.open_count() - before,
+        }
+    }
+
+    #[test]
+    fn stage2_decodes_once_per_hash_groups_same_pixels_and_skips_corrupt() {
+        let (png1, bmp1) = real_png(24, 24, 10);
+        let (png2, _) = real_png(24, 24, 90);
+        let mut fs = MemFs::default();
+        fs.put(Path::new(r"F:\lib\a.png"), &png1, 10, key(1));
+        fs.put(Path::new(r"F:\lib\a_copy.png"), &png1, 11, key(2));
+        fs.put(Path::new(r"F:\lib\a_same_px.bmp"), &bmp1, 12, key(3));
+        fs.put(Path::new(r"F:\lib\other.png"), &png2, 13, key(4));
+        fs.put(Path::new(r"F:\lib\bad.png"), &png(5), 14, key(5));
+        fs.put(Path::new(r"F:\lib\notes.txt"), b"hello", 15, key(6));
+
+        let mut cache = Cache::in_memory().unwrap();
+        let first = run_stage2(&fs, &mut cache);
+        assert_eq!(first.opens, 6);
+        // 4 unique image hashes (png1 shared by a.png & a_copy.png, bmp1, png2, bad.png).
+        assert_eq!(first.report.stats.decoded, 4);
+        assert_eq!(first.report.stats.skipped_images, 1);
+        assert_eq!(first.report.skipped_images.len(), 1);
+        assert_eq!(
+            first.report.skipped_images[0].path,
+            PathBuf::from(r"F:\lib\bad.png")
+        );
+        assert_eq!(first.report.grouping.groups.len(), 1);
+        assert_eq!(first.report.same_pixels.len(), 1);
+        assert_eq!(first.report.same_pixels[0].members.len(), 2);
+
+        // Second scan: 0 reads, all features from cache, identical groups & skips.
+        let second = run_stage2(&fs, &mut cache);
+        assert_eq!(second.opens, 0);
+        assert_eq!(second.report.stats.decoded, 0);
+        assert_eq!(second.report.stats.features_from_cache, 4);
+        assert_eq!(second.report.same_pixels, first.report.same_pixels);
+        assert_eq!(second.report.skipped_images, first.report.skipped_images);
+    }
+
+    #[test]
+    fn stage2_upgrades_stage1_cache_reading_one_copy_per_hash() {
+        let (png1, bmp1) = real_png(20, 20, 42);
+        let mut fs = MemFs::default();
+        fs.put(Path::new(r"F:\lib\a.png"), &png1, 10, key(1));
+        fs.put(Path::new(r"F:\lib\a_copy.png"), &png1, 11, key(2));
+        fs.put(Path::new(r"F:\lib\a.bmp"), &bmp1, 12, key(3));
+        fs.put(Path::new(r"F:\lib\video.mp4"), b"not image", 13, key(4));
+
+        let mut cache = Cache::in_memory().unwrap();
+        let s1 = run_on(&fs, &mut cache, &AtomicBool::new(false));
+        assert_eq!(s1.opens, 4);
+
+        // Now run Stage 2 on the Stage 1 cache: reads only 1 copy of png1 + bmp1 (skips a_copy and video).
+        let s2 = run_stage2(&fs, &mut cache);
+        assert_eq!(s2.opens, 2);
+        assert_eq!(s2.report.stats.decoded, 2);
+        assert_eq!(s2.report.same_pixels.len(), 1);
+
+        // Third run: 0 reads.
+        let s3 = run_stage2(&fs, &mut cache);
+        assert_eq!(s3.opens, 0);
+        assert_eq!(s3.report.stats.features_from_cache, 2);
+        assert_eq!(s3.report.same_pixels.len(), 1);
+    }
+
     /// A library of `n` files, `dupes` of which repeat the contents of earlier ones.
     fn big_library(n: usize, dupes: usize) -> MemFs {
         let mut fs = MemFs::default();
@@ -612,6 +1001,8 @@ mod tests {
                 roots: &roots,
                 exclude: &[],
                 read: ReadOptions { threads: 1, ..ReadOptions::default() },
+                decode: false,
+                decode_threads: 0,
                 batch: 3,
                 cancel: &cancel,
                 progress: &progress,
