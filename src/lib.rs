@@ -6,12 +6,18 @@
 #![deny(unsafe_code)]
 
 pub mod cache;
+pub mod decode;
 pub mod engine;
 pub mod exact;
+pub mod features;
 pub mod format;
+pub mod header;
 pub mod paths;
+pub mod phash;
 pub mod read;
 pub mod report;
 pub mod scan;
+#[cfg(windows)]
+pub mod wic;
 #[cfg(windows)]
 pub mod win;

@@ -28,7 +28,9 @@ struct Json<'a> {
     roots: Vec<String>,
     summary: Summary,
     groups: Vec<Group>,
+    same_pixels: Vec<SamePixelsJson>,
     hard_links: Vec<Vec<String>>,
+    skipped_images: Vec<SkippedImageJson<'a>>,
     failures: Vec<Failure<'a>>,
     skipped_folders: Vec<Skipped>,
 }
@@ -38,14 +40,40 @@ struct Summary {
     files: u64,
     images: u64,
     exact_groups: u64,
+    same_pixels_groups: u64,
     extra_copies: u64,
     extra_bytes: u64,
     from_cache: u64,
     moved: u64,
     read: u64,
     bytes_read: u64,
+    features_from_cache: u64,
+    decoded: u64,
+    skipped_images: u64,
     failures: u64,
     cancelled: bool,
+}
+
+#[derive(Serialize)]
+struct SamePixelsJson {
+    pixel_hash: String,
+    width: u32,
+    height: u32,
+    members: Vec<SamePixelsMemberJson>,
+}
+
+#[derive(Serialize)]
+struct SamePixelsMemberJson {
+    content_hash: String,
+    representative: String,
+}
+
+#[derive(Serialize)]
+struct SkippedImageJson<'a> {
+    path: String,
+    format: &'static str,
+    category: &'static str,
+    reason: &'a str,
 }
 
 #[derive(Serialize)]
@@ -106,6 +134,7 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
             files: r.stats.files,
             images: r.images,
             exact_groups: groups.len() as u64,
+            same_pixels_groups: r.same_pixels.len() as u64,
             extra_copies: extra_copies(r),
             extra_bytes: groups
                 .iter()
@@ -115,6 +144,9 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
             moved: r.stats.moved,
             read: r.stats.read,
             bytes_read: r.stats.bytes_read,
+            features_from_cache: r.stats.features_from_cache,
+            decoded: r.stats.decoded,
+            skipped_images: r.skipped_images.len() as u64,
             failures: r.failures.len() as u64,
             cancelled: r.cancelled,
         },
@@ -130,11 +162,38 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
                     .collect(),
             })
             .collect(),
+        same_pixels: r
+            .same_pixels
+            .iter()
+            .map(|g| SamePixelsJson {
+                pixel_hash: hex(&g.pixel_hash),
+                width: g.width,
+                height: g.height,
+                members: g
+                    .members
+                    .iter()
+                    .map(|m| SamePixelsMemberJson {
+                        content_hash: hex(&m.content_hash),
+                        representative: text(&m.representative),
+                    })
+                    .collect(),
+            })
+            .collect(),
         hard_links: r
             .grouping
             .hard_links
             .iter()
             .map(|c| c.paths.iter().map(|p| text(p)).collect())
+            .collect(),
+        skipped_images: r
+            .skipped_images
+            .iter()
+            .map(|s| SkippedImageJson {
+                path: text(&s.path),
+                format: s.kind.label(),
+                category: s.skip_kind.label(),
+                reason: &s.reason,
+            })
             .collect(),
         failures: r
             .failures

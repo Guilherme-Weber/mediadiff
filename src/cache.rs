@@ -387,6 +387,65 @@ impl Cache {
         Ok(())
     }
 
+    /// Writes many `(hash, data)` feature blobs in one transaction.
+    ///
+    /// # Errors
+    /// On a database error; nothing of the batch is written then.
+    pub fn put_features_batch(
+        &mut self,
+        rows: &[([u8; 32], Vec<u8>)],
+        pipeline: u32,
+        model: &str,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT OR REPLACE INTO features (hash, pipeline, model, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (hash, data) in rows {
+                st.execute(params![hash.as_slice(), pipeline, model, data.as_slice()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up many feature blobs in one read transaction. `found` receives the index in
+    /// `hashes` and the stored blob for each hit.
+    ///
+    /// # Errors
+    /// On a database error.
+    pub fn get_features_many<'h>(
+        &mut self,
+        hashes: impl IntoIterator<Item = &'h [u8; 32]>,
+        pipeline: u32,
+        model: &str,
+        mut found: impl FnMut(usize, Vec<u8>),
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "SELECT data FROM features WHERE hash = ?1 AND pipeline = ?2 AND model = ?3",
+            )?;
+            for (i, hash) in hashes.into_iter().enumerate() {
+                if let Some(data) = st
+                    .query_row(params![hash.as_slice(), pipeline, model], |r| {
+                        r.get::<_, Vec<u8>>(0)
+                    })
+                    .optional()?
+                {
+                    found(i, data);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The features of a content for one pipeline version and model.
     ///
     /// # Errors
@@ -567,6 +626,24 @@ mod tests {
             reason = "removes the test's own temp folder"
         )]
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn features_batch_and_lookup_many() {
+        let mut c = Cache::in_memory().unwrap();
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let h3 = [3u8; 32];
+        c.put_features_batch(&[(h1, b"abc".to_vec()), (h3, b"xyz".to_vec())], 1, "m")
+            .unwrap();
+        let mut got = Vec::new();
+        c.get_features_many([&h1, &h2, &h3], 1, "m", |i, b| got.push((i, b)))
+            .unwrap();
+        assert_eq!(got, [(0, b"abc".to_vec()), (2, b"xyz".to_vec())]);
+        let mut other_ver = Vec::new();
+        c.get_features_many([&h1, &h3], 2, "m", |i, b| other_ver.push((i, b)))
+            .unwrap();
+        assert!(other_ver.is_empty());
     }
 
     #[test]

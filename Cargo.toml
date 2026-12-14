@@ -20,30 +20,32 @@ test = false
 blake3 = "1.8.9"
 crossbeam-channel = "0.5.17"
 ctrlc = "3.5.4"
-fast_image_resize = { version = "6.2.0", optional = true }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"], optional = true }
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
 imagesize = { version = "0.15.0", optional = true }
 lexopt = "0.3.2"
 matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true }
-mozjpeg = { version = "0.10.13", optional = true }
+moxcms = "0.8.1"
+mozjpeg = "0.10.13"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"], optional = true }
-rayon = { version = "1.12.0", optional = true }
+png = "0.18.1"
+rayon = "1.12.0"
 redb = { version = "5.0.1", optional = true }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 usearch = { version = "2.26.6", optional = true }
 winapi-util = { version = "0.1.11", optional = true }
-windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"], optional = true }
 zune-jpeg = { version = "0.5.15", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [features]
-spikes = ["dep:image", "dep:imagesize", "dep:rayon", "dep:winapi-util"]
-# Native code (mozjpeg = libjpeg-turbo fork, built with cc and NASM), WIC and Win32 I/O: not built in CI.
-spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:ort", "dep:mozjpeg", "dep:zune-jpeg", "dep:fast_image_resize", "dep:windows"]
+spikes = ["dep:imagesize", "dep:winapi-util"]
+# Native code (ONNX Runtime, usearch, zune-jpeg): not built in CI.
+spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:ort", "dep:zune-jpeg"]
 # Stage 1 cache decision (examples/cache_bench.rs): both stores side by side.
 bench-cache = ["dep:redb"]
 
