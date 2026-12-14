@@ -10,15 +10,17 @@
 //! - files the cloud has not downloaded (offline / recall on data access) are skipped: reading
 //!   them would download the whole library;
 //! - excluded folders (and everything under them) are skipped;
-//! - size and date come from the directory listing itself, with no extra I/O per file;
+//! - size, date and (on Windows) the volume serial and file id come from the directory listing
+//!   itself, with no extra I/O per file: two paths with the same [`FileKey`] are hard links of
+//!   one physical file, known before anything is read;
 //! - the order is deterministic (children sorted by name), and a path reached twice (a root
 //!   inside another root) is listed once.
 
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::paths::{is_within, path_key};
 
@@ -32,6 +34,30 @@ pub const ATTR_OFFLINE: u32 = 0x1000;
 pub const ATTR_RECALL_ON_OPEN: u32 = 0x4_0000;
 /// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`.
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+
+/// The identity of a physical file: the serial number of its volume and its file id (128 bits,
+/// so ReFS ids fit). Two paths with the same key are hard links of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileKey {
+    pub volume: u64,
+    pub id: u128,
+}
+
+/// 100-nanosecond ticks between 1601-01-01 (the `FILETIME` epoch) and 1970-01-01.
+const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// A time as Windows stores it (`FILETIME`: 100 ns ticks since 1601), exact on Windows. 0 when
+/// unknown or out of range.
+#[must_use]
+pub fn filetime(t: Option<SystemTime>) -> i64 {
+    let ticks = |d: Duration| i64::try_from(d.as_nanos() / 100).ok();
+    let Some(t) = t else { return 0 };
+    let v = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => ticks(after).and_then(|x| FILETIME_UNIX_EPOCH.checked_add(x)),
+        Err(before) => ticks(before.duration()).and_then(|x| FILETIME_UNIX_EPOCH.checked_sub(x)),
+    };
+    v.unwrap_or(0)
+}
 
 /// What a directory entry is, without following it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +74,12 @@ pub struct EntryInfo {
     pub path: PathBuf,
     pub kind: EntryKind,
     pub size: u64,
-    pub modified: Option<SystemTime>,
+    /// Last write time, `FILETIME` ticks ([`filetime`]); 0 when unknown.
+    pub mtime: i64,
     /// Windows file attributes (`FILE_ATTRIBUTE_*`); 0 elsewhere.
     pub attributes: u32,
+    /// Volume serial and file id, when the listing gives them (NTFS and ReFS on Windows).
+    pub file_key: Option<FileKey>,
 }
 
 /// The filesystem as the scan sees it.
@@ -62,39 +91,50 @@ pub trait FsView {
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<EntryInfo>>;
 }
 
-/// The real filesystem. On Windows the listing (`FindNextFileW`) already carries size, date and
-/// attributes, so no file is opened.
+/// The real filesystem. On Windows the listing (`GetFileInformationByHandleEx` with
+/// `FileIdExtdDirectoryInfo`) already carries size, date, attributes and file id, so no file is
+/// opened; volumes that do not give file ids (FAT, some shares) fall back to `std::fs::read_dir`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealFs;
 
 impl FsView for RealFs {
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<EntryInfo>> {
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            let attributes = attributes_of(&meta);
-            let kind = if meta.file_type().is_symlink() || attributes & ATTR_REPARSE != 0 {
-                EntryKind::Link
-            } else if meta.is_dir() {
-                EntryKind::Dir
-            } else {
-                EntryKind::File
-            };
-            out.push(EntryInfo {
-                path: entry.path(),
-                kind,
-                size: meta.len(),
-                modified: meta.modified().ok(),
-                attributes,
-            });
+        #[cfg(windows)]
+        if let Some(entries) = crate::win::list_dir(dir)? {
+            return Ok(entries);
         }
-        Ok(out)
+        std_read_dir(dir)
     }
 }
 
+/// The portable listing: no file ids.
+fn std_read_dir(dir: &Path) -> io::Result<Vec<EntryInfo>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        let attributes = attributes_of(&meta);
+        let kind = if meta.file_type().is_symlink() || attributes & ATTR_REPARSE != 0 {
+            EntryKind::Link
+        } else if meta.is_dir() {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        out.push(EntryInfo {
+            path: entry.path(),
+            kind,
+            size: meta.len(),
+            mtime: filetime(meta.modified().ok()),
+            attributes,
+            file_key: None,
+        });
+    }
+    Ok(out)
+}
+
 /// `FILE_ATTRIBUTE_REPARSE_POINT`.
-const ATTR_REPARSE: u32 = 0x400;
+pub const ATTR_REPARSE: u32 = 0x400;
 
 #[cfg(windows)]
 fn attributes_of(meta: &std::fs::Metadata) -> u32 {
@@ -135,7 +175,9 @@ pub struct Skipped {
 pub struct FoundFile {
     pub path: PathBuf,
     pub size: u64,
-    pub modified: Option<SystemTime>,
+    /// `FILETIME` ticks; 0 when unknown.
+    pub mtime: i64,
+    pub file_key: Option<FileKey>,
 }
 
 /// Counts of files left out without a record each.
@@ -157,11 +199,19 @@ pub struct ScanOutcome {
     pub cancelled: bool,
 }
 
+/// Live counters of a scan, for a progress display.
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    pub folders: AtomicU64,
+    pub files: AtomicU64,
+}
+
 /// Options of a scan.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanOptions<'a> {
     pub exclude: &'a [PathBuf],
     pub cancel: Option<&'a AtomicBool>,
+    pub progress: Option<&'a ScanProgress>,
 }
 
 /// Lists every file under `roots`, following the rules in the module docs. The roots themselves
@@ -201,6 +251,9 @@ pub fn scan(fs: &impl FsView, roots: &[PathBuf], opts: ScanOptions<'_>) -> ScanO
                 }
             };
             out.folders += 1;
+            if let Some(p) = opts.progress {
+                p.folders.fetch_add(1, Ordering::Relaxed);
+            }
             entries.sort_by_cached_key(|e| path_key(&e.path));
             let mut subdirs = Vec::new();
             for e in entries {
@@ -250,10 +303,14 @@ pub fn scan(fs: &impl FsView, roots: &[PathBuf], opts: ScanOptions<'_>) -> ScanO
                         } else if e.size == 0 {
                             out.counts.empty += 1;
                         } else if seen_files.insert(path_key(&e.path)) {
+                            if let Some(p) = opts.progress {
+                                p.files.fetch_add(1, Ordering::Relaxed);
+                            }
                             out.files.push(FoundFile {
                                 path: e.path,
                                 size: e.size,
-                                modified: e.modified,
+                                mtime: e.mtime,
+                                file_key: e.file_key,
                             });
                         }
                     }
@@ -268,12 +325,16 @@ pub fn scan(fs: &impl FsView, roots: &[PathBuf], opts: ScanOptions<'_>) -> ScanO
 /// `FILE_ATTRIBUTE_DIRECTORY`.
 pub const ATTR_DIRECTORY: u32 = 0x10;
 
-/// In-memory filesystem for tests (and, later, fuzzing).
+/// In-memory filesystem for tests (and, later, fuzzing). Files can carry contents (for the
+/// reader), a file key (hard links share one) and a time; every open is counted.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct MemFs {
     entries: std::collections::BTreeMap<String, EntryInfo>,
     errors: std::collections::HashMap<String, String>,
+    contents: std::collections::HashMap<String, Vec<u8>>,
+    open_errors: std::collections::HashMap<String, String>,
+    pub opens: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -291,8 +352,9 @@ impl MemFs {
                 path: path.to_path_buf(),
                 kind,
                 size,
-                modified: None,
+                mtime: 0,
                 attributes,
+                file_key: None,
             },
         );
     }
@@ -323,6 +385,70 @@ impl MemFs {
 
     pub fn set_error(&mut self, dir: &Path, err: &str) {
         self.errors.insert(path_key(dir), err.to_owned());
+    }
+
+    /// A file with contents, a time and optionally a file key (hard links share one; with a
+    /// key, the contents are shared by every path that has it).
+    pub fn put(&mut self, path: &Path, data: &[u8], mtime: i64, key: Option<FileKey>) {
+        self.insert(path, EntryKind::File, data.len() as u64, 0);
+        if let Some(e) = self.entries.get_mut(&path_key(path)) {
+            e.mtime = mtime;
+            e.file_key = key;
+        }
+        self.contents.insert(path_key(path), data.to_vec());
+        if let Some(key) = key {
+            let peers: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.file_key == Some(key))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in peers {
+                self.contents.insert(k.clone(), data.to_vec());
+                if let Some(e) = self.entries.get_mut(&k) {
+                    e.size = data.len() as u64;
+                    e.mtime = mtime;
+                }
+            }
+        }
+    }
+
+    /// Removes a file (as if it was deleted or moved away).
+    pub fn forget(&mut self, path: &Path) {
+        self.entries.remove(&path_key(path));
+        self.contents.remove(&path_key(path));
+    }
+
+    /// Opening `path` fails with `err`.
+    pub fn set_open_error(&mut self, path: &Path, err: &str) {
+        self.open_errors.insert(path_key(path), err.to_owned());
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+impl crate::read::Opener for MemFs {
+    type File = io::Cursor<Vec<u8>>;
+
+    fn open(&self, path: &Path) -> io::Result<(Self::File, crate::read::FileMeta)> {
+        self.opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = path_key(path);
+        if let Some(err) = self.open_errors.get(&key) {
+            return Err(io::Error::other(err.clone()));
+        }
+        let (Some(e), Some(data)) = (self.entries.get(&key), self.contents.get(&key)) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "not found"));
+        };
+        let meta = crate::read::FileMeta {
+            size: data.len() as u64,
+            mtime: e.mtime,
+            file_key: e.file_key,
+        };
+        Ok((io::Cursor::new(data.clone()), meta))
     }
 }
 
@@ -360,6 +486,34 @@ mod tests {
             .iter()
             .map(|f| f.path.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn filetime_matches_the_windows_epoch() {
+        assert_eq!(filetime(None), 0);
+        assert_eq!(filetime(Some(SystemTime::UNIX_EPOCH)), FILETIME_UNIX_EPOCH);
+        let t = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_234_567_800);
+        assert_eq!(filetime(Some(t)), FILETIME_UNIX_EPOCH + 12_345_678);
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(filetime(Some(before)), FILETIME_UNIX_EPOCH - 10_000_000);
+    }
+
+    #[test]
+    fn progress_counts_folders_and_files() {
+        let mut fs = MemFs::default();
+        fs.add_file(&p(r"F:\lib\a.jpg"), 5);
+        fs.add_file(&p(r"F:\lib\s\b.jpg"), 5);
+        let progress = ScanProgress::default();
+        let out = scan(
+            &fs,
+            &[p(r"F:\lib")],
+            ScanOptions {
+                progress: Some(&progress),
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(progress.folders.load(Ordering::Relaxed), out.folders);
+        assert_eq!(progress.files.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -421,7 +575,7 @@ mod tests {
             &[p(r"F:\lib")],
             ScanOptions {
                 exclude: &exclude,
-                cancel: None,
+                ..ScanOptions::default()
             },
         );
         assert_eq!(names(&out), [r"F:\lib\hidden\h.jpg"]);
@@ -482,7 +636,7 @@ mod tests {
             &[p(r"F:\lib")],
             ScanOptions {
                 exclude: &exclude,
-                cancel: None,
+                ..ScanOptions::default()
             },
         );
         assert!(out.files.is_empty());
@@ -493,8 +647,8 @@ mod tests {
             &fs,
             &[p(r"F:\lib")],
             ScanOptions {
-                exclude: &[],
                 cancel: Some(&cancel),
+                ..ScanOptions::default()
             },
         );
         assert!(out.cancelled && out.files.is_empty());
@@ -518,7 +672,14 @@ mod tests {
         let sizes: Vec<u64> = out.files.iter().map(|f| f.size).collect();
         assert_eq!(sizes, [1, 2]);
         assert_eq!(out.counts.empty, 1);
-        assert!(out.files.iter().all(|f| f.modified.is_some()));
+        assert!(out.files.iter().all(|f| f.mtime > FILETIME_UNIX_EPOCH));
+        // NTFS gives file ids in the listing; different files never share one.
+        #[cfg(windows)]
+        {
+            let keys: Vec<_> = out.files.iter().map(|f| f.file_key).collect();
+            assert!(keys.iter().all(Option::is_some), "{keys:?}");
+            assert_ne!(keys[0], keys[1]);
+        }
         #[expect(
             clippy::disallowed_methods,
             reason = "removes the test's own temp folder"

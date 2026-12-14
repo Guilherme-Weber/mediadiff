@@ -52,6 +52,59 @@ impl Kind {
         )
     }
 
+    /// Every kind, in code order.
+    pub const ALL: [Self; 18] = [
+        Self::Jpeg,
+        Self::Png,
+        Self::Gif,
+        Self::WebP,
+        Self::Bmp,
+        Self::Tiff,
+        Self::Heif,
+        Self::Avif,
+        Self::JpegXl,
+        Self::Jpeg2000,
+        Self::Ico,
+        Self::Psd,
+        Self::Raw,
+        Self::Video,
+        Self::Audio,
+        Self::Document,
+        Self::Archive,
+        Self::Unknown,
+    ];
+
+    /// Stable number of the kind, stored in the cache. Never renumber: append new kinds.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Jpeg => 1,
+            Self::Png => 2,
+            Self::Gif => 3,
+            Self::WebP => 4,
+            Self::Bmp => 5,
+            Self::Tiff => 6,
+            Self::Heif => 7,
+            Self::Avif => 8,
+            Self::JpegXl => 9,
+            Self::Jpeg2000 => 10,
+            Self::Ico => 11,
+            Self::Psd => 12,
+            Self::Raw => 13,
+            Self::Video => 14,
+            Self::Audio => 15,
+            Self::Document => 16,
+            Self::Archive => 17,
+            Self::Unknown => 18,
+        }
+    }
+
+    /// The kind of a [`Kind::code`]; `None` for a code this version does not know.
+    #[must_use]
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.code() == code)
+    }
+
     /// Short lowercase label for reports.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -430,6 +483,18 @@ mod tests {
             Some(true)
         );
         assert_eq!(tail_looks_complete(Kind::WebP, b""), None);
+    }
+
+    #[test]
+    fn kind_codes_are_unique_and_round_trip() {
+        let mut codes: Vec<u8> = Kind::ALL.iter().map(|k| k.code()).collect();
+        for k in Kind::ALL {
+            assert_eq!(Kind::from_code(k.code()), Some(k));
+        }
+        codes.dedup();
+        assert_eq!(codes.len(), Kind::ALL.len());
+        assert_eq!(Kind::from_code(0), None);
+        assert_eq!(Kind::from_code(200), None);
     }
 
     proptest! {
