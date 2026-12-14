@@ -5,6 +5,13 @@
 
 #![deny(unsafe_code)]
 
+pub mod cache;
+pub mod engine;
+pub mod exact;
 pub mod format;
 pub mod paths;
+pub mod read;
+pub mod report;
 pub mod scan;
+#[cfg(windows)]
+pub mod win;
