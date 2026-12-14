@@ -7,7 +7,7 @@
 //! plus a summary. A second phase fully decodes a random sample to estimate corrupt files.
 //!
 //! Usage: cargo run --release --features spikes --example inventory -- <root> <out-dir>
-//!        [--threads N] [--sample N]
+//!        [--threads N] [--sample N] [--skip N] [--limit N] [--no-tail]
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -76,7 +76,11 @@ fn main() -> std::io::Result<()> {
     log.flush()?;
 
     // Phase 1: headers, in listing order, `threads` readers pulling chunks of 32 files.
-    let files = &found.files;
+    // `--skip`/`--limit` take a slice of the listing (used to probe the thread count).
+    let skip = flag("--skip", 0).min(found.files.len());
+    let limit = flag("--limit", usize::MAX).min(found.files.len() - skip);
+    let no_tail = args.iter().any(|a| a == "--no-tail");
+    let files = &found.files[skip..skip + limit];
     let rows: Vec<Mutex<Option<Row>>> = files.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -90,7 +94,7 @@ fn main() -> std::io::Result<()> {
                         break;
                     }
                     for i in start..(start + 32).min(files.len()) {
-                        let row = inspect(&files[i].path, files[i].size);
+                        let row = inspect(&files[i].path, files[i].size, no_tail);
                         *rows[i].lock().unwrap() = Some(row);
                         done.fetch_add(1, Ordering::Relaxed);
                     }
@@ -213,7 +217,10 @@ fn main() -> std::io::Result<()> {
         sum,
         "| kind | files | GiB | ext mismatch | animated | alpha | >8 bit | HDR hint | EXIF rot. | no end marker | read error |"
     )?;
-    writeln!(sum, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")?;
+    writeln!(
+        sum,
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    )?;
     let mut by_kind: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in &rows {
         by_kind
@@ -280,7 +287,10 @@ fn main() -> std::io::Result<()> {
         "",
     )?;
     let no_dims = images.iter().filter(|r| r.width == 0).count();
-    writeln!(sum, "Images without dimensions from the header: {no_dims}\n")?;
+    writeln!(
+        sum,
+        "Images without dimensions from the header: {no_dims}\n"
+    )?;
     let multi_link = rows.iter().filter(|r| r.links > 1).count();
     writeln!(sum, "Files with more than one hard link: {multi_link}\n")?;
     let mut ext_count: BTreeMap<&str, usize> = BTreeMap::new();
@@ -289,7 +299,11 @@ fn main() -> std::io::Result<()> {
     }
     let mut ext_sorted: Vec<_> = ext_count.into_iter().collect();
     ext_sorted.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    writeln!(sum, "Top extensions: {:?}\n", &ext_sorted[..ext_sorted.len().min(30)])?;
+    writeln!(
+        sum,
+        "Top extensions: {:?}\n",
+        &ext_sorted[..ext_sorted.len().min(30)]
+    )?;
 
     writeln!(
         sum,
@@ -414,7 +428,7 @@ fn full_decode(path: &Path) -> Result<(), String> {
     reader.decode().map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn inspect(path: &Path, size: u64) -> Row {
+fn inspect(path: &Path, size: u64, no_tail: bool) -> Row {
     let mut row = Row {
         ext: path
             .extension()
@@ -433,7 +447,9 @@ fn inspect(path: &Path, size: u64) -> Row {
         (&mut f).take(HEAD as u64).read_to_end(&mut head)?;
         let kind = format::sniff(&head, path);
         row.kind = Some(kind);
-        if size > HEAD as u64 {
+        if no_tail {
+            // Tail not read: one seek less per file.
+        } else if size > HEAD as u64 {
             let mut tail = [0u8; TAIL];
             f.seek(SeekFrom::End(-(TAIL as i64)))?;
             f.read_exact(&mut tail)?;
@@ -481,9 +497,8 @@ fn attributes(kind: Kind, head: &[u8], row: &mut Row) {
             // IHDR: bit depth at 24, color type at 25 (4 and 6 carry alpha); tRNS adds alpha.
             row.bits = head.get(24).copied();
             let ct = head.get(25).copied();
-            row.alpha = Some(
-                matches!(ct, Some(4 | 6)) || head.windows(4).take(HEAD).any(|w| w == b"tRNS"),
-            );
+            row.alpha =
+                Some(matches!(ct, Some(4 | 6)) || head.windows(4).take(HEAD).any(|w| w == b"tRNS"));
         }
         Kind::WebP => {
             if head.get(12..16) == Some(b"VP8X") {
@@ -503,8 +518,10 @@ fn attributes(kind: Kind, head: &[u8], row: &mut Row) {
             if let Some(p) = find(head, b"pixi") {
                 row.bits = head.get(p + 9).copied();
             }
-            row.alpha = Some(find(head, b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha").is_some()
-                || find(head, b"urn:mpeg:hevc:2015:auxid:1").is_some());
+            row.alpha = Some(
+                find(head, b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha").is_some()
+                    || find(head, b"urn:mpeg:hevc:2015:auxid:1").is_some(),
+            );
         }
         _ => {}
     }
