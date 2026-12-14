@@ -31,6 +31,8 @@ fn main() -> ort::Result<()> {
     };
     let batch: usize = opt("--batch", "4096").parse().unwrap();
     let ep = opt("--ep", "dml");
+    // `--queries Q` times only the first Q queries and extrapolates the full self-join.
+    let max_queries: usize = opt("--queries", "0").parse().unwrap();
 
     let bytes = std::fs::read(&vectors).expect("read vectors");
     let data: Vec<f32> = bytes
@@ -70,8 +72,13 @@ fn main() -> ort::Result<()> {
 
     let mut result: Vec<[(f32, u32); K]> = vec![[(f32::MIN, 0); K]; n];
     let t = Instant::now();
-    for start in (0..n).step_by(batch) {
-        let b = batch.min(n - start);
+    let nq = if max_queries == 0 {
+        n
+    } else {
+        max_queries.min(n)
+    };
+    for start in (0..nq).step_by(batch) {
+        let b = batch.min(nq - start);
         let q = Tensor::from_array((
             [b, DIM],
             data[start * DIM..(start + b) * DIM]
@@ -99,12 +106,13 @@ fn main() -> ort::Result<()> {
     }
     let secs = t.elapsed().as_secs_f64();
     println!(
-        "self-join top-{K} of {n} on {ep} in {secs:.1} s ({:.0} queries/s, batch {batch})",
-        n as f64 / secs
+        "top-{K} of {nq} queries x {n} on {ep} in {secs:.1} s ({:.0} queries/s, batch {batch}); full self-join estimated {:.0} s",
+        nq as f64 / secs,
+        n as f64 / (nq as f64 / secs)
     );
 
     // Check 200 queries against an exact f32 CPU computation.
-    let sample: Vec<usize> = (0..200).map(|i| (i * 7919 + 13) % n).collect();
+    let sample: Vec<usize> = (0..200).map(|i| (i * 7919 + 13) % nq).collect();
     let agree: usize = sample
         .par_iter()
         .map(|&i| {

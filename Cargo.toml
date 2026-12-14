@@ -59,6 +59,10 @@ required-features = ["spikes-native"]
 name = "knn_gpu"
 required-features = ["spikes-native"]
 
+[[example]]
+name = "embed"
+required-features = ["spikes-native"]
+
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
