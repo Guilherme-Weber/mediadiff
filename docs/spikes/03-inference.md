@@ -1,7 +1,7 @@
-# Spike c: embedding inference on the RTX 5070 Ti (partial)
+# Spike c: embedding inference on the RTX 5070 Ti
 
-Date: 2026-12-14. Status: **SSCD and neighbor search measured; DINOv2 and Windows ML pending**
-(next session). Export: `scripts/export-models.py`. Example: `examples/infer.rs` (feature
+Date: 2026-12-14. Status: **SSCD, DINOv2, neighbor search and the real pipeline measured;
+Windows ML and letterbox vs squash pending** (next session). Export: `scripts/export-models.py`. Example: `examples/infer.rs` (feature
 `spikes-native`). Raw output: `bench/infer-sscd.md` (out of git).
 
 ## Setup
@@ -36,6 +36,22 @@ ONNX file 98.2 MB.
 Throughput includes building the input tensor and copying it to the GPU on every run. The
 CUDA difference comes from TF32 math (default on this GPU); it is far below what separates
 two images.
+
+## DINOv2 ViT-S/14 and ViT-B/14 (224x224, CLS token, 384-d / 768-d)
+
+Architecture from the official repository through `torch.hub` (`facebookresearch/dinov2`,
+branch `main` on 2026-12-14, run with the user's approval), weights from the local official
+files above. Export parity (opset 17, dynamic batch, the 4 real images): cosine 1.0000000, max
+abs difference 7.1e-5 (S) and 3.0e-5 (B). ONNX files 88.4 MB (S) and 346.5 MB (B). Raw output:
+`bench/infer-dino.md`.
+
+| Model | EP | parity cos min | max abs diff | batch 1 img/s | batch 16 | batch 64 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DINOv2 ViT-S/14 | CPU | 1.000000 | 7.1e-5 | 35 | 49 | 38 |
+| DINOv2 ViT-S/14 | DirectML | 1.000000 | 8.7e-5 | 169 | 270 | 536 |
+| DINOv2 ViT-B/14 | CPU | 1.000000 | 3.0e-5 | 9 | 9 | 9 |
+| DINOv2 ViT-B/14 | DirectML | 1.000000 | 2.3e-5 | 127 | 200 | 274 |
+| SSCD (same run) | DirectML | 1.000000 | 4.4e-7 | 382 | 367 | 652 |
 
 ## Findings so far
 
@@ -162,12 +178,14 @@ Findings:
 11. **Pipeline sizing for Stage 1/3:** 8 readers, a decoding pool of about 4 threads is enough
     for the HDD's rate (12 is overkill), one inference thread with batch 64.
 
+12. **DINOv2 fits the budget on DirectML**: ViT-S 536 images/s, ViT-B 274, both above the
+    HDD's 161; SSCD + ViT-S together about 290 images/s. On the CPU, ViT-B (9 images/s) is
+    not usable for a full library. Whether DINOv2 earns its place (the yellow "similar" class:
+    bursts, same scene) is decided by spike d on labeled pairs; if it does, ViT-S is the
+    default and ViT-B only if it is clearly better there.
+
 ## Pending (next session)
 
-- **DINOv2 ViT-S/14 and ViT-B/14:** loading the official architecture through `torch.hub`
-  downloads and runs the code of `github.com/facebookresearch/dinov2`; the session's permission
-  check blocked running it without the trust prompt. Needs the user's decision (see
-  `CLAUDE.local.md`).
 - Windows ML (Windows App SDK; TensorRT-RTX EP for NVIDIA) vs plain DirectML.
 - Letterbox vs squash on extreme aspect ratios (9:20 phone captures, panoramas).
 - Spike d turns the cosine bands above into labeled pairs (true green / yellow / different)

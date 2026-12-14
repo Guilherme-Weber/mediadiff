@@ -37,7 +37,7 @@ def preprocess(path: pathlib.Path, size: int) -> np.ndarray:
 
 
 class DinoCls(torch.nn.Module):
-    """DINOv2 forward that returns the normalized CLS token (the model's own `forward`)."""
+    """DINOv2 forward that returns the layer-normalized CLS token (the model's own `forward`)."""
 
     def __init__(self, model: torch.nn.Module):
         super().__init__()
@@ -48,7 +48,9 @@ class DinoCls(torch.nn.Module):
 
 
 def load_dino(weights: pathlib.Path, arch: str) -> torch.nn.Module:
-    model = torch.hub.load("facebookresearch/dinov2", arch, pretrained=False)
+    # Downloads and runs the official repository's hubconf (approved by the user on
+    # 2026-12-14); the weights come from the local file, not from the hub.
+    model = torch.hub.load("facebookresearch/dinov2", arch, pretrained=False, trust_repo=True)
     state = torch.load(weights, map_location="cpu", weights_only=True)
     model.load_state_dict(state)
     return DinoCls(model).eval()
@@ -127,7 +129,10 @@ def main() -> None:
             "references": refs,
         }
         print(name, json.dumps(report[name]["parity"]))
-    (out_dir / "parity.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    parity = out_dir / "parity.json"
+    if parity.is_file():
+        report = {**json.loads(parity.read_text(encoding="utf-8")), **report}
+    parity.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"torch {torch.__version__}, onnx {onnx.__version__}, onnxruntime {ort.__version__}")
 
 
