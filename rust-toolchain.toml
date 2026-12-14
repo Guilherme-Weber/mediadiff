@@ -1,0 +1,6 @@
+# Pinned toolchain: a new Rust release (with new clippy lints) comes in only by explicit
+# decision, after running clippy and the tests. Update together with rust-version in Cargo.toml.
+# llvm-tools: cargo llvm-cov (coverage summary in CI).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt", "llvm-tools"]

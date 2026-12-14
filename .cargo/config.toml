@@ -1,0 +1,12 @@
+# Links the C runtime statically so mediadiff.exe runs on a clean Windows install,
+# without the Visual C++ Redistributable (vcruntime140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Dependency cooldown (Rust 1.100, RFC 3923): `cargo update` and `cargo add` skip versions published
+# less than 7 days ago; a malicious or broken release is usually yanked before then.
+# A full `cargo update` DOWNGRADES anything in Cargo.lock newer than the window (a recent security
+# fix, for example): check the Cargo.lock diff. To take one package inside the window on purpose:
+#   cargo update -p <crate> --config resolver.incompatible-publish-age='"allow"'
+[registry]
+global-min-publish-age = "7 days"

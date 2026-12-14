@@ -1,0 +1,89 @@
+name: ci
+
+# Formatting, lint, tests, coverage and dependency audit.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+  # Daily: new RustSec advisories show up even without a push to the repository.
+  schedule:
+    - cron: '41 9 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Pinned image and actions pinned by commit SHA.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      # The Stage 0 spikes (examples/) build only with their feature; lint them too.
+      - name: Clippy (spikes)
+        run: cargo clippy --all-targets --locked --features spikes -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      # Coverage summary only, no fixed target: a drop in a module a change touches is a reason
+      # to look at that change. Official release ZIP with a pinned SHA-256.
+      - name: Install cargo-llvm-cov
+        shell: pwsh
+        env:
+          CARGO_LLVM_COV_VERSION: '0.9.3'
+          CARGO_LLVM_COV_SHA256: '78eba0fce4fcd5cbca24c8cd902dc2a72eab86a16967fa119fffbd9d86d82379'
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'cargo-llvm-cov.zip'
+          $url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$env:CARGO_LLVM_COV_VERSION/cargo-llvm-cov-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:CARGO_LLVM_COV_SHA256) { throw "cargo-llvm-cov SHA-256 mismatch: $hash" }
+          $dest = Join-Path $env:RUNNER_TEMP 'cargo-llvm-cov'
+          Expand-Archive -Path $zip -DestinationPath $dest
+          $dest | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $dest 'cargo-llvm-cov.exe') llvm-cov --version
+      - name: Coverage
+        shell: pwsh
+        run: |
+          cargo llvm-cov --locked --no-report
+          if ($LASTEXITCODE -ne 0) { throw 'cargo llvm-cov failed' }
+          $summary = cargo llvm-cov report --summary-only
+          if ($LASTEXITCODE -ne 0) { throw 'cargo llvm-cov report failed' }
+          $summary
+          @('## Coverage', '', '```', $summary, '```') | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      # Official release ZIP with a pinned SHA-256 (install-action does not work on windows-2025:
+      # the image has no `unzip`).
+      - name: Install cargo-audit
+        shell: pwsh
+        env:
+          CARGO_AUDIT_VERSION: '0.23.0'
+          CARGO_AUDIT_SHA256: 'aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4'
+        run: |
+          $name = "cargo-audit-x86_64-pc-windows-msvc-v$env:CARGO_AUDIT_VERSION"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$env:CARGO_AUDIT_VERSION/$name.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:CARGO_AUDIT_SHA256) { throw "cargo-audit SHA-256 mismatch: $hash" }
+          $dest = Join-Path $env:RUNNER_TEMP 'cargo-audit'
+          Expand-Archive -Path $zip -DestinationPath $dest
+          Join-Path $dest $name | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $dest $name 'cargo-audit.exe') --version
+      # .cargo/audit.toml: warnings (yanked, unmaintained, unsound) fail too.
+      - name: Dependency audit
+        run: cargo audit
+      # Same check as .githooks/pre-commit, for clones without the hook. git grep exits 1 when
+      # nothing matches (fine) and 2+ on error (fails the step).
+      - name: No control characters in text files
+        shell: bash
+        run: |
+          bad=$(git grep -lP '[\x00-\x08\x0b\x0c\x0e-\x1f]' -- '*.rs' '*.md' '*.ps1' '*.toml' '*.json' '*.yml' '*.txt' '*.slint' '*.py' '*.csv') || [ $? -eq 1 ]
+          if [ -n "$bad" ]; then echo "control characters in: $bad"; exit 1; fi

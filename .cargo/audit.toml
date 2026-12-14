@@ -1,0 +1,5 @@
+# cargo audit warnings (yanked, unmaintained, unsound) fail like vulnerabilities, locally
+# and in CI. Accepting one requires listing its ID under [advisories] ignore.
+[output]
+deny = ["warnings"]
+quiet = false
