@@ -1,4 +1,4 @@
-//! Spike c, part 3: exact top-k self-join on the GPU through ONNX Runtime + DirectML.
+//! Spike c, part 3: exact top-k self-join on the GPU through ONNX Runtime + DirectML or CUDA.
 //!
 //! Runs the graphs of `scripts/build-knn-graph.py` (one f16 base chunk per graph, MatMul +
 //! TopK) for every block of queries, merges the per-chunk top-k on the CPU and checks a sample
@@ -52,6 +52,7 @@ fn main() -> ort::Result<()> {
             break;
         }
         let b = Session::builder(&env)?.with_optimization_level(GraphOptimizationLevel::Level3)?;
+        // The graphs multiply in f16, so CUDA's TF32 switch (fp32 math only) changes nothing.
         let mut b = if ep == "cuda" {
             b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?
         } else {
