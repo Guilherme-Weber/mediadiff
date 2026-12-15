@@ -84,14 +84,16 @@ impl ZoomState {
         self.center_y = self.center_y.clamp(half, 1.0 - half);
     }
 
-    /// Extracts the zoomed sub-rectangle from `img` (returns a clone when `zoom <= 1.01`).
+    /// Extracts the zoomed sub-rectangle from `img` (returns a clone when `zoom <= 1.01` or the
+    /// buffer is smaller than `width * height * 4`).
     #[must_use]
     pub fn slice_viewport(&self, img: &RgbaImage) -> RgbaImage {
-        if self.zoom <= 1.01 || img.width < 4 || img.height < 4 {
-            return img.clone();
-        }
         let w = img.width as usize;
         let h = img.height as usize;
+        let expected = w.saturating_mul(h).saturating_mul(4);
+        if self.zoom <= 1.01 || w < 4 || h < 4 || img.rgba.len() < expected {
+            return img.clone();
+        }
         let vw = ((w as f32 / self.zoom).round() as usize).clamp(2, w);
         let vh = ((h as f32 / self.zoom).round() as usize).clamp(2, h);
         let cx = (self.center_x * w as f32).round() as usize;
@@ -213,16 +215,15 @@ pub fn diff_heatmap(a: &RgbaImage, b: &RgbaImage, orient: u8) -> RgbaImage {
     let ra = verify::box_resize_rgba(a, w, h, true);
     let rb = verify::box_resize_rgba(&b_rot, w, h, true);
 
-    let n = (w as usize) * (h as usize);
-    let mut out = Vec::with_capacity(n * 4);
-    for (pa, pb) in ra
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(rb.rgba.as_chunks::<4>().0)
-        .take(n)
-    {
+    let n = (w as usize).saturating_mul(h as usize);
+    let mut out = vec![0u8; n * 4];
+    for (dst, (pa, pb)) in out.as_chunks_mut::<4>().0.iter_mut().zip(
+        ra.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rb.rgba.as_chunks::<4>().0),
+    ) {
         // Premultiply on mid-gray so alpha changes also light up clearly.
         let aa = f32::from(pa[3]) / 255.0;
         let ab = f32::from(pb[3]) / 255.0;
@@ -237,7 +238,7 @@ pub fn diff_heatmap(a: &RgbaImage, b: &RgbaImage, orient: u8) -> RgbaImage {
         // Amplify subtle differences: 0 -> 0.0, 64/255 -> 1.0 (gamma-boosted for clarity).
         let t = (dist / 64.0).clamp(0.0, 1.0).powf(0.65);
         let [r, g, bl] = high_contrast_ramp(t);
-        out.extend_from_slice(&[r, g, bl, 255]);
+        *dst = [r, g, bl, 255];
     }
     RgbaImage {
         width: w,
@@ -276,7 +277,8 @@ fn high_contrast_ramp(t: f32) -> [u8; 3] {
 pub fn draw_crop_box(img: &RgbaImage, crop: &CropMatch) -> RgbaImage {
     let mut out = img.clone();
     let (w, h) = (out.width, out.height);
-    if w < 4 || h < 4 {
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w < 4 || h < 4 || out.rgba.len() < expected {
         return out;
     }
     let x0 = crop.bbox.0.min(w - 1);

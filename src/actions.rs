@@ -859,19 +859,27 @@ pub fn write_manifest_new(dir: &Path, manifest: &BatchManifest) -> Result<PathBu
     )))
 }
 
-/// Loads a [`BatchManifest`] from disk and validates its schema version.
+/// Parses a [`BatchManifest`] from raw JSON bytes and validates its schema version.
 ///
 /// # Errors
-/// On I/O, JSON parse, or unsupported manifest version error.
-pub fn read_manifest(path: &Path) -> Result<BatchManifest, ActionError> {
-    let data = std::fs::read(path)?;
-    let manifest: BatchManifest = serde_json::from_slice(&data)?;
+/// On JSON parse or unsupported manifest version error.
+pub fn parse_manifest_bytes(data: &[u8]) -> Result<BatchManifest, ActionError> {
+    let manifest: BatchManifest = serde_json::from_slice(data)?;
     if manifest.version != MANIFEST_VERSION {
         return Err(ActionError::UnsupportedManifestVersion {
             found: manifest.version,
         });
     }
     Ok(manifest)
+}
+
+/// Loads a [`BatchManifest`] from disk and validates its schema version.
+///
+/// # Errors
+/// On I/O, JSON parse, or unsupported manifest version error.
+pub fn read_manifest(path: &Path) -> Result<BatchManifest, ActionError> {
+    let data = std::fs::read(path)?;
+    parse_manifest_bytes(&data)
 }
 
 /// Decodes a 64-character lowercase hex BLAKE3 hash.
