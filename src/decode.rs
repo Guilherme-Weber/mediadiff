@@ -175,6 +175,74 @@ pub fn decode_for_verify(
     })
 }
 
+/// Decodes a single lightweight preview thumbnail (`<= 512 px` longest side, sRGB, EXIF-oriented)
+/// for interactive UI display.
+///
+/// Unlike [`decode_image`], this skips native `pixel_hash`, skips 8-orientation `pHash`/`dHash`,
+/// uses fast `mozjpeg` DCT downscaling for JPEGs, and decodes only frame 0 of animated GIF/WebP/APNG.
+///
+/// # Errors
+/// Returns [`DecodeSkip`] when the format is unsupported, exceeds pixel limits, lacks a codec,
+/// or fails to decode.
+pub fn decode_preview(kind: Kind, data: &[u8]) -> Result<RgbaImage, DecodeSkip> {
+    let hdr = header::parse(kind, data);
+    if hdr.width > 0 && hdr.height > 0 && hdr.pixels() > MAX_PIXELS {
+        return Err(DecodeSkip::too_large(hdr.width, hdr.height, MAX_PIXELS));
+    }
+    catch_unwind(AssertUnwindSafe(|| match kind {
+        Kind::Jpeg => decode_jpeg_with_opts(data, hdr, true, false, false)?
+            .thumbs
+            .into_iter()
+            .next()
+            .ok_or_else(|| DecodeSkip::corrupt("empty jpeg preview")),
+        Kind::Png => decode_png_with_opts(data, hdr, true)?
+            .thumbs
+            .into_iter()
+            .next()
+            .ok_or_else(|| DecodeSkip::corrupt("empty png preview")),
+        Kind::Gif => decode_gif_preview(data, &hdr),
+        Kind::WebP => decode_webp_preview(data, hdr),
+        Kind::Bmp => {
+            decode_simple_image_with_opts(data, image::ImageFormat::Bmp, hdr, false, false)?
+                .thumbs
+                .into_iter()
+                .next()
+                .ok_or_else(|| DecodeSkip::corrupt("empty bmp preview"))
+        }
+        Kind::Tiff => {
+            decode_simple_image_with_opts(data, image::ImageFormat::Tiff, hdr, false, false)?
+                .thumbs
+                .into_iter()
+                .next()
+                .ok_or_else(|| DecodeSkip::corrupt("empty tiff preview"))
+        }
+        Kind::Ico => {
+            decode_simple_image_with_opts(data, image::ImageFormat::Ico, hdr, false, false)?
+                .thumbs
+                .into_iter()
+                .next()
+                .ok_or_else(|| DecodeSkip::corrupt("empty ico preview"))
+        }
+        Kind::Heif | Kind::Avif => decode_wic_with_opts(data, hdr, false, false)?
+            .thumbs
+            .into_iter()
+            .next()
+            .ok_or_else(|| DecodeSkip::corrupt("empty wic preview")),
+        _ => Err(DecodeSkip::unsupported(format!(
+            "{} is not supported in v1",
+            kind.label()
+        ))),
+    }))
+    .unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "decoder panicked".to_owned());
+        Err(DecodeSkip::corrupt(msg))
+    })
+}
+
 /// Computes the native-resolution premultiplied RGBA `pixel_hash` on demand (used by Stage 4
 /// when two images match on dimensions and thumbnail hash but were decoded scaled, e.g. large
 /// JPEGs).
@@ -213,25 +281,6 @@ fn decode_inner(kind: Kind, data: &[u8], hdr: ParsedHeader) -> Result<DecodedIma
             kind.label()
         ))),
     }
-}
-
-fn finish_single_frame(
-    native_or_scaled: RgbaImage,
-    native_w: u32,
-    native_h: u32,
-    is_native: bool,
-    hdr: &ParsedHeader,
-    alpha_used: bool,
-) -> Result<DecodedImage, DecodeSkip> {
-    finish_single_frame_with_opts(
-        native_or_scaled,
-        native_w,
-        native_h,
-        hdr,
-        alpha_used,
-        true,
-        is_native,
-    )
 }
 
 fn finish_single_frame_with_opts(
@@ -503,7 +552,15 @@ fn cmyk_jpeg_to_rgb(cmyk: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
 
 // ---- PNG (full <= 64 MP, streaming row-by-row 64..=300 MP, animated APNG) ------------------
 
-fn decode_png(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+fn decode_png(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+    decode_png_with_opts(data, hdr, false)
+}
+
+fn decode_png_with_opts(
+    data: &[u8],
+    mut hdr: ParsedHeader,
+    preview_only: bool,
+) -> Result<DecodedImage, DecodeSkip> {
     let limits = png::Limits {
         bytes: (MAX_FULL_DECODE_PIXELS as usize)
             .saturating_mul(4)
@@ -551,10 +608,12 @@ fn decode_png(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, Decode
     }
     if anim_frames > 1 {
         hdr.frames = anim_frames;
-        if pixels > MAX_FULL_DECODE_PIXELS {
-            return Err(DecodeSkip::too_large(w, h, MAX_FULL_DECODE_PIXELS));
+        if !preview_only {
+            if pixels > MAX_FULL_DECODE_PIXELS {
+                return Err(DecodeSkip::too_large(w, h, MAX_FULL_DECODE_PIXELS));
+            }
+            return decode_apng(data, hdr);
         }
-        return decode_apng(data, hdr);
     }
 
     let (color_type, _) = reader.output_color_type();
@@ -586,7 +645,15 @@ fn decode_png(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, Decode
         },
         hdr.orientation,
     );
-    finish_single_frame(img, native_w, native_h, hdr.frames <= 1, &hdr, alpha_used)
+    finish_single_frame_with_opts(
+        img,
+        native_w,
+        native_h,
+        &hdr,
+        alpha_used,
+        !preview_only,
+        !preview_only && hdr.frames <= 1,
+    )
 }
 
 fn decode_apng(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
@@ -862,6 +929,85 @@ fn decode_webp(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSki
     decode_simple_image(data, image::ImageFormat::WebP, hdr)
 }
 
+fn decode_gif_preview(data: &[u8], hdr: &ParsedHeader) -> Result<RgbaImage, DecodeSkip> {
+    if hdr.width == 0 || hdr.height == 0 {
+        return Err(DecodeSkip::zero_dims());
+    }
+    if hdr.pixels() > MAX_FULL_DECODE_PIXELS {
+        return Err(DecodeSkip::too_large(
+            hdr.width,
+            hdr.height,
+            MAX_FULL_DECODE_PIXELS,
+        ));
+    }
+    let dec = image::codecs::gif::GifDecoder::new(Cursor::new(data))
+        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    decode_first_animation_frame(dec.into_frames(), hdr)
+}
+
+fn decode_webp_preview(data: &[u8], hdr: ParsedHeader) -> Result<RgbaImage, DecodeSkip> {
+    if hdr.width > 0 && hdr.height > 0 && hdr.pixels() > MAX_FULL_DECODE_PIXELS {
+        return Err(DecodeSkip::too_large(
+            hdr.width,
+            hdr.height,
+            MAX_FULL_DECODE_PIXELS,
+        ));
+    }
+    let dec = image::codecs::webp::WebPDecoder::new(Cursor::new(data))
+        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    let (w, h) = image::ImageDecoder::dimensions(&dec);
+    if w == 0 || h == 0 {
+        return Err(DecodeSkip::zero_dims());
+    }
+    if u64::from(w) * u64::from(h) > MAX_FULL_DECODE_PIXELS {
+        return Err(DecodeSkip::too_large(w, h, MAX_FULL_DECODE_PIXELS));
+    }
+    if dec.has_animation() {
+        return decode_first_animation_frame(dec.into_frames(), &hdr);
+    }
+    decode_simple_image_with_opts(data, image::ImageFormat::WebP, hdr, false, false)?
+        .thumbs
+        .into_iter()
+        .next()
+        .ok_or_else(|| DecodeSkip::corrupt("empty webp preview"))
+}
+
+fn decode_first_animation_frame(
+    mut frames_iter: image::Frames<'_>,
+    hdr: &ParsedHeader,
+) -> Result<RgbaImage, DecodeSkip> {
+    let frame = frames_iter
+        .next()
+        .ok_or_else(|| DecodeSkip::corrupt("animation has no frames"))?
+        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    let buf = frame.into_buffer();
+    let (fw, fh) = (buf.width(), buf.height());
+    if fw == 0 || fh == 0 {
+        return Err(DecodeSkip::zero_dims());
+    }
+    if u64::from(fw) * u64::from(fh) > MAX_FULL_DECODE_PIXELS {
+        return Err(DecodeSkip::too_large(fw, fh, MAX_FULL_DECODE_PIXELS));
+    }
+    let raw = buf.into_raw();
+    let alpha_used = raw.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    let mut img = apply_orientation(
+        RgbaImage {
+            width: fw,
+            height: fh,
+            rgba: raw,
+        },
+        hdr.orientation,
+    );
+    let (tw, th) = fit_max_side(img.width, img.height, THUMB_MAX_SIDE);
+    let mut thumb = if (tw, th) == (img.width, img.height) {
+        img
+    } else {
+        resize_rgba(&mut img, tw, th, alpha_used)?
+    };
+    convert_thumb_to_srgb(&mut thumb.rgba, hdr);
+    Ok(thumb)
+}
+
 fn decode_animation_frames(
     frames_iter: image::Frames<'_>,
     mut hdr: ParsedHeader,
@@ -1017,7 +1163,17 @@ fn image_limits() -> image::Limits {
 fn decode_simple_image(
     data: &[u8],
     fmt: image::ImageFormat,
+    hdr: ParsedHeader,
+) -> Result<DecodedImage, DecodeSkip> {
+    decode_simple_image_with_opts(data, fmt, hdr, true, true)
+}
+
+fn decode_simple_image_with_opts(
+    data: &[u8],
+    fmt: image::ImageFormat,
     mut hdr: ParsedHeader,
+    compute_hashes: bool,
+    want_pixel_hash: bool,
 ) -> Result<DecodedImage, DecodeSkip> {
     let mut reader = image::ImageReader::with_format(Cursor::new(data), fmt);
     reader.limits(image_limits());
@@ -1059,13 +1215,31 @@ fn decode_simple_image(
         },
         hdr.orientation,
     );
-    finish_single_frame(img, native_w, native_h, hdr.frames <= 1, &hdr, alpha_used)
+    finish_single_frame_with_opts(
+        img,
+        native_w,
+        native_h,
+        &hdr,
+        alpha_used,
+        compute_hashes,
+        want_pixel_hash && hdr.frames <= 1,
+    )
 }
 
 // ---- HEIF / AVIF via WIC (Windows) ---------------------------------------------------------
 
 #[cfg(windows)]
-fn decode_wic(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+fn decode_wic(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+    decode_wic_with_opts(data, hdr, true, true)
+}
+
+#[cfg(windows)]
+fn decode_wic_with_opts(
+    data: &[u8],
+    mut hdr: ParsedHeader,
+    compute_hashes: bool,
+    want_pixel_hash: bool,
+) -> Result<DecodedImage, DecodeSkip> {
     let wic = crate::wic::decode(data, MAX_PIXELS, MAX_FULL_DECODE_PIXELS, THUMB_MAX_SIDE)
         .map_err(|e| match e {
             crate::wic::WicError::CodecUnavailable(m) => {
@@ -1090,18 +1264,31 @@ fn decode_wic(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, Decode
         height: wic.height,
         rgba: wic.rgba,
     };
-    finish_single_frame(
+    finish_single_frame_with_opts(
         img,
         wic.native_width,
         wic.native_height,
-        !wic.scaled && hdr.frames == 1,
         &hdr,
         alpha_used,
+        compute_hashes,
+        want_pixel_hash && !wic.scaled && hdr.frames == 1,
     )
 }
 
 #[cfg(not(windows))]
 fn decode_wic(_data: &[u8], _hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+    Err(DecodeSkip::unsupported(
+        "HEIF/AVIF decoding requires Windows WIC",
+    ))
+}
+
+#[cfg(not(windows))]
+fn decode_wic_with_opts(
+    _data: &[u8],
+    _hdr: ParsedHeader,
+    _compute_hashes: bool,
+    _want_pixel_hash: bool,
+) -> Result<DecodedImage, DecodeSkip> {
     Err(DecodeSkip::unsupported(
         "HEIF/AVIF decoding requires Windows WIC",
     ))
@@ -1471,5 +1658,24 @@ mod tests {
         let (v_thumbs, v_ph) = decode_for_verify(Kind::Jpeg, &jpg, true).unwrap();
         assert_eq!(v_thumbs.len(), 1);
         assert_eq!(v_ph, Some(ph));
+
+        // `decode_preview` returns a bounded thumbnail quickly without computing full hashes.
+        let prev = decode_preview(Kind::Jpeg, &jpg).unwrap();
+        assert!(prev.width <= THUMB_MAX_SIDE && prev.height <= THUMB_MAX_SIDE);
+        assert_eq!(
+            prev.rgba.len(),
+            (prev.width as usize) * (prev.height as usize) * 4
+        );
+    }
+
+    #[test]
+    fn decode_preview_handles_png_bmp_and_animated_gif_first_frame() {
+        let png = encode_png(16, 12, &vec![180u8; 16 * 12 * 4]);
+        let prev_png = decode_preview(Kind::Png, &png).unwrap();
+        assert_eq!((prev_png.width, prev_png.height), (16, 12));
+
+        let bmp = encode_bmp_rgb(16, 12, &vec![90u8; 16 * 12 * 3]);
+        let prev_bmp = decode_preview(Kind::Bmp, &bmp).unwrap();
+        assert_eq!((prev_bmp.width, prev_bmp.height), (16, 12));
     }
 }

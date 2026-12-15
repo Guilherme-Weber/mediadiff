@@ -178,9 +178,8 @@ impl ImageLru {
         }
     }
 
-    /// Returns a cached preview image for `path`, or decodes it on demand from disk using the
-    /// project's bounded decoder.
-    pub fn get_or_load(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
+    /// Returns a cached preview image for `path` without touching disk (O(1) memory hit).
+    pub fn get_cached(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
         let key = path_key(path);
         if let Some((img, _)) = self.map.get(&key) {
             let arc = Arc::clone(img);
@@ -188,18 +187,33 @@ impl ImageLru {
             self.order.push_back(key);
             return Some(arc);
         }
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_FILE_BYTES {
-            return None;
+        None
+    }
+
+    /// Returns a cached preview image for `path`, or decodes it on demand from disk using the
+    /// project's lightweight preview decoder.
+    pub fn get_or_load(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
+        if let Some(arc) = self.get_cached(path) {
+            return Some(arc);
         }
-        let bytes = std::fs::read(path).ok()?;
-        let kind = format::sniff(&bytes[..bytes.len().min(format::SNIFF_LEN)], path);
-        let decoded = decode::decode_image(kind, &bytes).ok()?;
-        let thumb = decoded.thumbs.into_iter().next()?;
-        let arc = Arc::new(thumb);
+        let arc = load_preview_from_disk(path)?;
         self.insert(path, Arc::clone(&arc));
         Some(arc)
     }
+}
+
+/// Reads and decodes a lightweight preview thumbnail (`<= 512 px`) from disk without touching an
+/// [`ImageLru`] lock, safe to call on background worker threads.
+#[must_use]
+pub fn load_preview_from_disk(path: &Path) -> Option<Arc<RgbaImage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let kind = format::sniff(&bytes[..bytes.len().min(format::SNIFF_LEN)], path);
+    let thumb = decode::decode_preview(kind, &bytes).ok()?;
+    Some(Arc::new(thumb))
 }
 
 /// Generates a high-contrast visual difference heatmap between `a` and `b` (oriented by `orient`).

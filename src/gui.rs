@@ -8,12 +8,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crossbeam_channel::Sender;
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak,
 };
 
 use crate::actions::{self, ActionKind, RealActionBackend};
@@ -43,6 +44,53 @@ pub struct UiOptions {
     pub cache_path: PathBuf,
     pub model_path: Option<PathBuf>,
     pub lang: Lang,
+}
+
+/// Payload returned by background session loading.
+struct LoadedSessionData {
+    path: PathBuf,
+    roots: Vec<PathBuf>,
+    stored_greens: Vec<StoredGreenGroup>,
+    green_groups: Vec<GreenGroup>,
+    yellow_alerts: Vec<StoredYellowAlert>,
+    decisions: HashMap<(u64, String), Decision>,
+    disposed_keys: HashSet<String>,
+    folder_pairs: Vec<FolderPairSummary>,
+    batches: Vec<SessionBatch>,
+}
+
+/// Request sent to the persistent background preview worker thread.
+struct PreviewRequest {
+    req_id: u64,
+    lang: Lang,
+    left_path: PathBuf,
+    right_path: PathBuf,
+    left_cached: Option<Arc<RgbaImage>>,
+    right_cached: Option<Arc<RgbaImage>>,
+    want_diff: bool,
+    orient: u8,
+    mtime_paths: Vec<PathBuf>,
+    prefetch: Vec<PathBuf>,
+}
+
+/// Events produced by background threads and drained on the Slint UI thread.
+enum AsyncEvent {
+    PreviewReady {
+        req_id: u64,
+        left: Option<(PathBuf, Arc<RgbaImage>)>,
+        right: Option<(PathBuf, Arc<RgbaImage>)>,
+        diff: Option<((String, String, u8), Arc<RgbaImage>)>,
+        mtimes: Vec<(String, Option<u64>)>,
+    },
+    Prefetched {
+        path: PathBuf,
+        img: Arc<RgbaImage>,
+    },
+    SessionLoaded {
+        path: PathBuf,
+        result: Result<Box<LoadedSessionData>, String>,
+    },
+    ScanFinished(Result<PathBuf, String>),
 }
 
 /// UI-side application state owned on the Slint event-loop thread.
@@ -78,14 +126,24 @@ struct AppState {
     zoom: ZoomState,
     active_crop: Option<CropMatch>,
     lru: ImageLru,
+    mtime_cache: HashMap<String, Option<u64>>,
+    diff_cache: Option<((String, String, u8), Arc<RgbaImage>)>,
 
-    // Background scan cancellation handle and UI completion poll timer.
+    // Background worker channels and shared state.
+    preview_tx: Sender<PreviewRequest>,
+    preview_gen: Arc<AtomicU64>,
+    events: Arc<Mutex<Vec<AsyncEvent>>>,
     scan_cancel: Option<Arc<AtomicBool>>,
-    scan_timer: Option<slint::Timer>,
+    loading_session: bool,
 }
 
 impl AppState {
-    fn new(opts: &UiOptions) -> Self {
+    fn new(
+        opts: &UiOptions,
+        preview_tx: Sender<PreviewRequest>,
+        preview_gen: Arc<AtomicU64>,
+        events: Arc<Mutex<Vec<AsyncEvent>>>,
+    ) -> Self {
         Self {
             lang: opts.lang,
             cache_path: opts.cache_path.clone(),
@@ -111,8 +169,13 @@ impl AppState {
             zoom: ZoomState::default(),
             active_crop: None,
             lru: ImageLru::default(),
+            mtime_cache: HashMap::new(),
+            diff_cache: None,
+            preview_tx,
+            preview_gen,
+            events,
             scan_cancel: None,
-            scan_timer: None,
+            loading_session: false,
         }
     }
 
@@ -135,44 +198,18 @@ impl AppState {
             .join("session.sqlite")
     }
 
-    fn load_from_session(&mut self, path: &Path) -> Result<(), String> {
-        let sess = ReviewSession::open(path).map_err(|e| e.to_string())?;
-        let roots = sess.roots().map_err(|e| e.to_string())?;
-        let stored_greens = sess.green_groups().map_err(|e| e.to_string())?;
-        let green_groups: Vec<GreenGroup> = stored_greens
-            .iter()
-            .map(StoredGreenGroup::to_green_group)
-            .collect();
-        let yellow_alerts = sess.yellow_alerts().map_err(|e| e.to_string())?;
-        let decisions = sess.decisions().map_err(|e| e.to_string())?;
-        let batches = sess.batches().map_err(|e| e.to_string())?;
-        let mut disposed_keys = HashSet::new();
-        for b in batches.iter().filter(|b| !b.undone) {
-            if let Some(mp) = &b.manifest_path
-                && let Ok(m) = actions::read_manifest(mp)
-            {
-                for e in &m.entries {
-                    if matches!(
-                        e.status,
-                        actions::EntryStatus::Moved | actions::EntryStatus::Recycled
-                    ) {
-                        disposed_keys.insert(path_key(&e.src));
-                    }
-                }
-            }
-        }
-        let folder_pairs = crate::session::folder_pair_summaries(&green_groups);
-
-        self.session_path = Some(path.to_path_buf());
+    fn apply_loaded_session(&mut self, data: LoadedSessionData) -> Result<(), String> {
+        let sess = ReviewSession::open(&data.path).map_err(|e| e.to_string())?;
+        self.session_path = Some(data.path);
         self.session = Some(sess);
-        self.roots = roots;
-        self.stored_greens = stored_greens;
-        self.green_groups = green_groups;
-        self.yellow_alerts = yellow_alerts;
-        self.decisions = decisions;
-        self.disposed_keys = disposed_keys;
-        self.folder_pairs = folder_pairs;
-        self.batches = batches;
+        self.roots = data.roots;
+        self.stored_greens = data.stored_greens;
+        self.green_groups = data.green_groups;
+        self.yellow_alerts = data.yellow_alerts;
+        self.decisions = data.decisions;
+        self.disposed_keys = data.disposed_keys;
+        self.folder_pairs = data.folder_pairs;
+        self.batches = data.batches;
         self.selected_green = (!self.green_groups.is_empty()).then_some(0);
         self.selected_yellow = (!self.yellow_alerts.is_empty()).then_some(0);
         self.selected_member = 1;
@@ -180,6 +217,7 @@ impl AppState {
         self.folder_preview = None;
         self.folder_downgrade_confirmed = false;
         self.active_crop = None;
+        self.diff_cache = None;
         self.zoom.reset();
         Ok(())
     }
@@ -240,24 +278,129 @@ impl AppState {
 /// Returns an error if the Slint window fails to initialize or run.
 pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
     let ui = MainWindow::new()?;
-    let state = Rc::new(RefCell::new(AppState::new(opts)));
+    let (preview_tx, preview_rx) = crossbeam_channel::unbounded::<PreviewRequest>();
+    let preview_gen = Arc::new(AtomicU64::new(0));
+    let events: Arc<Mutex<Vec<AsyncEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Spawn persistent background preview & metadata worker (keeps the UI thread 100% non-blocking).
+    spawn_preview_worker(
+        preview_rx,
+        Arc::clone(&preview_gen),
+        Arc::clone(&events),
+        ui.as_weak(),
+    );
+
+    let state = Rc::new(RefCell::new(AppState::new(
+        opts,
+        preview_tx,
+        preview_gen,
+        events,
+    )));
 
     apply_strings(&ui, opts.lang);
     ui.set_status_text(SharedString::from(i18n::labels(opts.lang).status_ready));
 
-    // Load an initial saved session when provided on the CLI (`mediadiff ui --session <file>`).
+    // ---- Drain async background events on the UI thread ----
+    {
+        let ui_w = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_poll_async_results(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let drained: Vec<AsyncEvent> = {
+                let ev_arc = Arc::clone(&st.borrow().events);
+                let mut guard = ev_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            for ev in drained {
+                match ev {
+                    AsyncEvent::PreviewReady {
+                        req_id,
+                        left,
+                        right,
+                        diff,
+                        mtimes,
+                    } => {
+                        let (is_current, had_mtimes) = {
+                            let mut s = st.borrow_mut();
+                            let had_m = !mtimes.is_empty();
+                            for (k, v) in mtimes {
+                                s.mtime_cache.insert(k, v);
+                            }
+                            if let Some((p, img)) = left {
+                                s.lru.insert(&p, img);
+                            }
+                            if let Some((p, img)) = right {
+                                s.lru.insert(&p, img);
+                            }
+                            if let Some(d) = diff {
+                                s.diff_cache = Some(d);
+                            }
+                            (req_id == s.preview_gen.load(Ordering::Relaxed), had_m)
+                        };
+                        if is_current {
+                            ui.set_preview_loading(false);
+                            ui.set_preview_progress(1.0);
+                            if had_mtimes && ui.get_active_tab() == 0 {
+                                refresh_active_green(&ui, &st);
+                            } else {
+                                refresh_comparer_images(&ui, &st);
+                            }
+                        }
+                    }
+                    AsyncEvent::Prefetched { path, img } => {
+                        st.borrow_mut().lru.insert(&path, img);
+                    }
+                    AsyncEvent::SessionLoaded { path, result } => {
+                        st.borrow_mut().loading_session = false;
+                        ui.set_loading_session(false);
+                        ui.set_busy_bar_visible(false);
+                        let lang = st.borrow().lang;
+                        match result {
+                            Ok(data) => {
+                                let res = st.borrow_mut().apply_loaded_session(*data);
+                                match res {
+                                    Ok(()) => {
+                                        refresh_all(&ui, &st);
+                                        let msg = if lang == Lang::PtBr {
+                                            format!("Sessão aberta: {}", path.display())
+                                        } else {
+                                            format!("Session loaded: {}", path.display())
+                                        };
+                                        ui.set_status_text(SharedString::from(msg));
+                                    }
+                                    Err(e) => {
+                                        ui.set_status_text(SharedString::from(format!(
+                                            "Error: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                ui.set_status_text(SharedString::from(format!("Error: {e}")));
+                            }
+                        }
+                    }
+                    AsyncEvent::ScanFinished(result) => {
+                        ui.set_scanning(false);
+                        st.borrow_mut().scan_cancel = None;
+                        match result {
+                            Ok(sp) => {
+                                start_session_load(&ui, &st, sp);
+                            }
+                            Err(msg) => {
+                                ui.set_busy_bar_visible(false);
+                                ui.set_status_text(SharedString::from(msg));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Load an initial saved session asynchronously when provided on the CLI.
     if let Some(sess_path) = &opts.initial_session {
-        let load_res = state.borrow_mut().load_from_session(sess_path);
-        match load_res {
-            Ok(()) => {
-                refresh_all(&ui, &state);
-                let msg = format!("Sessão carregada: {}", sess_path.display());
-                ui.set_status_text(SharedString::from(msg));
-            }
-            Err(e) => {
-                ui.set_status_text(SharedString::from(format!("Erro ao abrir sessão: {e}")));
-            }
-        }
+        start_session_load(&ui, &state, sess_path.clone());
     }
 
     // ---- Tab switching (refreshes comparer / preview for the newly active tab) ----
@@ -300,7 +443,7 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // ---- Open saved session ----
+    // ---- Open saved session (background thread with progress bar) ----
     {
         let ui_w = ui.as_weak();
         let st = Rc::clone(&state);
@@ -309,23 +452,13 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                 .add_filter("mediadiff session", &["sqlite", "db"])
                 .pick_file();
             let Some(path) = picked else { return };
-            let res = st.borrow_mut().load_from_session(&path);
             if let Some(ui) = ui_w.upgrade() {
-                match res {
-                    Ok(()) => {
-                        refresh_all(&ui, &st);
-                        ui.set_status_text(SharedString::from(format!(
-                            "Sessão aberta: {}",
-                            path.display()
-                        )));
-                    }
-                    Err(e) => ui.set_status_text(SharedString::from(format!("Erro: {e}"))),
-                }
+                start_session_load(&ui, &st, path);
             }
         });
     }
 
-    // ---- Scan folder (background thread with live progress) ----
+    // ---- Scan folder (background thread with live progress bar) ----
     {
         let ui_w = ui.as_weak();
         let st = Rc::clone(&state);
@@ -333,9 +466,9 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
             let Some(folder) = rfd::FileDialog::new().pick_folder() else {
                 return;
             };
-            let (cache_path, model_path, session_path, cancel) = {
+            let (cache_path, model_path, session_path, cancel, lang, events) = {
                 let mut s = st.borrow_mut();
-                if s.scan_cancel.is_some() {
+                if s.scan_cancel.is_some() || s.loading_session {
                     return;
                 }
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -345,38 +478,47 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                     s.model_path.clone(),
                     s.default_session_path(),
                     cancel,
+                    s.lang,
+                    Arc::clone(&s.events),
                 )
             };
             if let Some(ui) = ui_w.upgrade() {
+                let lbl = if lang == Lang::PtBr {
+                    format!("Varrendo {}...", folder.display())
+                } else {
+                    format!("Scanning {}...", folder.display())
+                };
                 ui.set_scanning(true);
-                ui.set_status_text(SharedString::from(format!(
-                    "Varrendo {}...",
-                    folder.display()
-                )));
+                ui.set_busy_bar_visible(true);
+                ui.set_busy_indeterminate(true);
+                ui.set_busy_progress(0.0);
+                ui.set_busy_label(SharedString::from(&lbl));
+                ui.set_busy_percent_label(SharedString::from("..."));
+                ui.set_status_text(SharedString::from(lbl));
             }
-            let lang = st.borrow().lang;
             let progress = Arc::new(Progress::default());
             let ui_prog = ui_w.clone();
             let prog_poll = Arc::clone(&progress);
             let done_flag = Arc::new(AtomicBool::new(false));
             let done_poll = Arc::clone(&done_flag);
-            let scan_result: Arc<Mutex<Option<Result<PathBuf, String>>>> =
-                Arc::new(Mutex::new(None));
-            let scan_result_worker = Arc::clone(&scan_result);
 
-            // Progress reporter thread.
+            // Live progress bar & status reporter thread.
             std::thread::spawn(move || {
                 while !done_poll.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(250));
-                    let msg = format_progress(&prog_poll, lang);
+                    std::thread::sleep(Duration::from_millis(200));
+                    let (msg, frac, indet, pct) = format_progress_bar(&prog_poll, lang);
                     let _ = ui_prog.upgrade_in_event_loop(move |ui| {
+                        ui.set_busy_label(SharedString::from(&msg));
+                        ui.set_busy_progress(frac);
+                        ui.set_busy_indeterminate(indet);
+                        ui.set_busy_percent_label(SharedString::from(pct));
                         ui.set_status_text(SharedString::from(msg));
                     });
                 }
             });
 
-            // Spawn scan worker; stores final result in `scan_result_worker` so the UI timer
-            // reloads the session ONLY on `Ok(path)` and never reloads a stale session on error/cancel.
+            // Spawn scan worker; notifies UI via `AsyncEvent::ScanFinished`.
+            let ui_done = ui_w.clone();
             std::thread::spawn(move || {
                 let result: Result<PathBuf, String> = (|| {
                     let abs_root = std::path::absolute(&folder).map_err(|e| e.to_string())?;
@@ -431,65 +573,23 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                             "Scan cancelled (progress saved in cache).".into()
                         });
                     }
+                    let saving_lbl = if lang == Lang::PtBr {
+                        "Salvando sessão de revisão SQLite..."
+                    } else {
+                        "Saving SQLite review session..."
+                    };
+                    let _ = ui_done.upgrade_in_event_loop(move |ui| {
+                        ui.set_busy_indeterminate(true);
+                        ui.set_busy_label(SharedString::from(saving_lbl));
+                        ui.set_busy_percent_label(SharedString::from("99%"));
+                    });
                     let mut sess = ReviewSession::open(&session_path).map_err(|e| e.to_string())?;
                     sess.save_scan(&roots, &report).map_err(|e| e.to_string())?;
                     Ok(session_path)
                 })();
                 done_flag.store(true, Ordering::Relaxed);
-                *scan_result_worker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(result);
+                push_async_event(&events, &ui_done, AsyncEvent::ScanFinished(result));
             });
-            // Poll on the UI thread until `scan_result` is populated, then stop and drop timer.
-            let st_reload = Rc::clone(&st);
-            let ui_reload = ui_w.clone();
-            let timer = slint::Timer::default();
-            timer.start(
-                slint::TimerMode::Repeated,
-                Duration::from_millis(250),
-                move || {
-                    let outcome = scan_result
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take();
-                    let Some(result) = outcome else { return };
-                    let Some(ui) = ui_reload.upgrade() else {
-                        return;
-                    };
-                    ui.set_scanning(false);
-                    {
-                        let mut s = st_reload.borrow_mut();
-                        s.scan_timer = None;
-                        s.scan_cancel = None;
-                    }
-                    match result {
-                        Ok(sp) => {
-                            let load_res = st_reload.borrow_mut().load_from_session(&sp);
-                            match load_res {
-                                Ok(()) => {
-                                    refresh_all(&ui, &st_reload);
-                                    let msg = if st_reload.borrow().lang == Lang::PtBr {
-                                        format!(
-                                            "Varredura concluída — sessão salva em {}",
-                                            sp.display()
-                                        )
-                                    } else {
-                                        format!("Scan complete — session saved to {}", sp.display())
-                                    };
-                                    ui.set_status_text(SharedString::from(msg));
-                                }
-                                Err(e) => {
-                                    ui.set_status_text(SharedString::from(format!("Error: {e}")));
-                                }
-                            }
-                        }
-                        Err(msg) => {
-                            ui.set_status_text(SharedString::from(msg));
-                        }
-                    }
-                },
-            );
-            st.borrow_mut().scan_timer = Some(timer);
         });
     }
 
@@ -560,7 +660,7 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                 let Some(g) = s.green_groups.get(gi) else {
                     return Ok(());
                 };
-                let flat = flatten_group_copies(g, s.lang);
+                let flat = flatten_group_copies(g, s.lang, &s.mtime_cache);
                 let Some(target) = flat.get(mi) else {
                     return Ok(());
                 };
@@ -1381,7 +1481,11 @@ fn file_mtime_secs(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-fn flatten_group_copies(g: &GreenGroup, lang: Lang) -> Vec<FlatCopySlot> {
+fn flatten_group_copies(
+    g: &GreenGroup,
+    lang: Lang,
+    mtime_cache: &HashMap<String, Option<u64>>,
+) -> Vec<FlatCopySlot> {
     struct RawSlot {
         path: PathBuf,
         kind_lbl: String,
@@ -1414,13 +1518,14 @@ fn flatten_group_copies(g: &GreenGroup, lang: Lang) -> Vec<FlatCopySlot> {
         for (ci, c) in m.copies.iter().enumerate() {
             if let Some(p) = c.paths.first() {
                 let is_ref = mi == 0 && ci == 0;
+                let mtime = mtime_cache.get(&path_key(p)).copied().flatten();
                 raw.push(RawSlot {
                     path: p.clone(),
                     kind_lbl: m.kind.label().to_ascii_uppercase(),
                     width: m.width,
                     height: m.height,
                     size: c.size,
-                    mtime: file_mtime_secs(p),
+                    mtime,
                     relation: if is_ref {
                         "ref".to_owned()
                     } else {
@@ -1498,7 +1603,7 @@ fn refresh_active_green(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
         let Some(g) = s.green_groups.get(gi) else {
             return;
         };
-        let flat = flatten_group_copies(g, s.lang);
+        let flat = flatten_group_copies(g, s.lang, &s.mtime_cache);
         let rows: Vec<MemberRow> = flat
             .iter()
             .map(|slot| {
@@ -1526,16 +1631,286 @@ fn refresh_active_green(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
     refresh_comparer_images(ui, st);
 }
 
+fn push_async_event(events: &Arc<Mutex<Vec<AsyncEvent>>>, ui_w: &Weak<MainWindow>, ev: AsyncEvent) {
+    events
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(ev);
+    let _ = ui_w.upgrade_in_event_loop(|ui| ui.invoke_poll_async_results());
+}
+
+fn spawn_preview_worker(
+    rx: crossbeam_channel::Receiver<PreviewRequest>,
+    current_gen: Arc<AtomicU64>,
+    events: Arc<Mutex<Vec<AsyncEvent>>>,
+    ui_w: Weak<MainWindow>,
+) {
+    std::thread::spawn(move || {
+        while let Ok(mut req) = rx.recv() {
+            // Drain queued requests so rapid ↑/↓ navigation jumps straight to the latest pair.
+            while let Ok(newer) = rx.try_recv() {
+                req = newer;
+            }
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            // Resolve any uncached file mtimes off the UI thread.
+            let mtimes: Vec<(String, Option<u64>)> = req
+                .mtime_paths
+                .iter()
+                .map(|p| (path_key(p), file_mtime_secs(p)))
+                .collect();
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let left_img = if let Some(img) = req.left_cached {
+                Some(img)
+            } else {
+                comparer::load_preview_from_disk(&req.left_path)
+            };
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            // Update slim progress bar halfway through pair loading when right side still needs disk.
+            if req.right_cached.is_none() {
+                let ui_mid = ui_w.clone();
+                let txt = if req.lang == Lang::PtBr {
+                    "Carregando imagens (1/2)..."
+                } else {
+                    "Loading images (1/2)..."
+                };
+                let _ = ui_mid.upgrade_in_event_loop(move |ui| {
+                    if ui.get_preview_loading() {
+                        ui.set_preview_progress(0.55);
+                        ui.set_preview_loading_text(SharedString::from(txt));
+                    }
+                });
+            }
+
+            let right_img = if let Some(img) = req.right_cached {
+                Some(img)
+            } else if path_key(&req.right_path) == path_key(&req.left_path) {
+                left_img.clone()
+            } else {
+                comparer::load_preview_from_disk(&req.right_path)
+            };
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let diff = if req.want_diff
+                && let (Some(a), Some(b)) = (&left_img, &right_img)
+            {
+                let dkey = (
+                    path_key(&req.left_path),
+                    path_key(&req.right_path),
+                    req.orient,
+                );
+                Some((dkey, Arc::new(comparer::diff_heatmap(a, b, req.orient))))
+            } else {
+                None
+            };
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            push_async_event(
+                &events,
+                &ui_w,
+                AsyncEvent::PreviewReady {
+                    req_id: req.req_id,
+                    left: left_img.map(|img| (req.left_path.clone(), img)),
+                    right: right_img.map(|img| (req.right_path.clone(), img)),
+                    diff,
+                    mtimes,
+                },
+            );
+
+            // Silently prefetch neighboring items while user stays on this selection.
+            for p in req.prefetch {
+                if req.req_id != current_gen.load(Ordering::Relaxed) || !rx.is_empty() {
+                    break;
+                }
+                if let Some(img) = comparer::load_preview_from_disk(&p) {
+                    push_async_event(&events, &ui_w, AsyncEvent::Prefetched { path: p, img });
+                }
+            }
+        }
+    });
+}
+
+fn start_session_load(ui: &MainWindow, st: &Rc<RefCell<AppState>>, path: PathBuf) {
+    let (lang, events) = {
+        let mut s = st.borrow_mut();
+        if s.loading_session || s.scan_cancel.is_some() {
+            return;
+        }
+        s.loading_session = true;
+        (s.lang, Arc::clone(&s.events))
+    };
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let init_lbl = if lang == Lang::PtBr {
+        format!("Carregando sessão {name}...")
+    } else {
+        format!("Loading session {name}...")
+    };
+    ui.set_loading_session(true);
+    ui.set_busy_bar_visible(true);
+    ui.set_busy_indeterminate(false);
+    ui.set_busy_progress(0.10);
+    ui.set_busy_label(SharedString::from(&init_lbl));
+    ui.set_busy_percent_label(SharedString::from("10%"));
+    ui.set_status_text(SharedString::from(init_lbl));
+
+    let ui_w = ui.as_weak();
+    std::thread::spawn(move || {
+        let step = |frac: f32, pt: &'static str, en: &'static str| {
+            let lbl = if lang == Lang::PtBr { pt } else { en };
+            let pct = format!("{:.0}%", frac * 100.0);
+            let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                ui.set_busy_progress(frac);
+                ui.set_busy_label(SharedString::from(lbl));
+                ui.set_busy_percent_label(SharedString::from(pct));
+            });
+        };
+
+        let result: Result<Box<LoadedSessionData>, String> = (|| {
+            step(
+                0.15,
+                "Abrindo banco SQLite da sessão...",
+                "Opening SQLite session database...",
+            );
+            let sess = ReviewSession::open(&path).map_err(|e| e.to_string())?;
+            let roots = sess.roots().map_err(|e| e.to_string())?;
+
+            step(
+                0.38,
+                "Carregando grupos verdes...",
+                "Loading green groups...",
+            );
+            let stored_greens = sess.green_groups().map_err(|e| e.to_string())?;
+            let green_groups: Vec<GreenGroup> = stored_greens
+                .iter()
+                .map(StoredGreenGroup::to_green_group)
+                .collect();
+
+            step(
+                0.62,
+                "Carregando alertas amarelos...",
+                "Loading yellow alerts...",
+            );
+            let yellow_alerts = sess.yellow_alerts().map_err(|e| e.to_string())?;
+
+            step(
+                0.82,
+                "Carregando decisões e histórico de lotes...",
+                "Loading decisions and batch history...",
+            );
+            let decisions = sess.decisions().map_err(|e| e.to_string())?;
+            let batches = sess.batches().map_err(|e| e.to_string())?;
+            let mut disposed_keys = HashSet::new();
+            for b in batches.iter().filter(|b| !b.undone) {
+                if let Some(mp) = &b.manifest_path
+                    && let Ok(m) = actions::read_manifest(mp)
+                {
+                    for e in &m.entries {
+                        if matches!(
+                            e.status,
+                            actions::EntryStatus::Moved | actions::EntryStatus::Recycled
+                        ) {
+                            disposed_keys.insert(path_key(&e.src));
+                        }
+                    }
+                }
+            }
+
+            step(
+                0.94,
+                "Indexando visão Pasta A × Pasta B...",
+                "Indexing Folder A × Folder B overview...",
+            );
+            let folder_pairs = crate::session::folder_pair_summaries(&green_groups);
+
+            Ok(Box::new(LoadedSessionData {
+                path: path.clone(),
+                roots,
+                stored_greens,
+                green_groups,
+                yellow_alerts,
+                decisions,
+                disposed_keys,
+                folder_pairs,
+                batches,
+            }))
+        })();
+        push_async_event(&events, &ui_w, AsyncEvent::SessionLoaded { path, result });
+    });
+}
+
+fn collect_neighbor_prefetch(s: &AppState, tab: i32) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if tab == 0
+        && let Some(gi) = s.selected_green
+    {
+        for offset in [1isize, -1] {
+            let Some(ni) = gi.checked_add_signed(offset) else {
+                continue;
+            };
+            if let Some(g) = s.green_groups.get(ni) {
+                let mut paths = g
+                    .members
+                    .iter()
+                    .flat_map(|m| &m.copies)
+                    .filter_map(|c| c.paths.first());
+                if let Some(p0) = paths.next() {
+                    out.push(p0.clone());
+                }
+                if let Some(p1) = paths.next() {
+                    out.push(p1.clone());
+                }
+            }
+        }
+    } else if tab == 1
+        && let Some(ai) = s.selected_yellow
+    {
+        for offset in [1isize, -1] {
+            let Some(ni) = ai.checked_add_signed(offset) else {
+                continue;
+            };
+            if let Some(a) = s.yellow_alerts.get(ni) {
+                out.push(a.rep_a.clone());
+                out.push(a.rep_b.clone());
+            }
+        }
+    }
+    out
+}
+
 fn refresh_comparer_images(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
     let tab = ui.get_active_tab();
     let mut s = st.borrow_mut();
     ui.set_zoom_label(SharedString::from(format!("{:.0}%", s.zoom.zoom * 100.0)));
 
+    let mut uncached_mtimes: Vec<PathBuf> = Vec::new();
     let pair_info: Option<(PathBuf, PathBuf, String, String, String, u8)> = if tab == 0 {
         s.selected_green
             .and_then(|gi| s.green_groups.get(gi))
             .and_then(|g| {
-                let flat = flatten_group_copies(g, s.lang);
+                let flat = flatten_group_copies(g, s.lang, &s.mtime_cache);
+                for slot in &flat {
+                    if !s.mtime_cache.contains_key(&path_key(&slot.path)) {
+                        uncached_mtimes.push(slot.path.clone());
+                    }
+                }
                 let left = flat.first()?;
                 let ridx = s.selected_member.min(flat.len().saturating_sub(1));
                 let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);
@@ -1566,6 +1941,7 @@ fn refresh_comparer_images(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
     };
 
     let Some((pa, pb, cap_a, cap_b, reason, orient)) = pair_info else {
+        ui.set_preview_loading(false);
         ui.set_left_image(Image::default());
         ui.set_right_image(Image::default());
         ui.set_diff_image(Image::default());
@@ -1579,11 +1955,21 @@ fn refresh_comparer_images(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
     ui.set_right_caption(SharedString::from(cap_b));
     ui.set_compare_reason(SharedString::from(reason));
 
-    let img_a = s.lru.get_or_load(&pa);
-    let img_b = s.lru.get_or_load(&pb);
+    // O(1) memory-only LRU lookup — never blocks the UI thread on disk I/O or decoding.
+    let img_a = s.lru.get_cached(&pa);
+    let img_b = s.lru.get_cached(&pb);
     let zoom = s.zoom;
     let crop_opt = s.active_crop;
     let mode = s.compare_mode;
+    let diff_key = (path_key(&pa), path_key(&pb), orient);
+    let cached_diff = s
+        .diff_cache
+        .as_ref()
+        .filter(|(k, _)| *k == diff_key)
+        .map(|(_, img)| Arc::clone(img));
+
+    let need_diff = mode == CompareMode::DiffMap && cached_diff.is_none();
+    let need_async = img_a.is_none() || img_b.is_none() || need_diff || !uncached_mtimes.is_empty();
 
     if let Some(a) = &img_a {
         let a_vis = match crop_opt {
@@ -1605,12 +1991,53 @@ fn refresh_comparer_images(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
         ui.set_right_image(Image::default());
     }
     if mode == CompareMode::DiffMap
-        && let (Some(a), Some(b)) = (&img_a, &img_b)
+        && let Some(diff) = &cached_diff
     {
-        let diff = comparer::diff_heatmap(a, b, orient);
-        ui.set_diff_image(rgba_to_slint(&zoom.slice_viewport(&diff)));
+        ui.set_diff_image(rgba_to_slint(&zoom.slice_viewport(diff)));
     } else {
         ui.set_diff_image(Image::default());
+    }
+
+    if need_async {
+        let req_id = s.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let show_bar = img_a.is_none() || img_b.is_none() || need_diff;
+        if show_bar {
+            let txt = if s.lang == Lang::PtBr {
+                if need_diff && img_a.is_some() && img_b.is_some() {
+                    "Calculando mapa de diferenças..."
+                } else {
+                    "Carregando imagens (0/2)..."
+                }
+            } else if need_diff && img_a.is_some() && img_b.is_some() {
+                "Computing difference map..."
+            } else {
+                "Loading images (0/2)..."
+            };
+            ui.set_preview_loading(true);
+            ui.set_preview_progress(if img_a.is_some() || img_b.is_some() {
+                0.55
+            } else {
+                0.15
+            });
+            ui.set_preview_loading_text(SharedString::from(txt));
+        } else {
+            ui.set_preview_loading(false);
+        }
+        let prefetch = collect_neighbor_prefetch(&s, tab);
+        let _ = s.preview_tx.send(PreviewRequest {
+            req_id,
+            lang: s.lang,
+            left_path: pa,
+            right_path: pb,
+            left_cached: img_a,
+            right_cached: img_b,
+            want_diff: need_diff,
+            orient,
+            mtime_paths: uncached_mtimes,
+            prefetch,
+        });
+    } else {
+        ui.set_preview_loading(false);
     }
 }
 
@@ -1734,52 +2161,104 @@ fn rgba_to_slint(img: &RgbaImage) -> Image {
     Image::from_rgba8(buf)
 }
 
-fn format_progress(p: &Progress, lang: Lang) -> String {
+fn format_progress_bar(p: &Progress, lang: Lang) -> (String, f32, bool, String) {
     let r = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    match (lang, p.phase()) {
-        (Lang::PtBr, Phase::Listing) => format!(
-            "Listando: {} pastas, {} arquivos...",
-            r(&p.scan.folders),
-            r(&p.scan.files)
-        ),
-        (Lang::PtBr, Phase::Cache) => {
-            format!("Consultando cache para {} arquivos...", r(&p.scan.files))
+    match p.phase() {
+        Phase::Listing => {
+            let msg = if lang == Lang::PtBr {
+                format!(
+                    "Listando arquivos: {} pastas, {} arquivos...",
+                    r(&p.scan.folders),
+                    r(&p.scan.files)
+                )
+            } else {
+                format!(
+                    "Listing files: {} folders, {} files...",
+                    r(&p.scan.folders),
+                    r(&p.scan.files)
+                )
+            };
+            (msg, 0.0, true, "...".to_owned())
         }
-        (Lang::PtBr, Phase::Reading) => format!(
-            "Lendo/decodificando: {}/{} ({} decod., {} emb.)",
-            r(&p.read),
-            r(&p.to_read),
-            r(&p.decoded),
-            r(&p.embedded)
-        ),
-        (Lang::PtBr, Phase::Saving) => "Salvando cache SQLite...".to_owned(),
-        (Lang::PtBr, Phase::Searching) => "Buscando vizinhos SSCD + pHash8...".to_owned(),
-        (Lang::PtBr, Phase::Verifying) => format!(
-            "Verificando candidatos Oklab: {}/{}...",
-            r(&p.verified),
-            r(&p.to_verify)
-        ),
-        (Lang::PtBr, Phase::Done) => "Concluído.".to_owned(),
-        (Lang::En, Phase::Listing) => format!(
-            "Listing: {} folders, {} files...",
-            r(&p.scan.folders),
-            r(&p.scan.files)
-        ),
-        (Lang::En, Phase::Cache) => format!("Checking cache for {} files...", r(&p.scan.files)),
-        (Lang::En, Phase::Reading) => format!(
-            "Reading/decoding: {}/{} ({} dec, {} emb)",
-            r(&p.read),
-            r(&p.to_read),
-            r(&p.decoded),
-            r(&p.embedded)
-        ),
-        (Lang::En, Phase::Saving) => "Saving SQLite cache...".to_owned(),
-        (Lang::En, Phase::Searching) => "Searching SSCD + pHash8 neighbors...".to_owned(),
-        (Lang::En, Phase::Verifying) => format!(
-            "Verifying Oklab candidates: {}/{}...",
-            r(&p.verified),
-            r(&p.to_verify)
-        ),
-        (Lang::En, Phase::Done) => "Done.".to_owned(),
+        Phase::Cache => {
+            let msg = if lang == Lang::PtBr {
+                format!("Consultando cache para {} arquivos...", r(&p.scan.files))
+            } else {
+                format!("Checking cache for {} files...", r(&p.scan.files))
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Reading => {
+            let done = r(&p.read);
+            let total = r(&p.to_read);
+            let frac = if total > 0 {
+                (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let msg = if lang == Lang::PtBr {
+                format!(
+                    "Lendo/decodificando arquivos: {done}/{total} ({} decod., {} emb.)",
+                    r(&p.decoded),
+                    r(&p.embedded)
+                )
+            } else {
+                format!(
+                    "Reading/decoding files: {done}/{total} ({} dec, {} emb)",
+                    r(&p.decoded),
+                    r(&p.embedded)
+                )
+            };
+            let pct = if total > 0 {
+                format!("{:.0}%", frac * 100.0)
+            } else {
+                "...".to_owned()
+            };
+            (msg, frac, total == 0, pct)
+        }
+        Phase::Saving => {
+            let msg = if lang == Lang::PtBr {
+                "Salvando cache SQLite...".to_owned()
+            } else {
+                "Saving SQLite cache...".to_owned()
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Searching => {
+            let msg = if lang == Lang::PtBr {
+                "Buscando vizinhos SSCD + pHash8...".to_owned()
+            } else {
+                "Searching SSCD + pHash8 neighbors...".to_owned()
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Verifying => {
+            let done = r(&p.verified);
+            let total = r(&p.to_verify);
+            let frac = if total > 0 {
+                (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let msg = if lang == Lang::PtBr {
+                format!("Verificando candidatos Oklab: {done}/{total}...")
+            } else {
+                format!("Verifying Oklab candidates: {done}/{total}...")
+            };
+            let pct = if total > 0 {
+                format!("{:.0}%", frac * 100.0)
+            } else {
+                "...".to_owned()
+            };
+            (msg, frac, total == 0, pct)
+        }
+        Phase::Done => {
+            let msg = if lang == Lang::PtBr {
+                "Concluído.".to_owned()
+            } else {
+                "Done.".to_owned()
+            };
+            (msg, 1.0, false, "100%".to_owned())
+        }
     }
 }

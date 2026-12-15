@@ -91,6 +91,12 @@ export component MainWindow inherits Window {
     // Navigation & scan state.
     in-out property <int> active-tab: 0; // 0=green, 1=yellow, 2=folders, 3=history
     in-out property <bool> scanning: false;
+    in-out property <bool> loading-session: false;
+    in-out property <bool> busy-bar-visible: false;
+    in-out property <float> busy-progress: 0.0;
+    in-out property <bool> busy-indeterminate: false;
+    in-out property <string> busy-label: "";
+    in-out property <string> busy-percent-label: "";
     in-out property <string> status-text: "";
     in-out property <string> summary-badge: "";
     in-out property <int> selected-green-idx: -1;
@@ -110,6 +116,9 @@ export component MainWindow inherits Window {
     // Comparer state & rendered preview images.
     in-out property <int> compare-mode: 0; // 0=side-by-side, 1=blink-A, 2=blink-B, 3=diff-map
     in-out property <string> zoom-label: "100%";
+    in-out property <bool> preview-loading: false;
+    in-out property <float> preview-progress: 0.0;
+    in-out property <string> preview-loading-text: "";
     in-out property <image> left-image;
     in-out property <image> right-image;
     in-out property <image> diff-image;
@@ -156,6 +165,7 @@ export component MainWindow inherits Window {
     callback apply-folder-rule();
     callback undo-batch(string);
     callback step-selection(int); // -1 = prev, +1 = next
+    callback poll-async-results();
 
     public function ensure-green-visible(idx: int) {
         if (idx >= 0 && root.height > 200px) {
@@ -250,12 +260,12 @@ export component MainWindow inherits Window {
                         }
                         Button {
                             text: strings.btn-scan-folder;
-                            enabled: !scanning;
+                            enabled: !scanning && !loading-session;
                             clicked => { root.pick-scan-folder(); }
                         }
                         Button {
                             text: strings.btn-open-session;
-                            enabled: !scanning;
+                            enabled: !scanning && !loading-session;
                             clicked => { root.open-session-file(); }
                         }
                         if scanning: Button {
@@ -277,6 +287,66 @@ export component MainWindow inherits Window {
                         Button {
                             text: strings.btn-lang-switch;
                             clicked => { root.toggle-language(); }
+                        }
+                    }
+                }
+            }
+
+            // ---- File scan / session load progress bar ----
+            if busy-bar-visible: Rectangle {
+                height: 36px;
+                background: #14152B;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #3730A3;
+
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+                        Text {
+                            text: busy-label;
+                            color: #E0E7FF;
+                            font-size: 11px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: busy-percent-label;
+                            color: #38BDF8;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 6px;
+                        background: #0B0C18;
+                        border-radius: 3px;
+                        clip: true;
+
+                        if !busy-indeterminate: Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: parent.height;
+                            width: parent.width * max(0.0, min(1.0, busy-progress));
+                            background: @linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+                            border-radius: 3px;
+                        }
+
+                        if busy-indeterminate: Rectangle {
+                            x: (parent.width - self.width) * (0.5 + 0.5 * sin(360deg * (animation-tick() / 1.4s)));
+                            y: 0px;
+                            height: parent.height;
+                            width: parent.width * 0.26;
+                            background: @linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+                            border-radius: 3px;
                         }
                     }
                 }
@@ -529,6 +599,45 @@ export component MainWindow inherits Window {
                                         } else {
                                             root.toggle-alert-reviewed();
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Slim progress bar while background worker decodes preview images.
+                        if preview-loading: Rectangle {
+                            height: 24px;
+                            background: #1A1C36;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #3730A3;
+
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 3px;
+                                padding-bottom: 3px;
+                                spacing: 2px;
+
+                                Text {
+                                    text: preview-loading-text;
+                                    color: #A5B4FC;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                                Rectangle {
+                                    height: 4px;
+                                    background: #0B0C18;
+                                    border-radius: 2px;
+                                    clip: true;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: parent.height;
+                                        width: parent.width * max(0.08, min(1.0, preview-progress));
+                                        background: @linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+                                        border-radius: 2px;
                                     }
                                 }
                             }
