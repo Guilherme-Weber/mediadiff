@@ -3,3 +3,17 @@
 [output]
 deny = ["warnings"]
 quiet = false
+
+[advisories]
+# Non-security `unmaintained` warnings pulled in transitively by `slint 1.19.1`
+# (zero CVEs / zero unsoundness; no fixed upstream upgrade available yet).
+# Remove once Slint drops them or when migrating the UI off Slint.
+ignore = [
+    "RUSTSEC-2025-0141", # bincode 2.0.1 <- typed-index-collections <- i-slint-compiler (build-time)
+    "RUSTSEC-2026-0192", # ttf-parser 0.24.1 <- sctk-adwaita <- winit (Linux-only Wayland dep)
+    "RUSTSEC-2026-0370", # zvariant 5.15.1 <- zbus <- i-slint-backend-winit (Linux-only D-Bus dep)
+    "RUSTSEC-2026-0371", # zbus_names 4.3.5 <- zbus <- i-slint-backend-winit (Linux-only D-Bus dep)
+    "RUSTSEC-2026-0372", # zvariant_derive 5.15.1 <- zbus <- i-slint-backend-winit (Linux-only D-Bus dep)
+    "RUSTSEC-2026-0441", # pin-utils 0.1.1 <- spin_on <- slint-build / slint-macros
+    "RUSTSEC-2026-0543", # chrono 0.4.45 <- i-slint-core
+]

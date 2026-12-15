@@ -1,0 +1,852 @@
+import { Button, ListView, HorizontalBox, VerticalBox, ScrollView } from "std-widgets.slint";
+
+export struct GroupRow {
+    id: int,
+    kind-label: string,
+    title: string,
+    subtitle: string,
+    extra-bytes: string,
+    reviewed: bool,
+    discard-count: int,
+}
+
+export struct MemberRow {
+    path: string,
+    filename: string,
+    meta: string,
+    relation: string,
+    decision: int, // 0 = undecided, 1 = keep, 2 = discard
+    is-reference: bool,
+}
+
+export struct AlertRow {
+    id: int,
+    class-label: string,
+    title: string,
+    subtitle: string,
+    reviewed: bool,
+    unmerged-green: bool,
+}
+
+export struct FolderPairRow {
+    folder-a: string,
+    folder-b: string,
+    shared-groups: int,
+    reclaim-keep-a: string,
+    reclaim-keep-b: string,
+}
+
+export struct BatchRow {
+    batch-id: string,
+    summary: string,
+    action-label: string,
+    undone: bool,
+    can-undo: bool,
+}
+
+export struct UiStrings {
+    app-title: string,
+    tab-green: string,
+    tab-yellow: string,
+    tab-folders: string,
+    tab-history: string,
+    btn-scan-folder: string,
+    btn-open-session: string,
+    btn-cancel: string,
+    btn-auto-best: string,
+    btn-recycle-bin: string,
+    btn-move-folder: string,
+    btn-undo-batch: string,
+    btn-keep: string,
+    btn-discard: string,
+    btn-reviewed: string,
+    btn-check-crop: string,
+    btn-apply-folder-rule: string,
+    btn-confirm-downgrade: string,
+    btn-lang-switch: string,
+    mode-side-by-side: string,
+    mode-blink: string,
+    mode-diff-map: string,
+    zoom-in: string,
+    zoom-out: string,
+    zoom-reset: string,
+    safety-note: string,
+    yellow-isolation-note: string,
+    keep-a-discard-b: string,
+    keep-b-discard-a: string,
+    shortcuts-hint: string,
+}
+
+export component MainWindow inherits Window {
+    title: strings.app-title;
+    preferred-width: 1360px;
+    preferred-height: 840px;
+    min-width: 980px;
+    min-height: 620px;
+    background: #0F1020;
+
+    // Localized strings (pt-BR default, switchable to EN at runtime).
+    in-out property <UiStrings> strings;
+
+    // Navigation & scan state.
+    in-out property <int> active-tab: 0; // 0=green, 1=yellow, 2=folders, 3=history
+    in-out property <bool> scanning: false;
+    in-out property <string> status-text: "";
+    in-out property <string> summary-badge: "";
+    in-out property <int> selected-green-idx: -1;
+    in-out property <int> selected-yellow-idx: -1;
+    in-out property <int> selected-member-idx: 1;
+    in-out property <int> selected-folder-pair-idx: -1;
+
+    // Virtualized models backed by Rust Rc<VecModel<...>>.
+    in property <[GroupRow]> green-groups;
+    in property <[MemberRow]> active-members;
+    in property <[AlertRow]> yellow-alerts;
+    in property <[FolderPairRow]> folder-pairs;
+    in property <[BatchRow]> batches;
+
+    // Comparer state & rendered preview images.
+    in-out property <int> compare-mode: 0; // 0=side-by-side, 1=blink-A, 2=blink-B, 3=diff-map
+    in-out property <string> zoom-label: "100%";
+    in-out property <image> left-image;
+    in-out property <image> right-image;
+    in-out property <image> diff-image;
+    in-out property <string> left-caption: "";
+    in-out property <string> right-caption: "";
+    in-out property <string> compare-reason: "";
+
+    // Folder A x Folder B preview state.
+    in-out property <string> folder-preview-text: "";
+    in-out property <string> folder-downgrade-warning: "";
+    in-out property <bool> folder-has-downgrade: false;
+    in-out property <bool> folder-downgrade-confirmed: false;
+    in-out property <bool> folder-keep-a: true;
+
+    // Pending discard summary for Green bulk actions.
+    in-out property <string> pending-action-summary: "";
+    in-out property <bool> has-pending-discards: false;
+
+    // Callbacks handled in Rust (`src/gui.rs`).
+    callback select-tab(int);
+    callback pick-scan-folder();
+    callback open-session-file();
+    callback cancel-scan();
+    callback toggle-language();
+    callback select-green-group(int);
+    callback select-yellow-alert(int);
+    callback select-member-compare(int);
+    callback set-member-decision(int, int); // (member_idx, decision)
+    callback toggle-group-reviewed();
+    callback toggle-alert-reviewed();
+    callback auto-select-best();
+    callback run-recycle-bin();
+    callback run-move-to-folder();
+    callback set-compare-mode(int);
+    callback toggle-blink();
+    callback zoom-in();
+    callback zoom-out();
+    callback zoom-reset();
+    callback check-crop-active-alert();
+    callback select-folder-pair(int);
+    callback preview-folder-direction(bool); // true = keep A, false = keep B
+    callback confirm-folder-downgrade();
+    callback apply-folder-rule();
+    callback undo-batch(string);
+    callback step-selection(int); // -1 = prev, +1 = next
+
+    // Keyboard shortcuts (v2 plan, step 12).
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.step-selection(-1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.step-selection(1);
+                return accept;
+            }
+            if (event.text == "b" || event.text == "B") {
+                root.toggle-blink();
+                return accept;
+            }
+            if (event.text == "d" || event.text == "D") {
+                root.set-compare-mode(root.compare-mode == 3 ? 0 : 3);
+                return accept;
+            }
+            if (event.text == "+" || event.text == "=") {
+                root.zoom-in();
+                return accept;
+            }
+            if (event.text == "-") {
+                root.zoom-out();
+                return accept;
+            }
+            if (event.text == "0") {
+                root.zoom-reset();
+                return accept;
+            }
+            if (event.text == "r" || event.text == "R") {
+                if (root.active-tab == 0) {
+                    root.toggle-group-reviewed();
+                } else if (root.active-tab == 1) {
+                    root.toggle-alert-reviewed();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+
+            // ---- Top toolbar ----
+            Rectangle {
+                height: 48px;
+                background: #1E1B4B;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #3730A3;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: "mediadiff";
+                            color: #E0E7FF;
+                            font-size: 16px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: strings.btn-scan-folder;
+                            enabled: !scanning;
+                            clicked => { root.pick-scan-folder(); }
+                        }
+                        Button {
+                            text: strings.btn-open-session;
+                            enabled: !scanning;
+                            clicked => { root.open-session-file(); }
+                        }
+                        if scanning: Button {
+                            text: strings.btn-cancel;
+                            clicked => { root.cancel-scan(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+
+                        Text {
+                            text: summary-badge;
+                            color: #A5B4FC;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: strings.btn-lang-switch;
+                            clicked => { root.toggle-language(); }
+                        }
+                    }
+                }
+            }
+
+            // ---- Navigation tabs + green bulk actions ----
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        text: strings.tab-green;
+                        primary: active-tab == 0;
+                        clicked => { root.select-tab(0); }
+                    }
+                    Button {
+                        text: strings.tab-yellow;
+                        primary: active-tab == 1;
+                        clicked => { root.select-tab(1); }
+                    }
+                    Button {
+                        text: strings.tab-folders;
+                        primary: active-tab == 2;
+                        clicked => { root.select-tab(2); }
+                    }
+                    Button {
+                        text: strings.tab-history;
+                        primary: active-tab == 3;
+                        clicked => { root.select-tab(3); }
+                    }
+                }
+
+                if active-tab == 0: HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        text: strings.btn-auto-best;
+                        enabled: !scanning && green-groups.length > 0;
+                        clicked => { root.auto-select-best(); }
+                    }
+                    Button {
+                        text: strings.btn-recycle-bin;
+                        enabled: !scanning && has-pending-discards;
+                        clicked => { root.run-recycle-bin(); }
+                    }
+                    Button {
+                        text: strings.btn-move-folder;
+                        enabled: !scanning && has-pending-discards;
+                        clicked => { root.run-move-to-folder(); }
+                    }
+                }
+            }
+
+            // ---- Main workspace ----
+            if active-tab == 0 || active-tab == 1: HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                // Left virtualized list (Green Groups or Yellow Alerts).
+                Rectangle {
+                    width: 360px;
+                    background: #14152B;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #2E2A6B;
+
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+
+                        if active-tab == 1: Rectangle {
+                            height: 28px;
+                            background: #422006;
+                            border-radius: 4px;
+                            Text {
+                                text: strings.yellow-isolation-note;
+                                color: #FDE68A;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if active-tab == 0: ListView {
+                            vertical-stretch: 1;
+                            for g[idx] in green-groups: Rectangle {
+                                height: 58px;
+                                background: idx == selected-green-idx ? #312E81 : (g.reviewed ? #131B26 : #1A1C36);
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: idx == selected-green-idx ? #6366F1 : #272952;
+
+                                TouchArea {
+                                    clicked => { root.select-green-group(idx); }
+                                }
+
+                                VerticalLayout {
+                                    padding: 6px;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: "#" + g.id + "  [" + g.kind-label + "]";
+                                            color: #38BDF8;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: g.extra-bytes + (g.reviewed ? "  ✓" : "");
+                                            color: g.discard-count > 0 ? #F59E0B : #94A3B8;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    Text {
+                                        text: g.title;
+                                        color: #F1F5F9;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: g.subtitle;
+                                        color: #94A3B8;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        if active-tab == 1: ListView {
+                            vertical-stretch: 1;
+                            for a[idx] in yellow-alerts: Rectangle {
+                                height: 58px;
+                                background: idx == selected-yellow-idx ? #422006 : #1A1C36;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: idx == selected-yellow-idx ? #F59E0B : #272952;
+
+                                TouchArea {
+                                    clicked => { root.select-yellow-alert(idx); }
+                                }
+
+                                VerticalLayout {
+                                    padding: 6px;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: "#" + a.id + "  [" + a.class-label + "]";
+                                            color: #FBBF24;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: a.reviewed ? "✓" : "";
+                                            color: #38BDF8;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    Text {
+                                        text: a.title;
+                                        color: #F1F5F9;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: a.subtitle;
+                                        color: #94A3B8;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right panel: image comparer + member controls.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #14152B;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #2E2A6B;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        // Comparer toolbar.
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
+                                    text: strings.mode-side-by-side;
+                                    primary: compare-mode == 0;
+                                    clicked => { root.set-compare-mode(0); }
+                                }
+                                Button {
+                                    text: strings.mode-blink;
+                                    primary: compare-mode == 1 || compare-mode == 2;
+                                    clicked => { root.toggle-blink(); }
+                                }
+                                Button {
+                                    text: strings.mode-diff-map;
+                                    primary: compare-mode == 3;
+                                    clicked => { root.set-compare-mode(3); }
+                                }
+                                if active-tab == 1: Button {
+                                    text: strings.btn-check-crop;
+                                    clicked => { root.check-crop-active-alert(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
+                                    text: strings.zoom-out;
+                                    clicked => { root.zoom-out(); }
+                                }
+                                Button {
+                                    text: zoom-label;
+                                    clicked => { root.zoom-reset(); }
+                                }
+                                Button {
+                                    text: strings.zoom-in;
+                                    clicked => { root.zoom-in(); }
+                                }
+                                Button {
+                                    text: strings.btn-reviewed;
+                                    clicked => {
+                                        if (active-tab == 0) {
+                                            root.toggle-group-reviewed();
+                                        } else {
+                                            root.toggle-alert-reviewed();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Visual comparison viewport.
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #0B0C18;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #25264A;
+
+                            if compare-mode == 0: HorizontalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Image {
+                                        source: left-image;
+                                        image-fit: contain;
+                                        vertical-stretch: 1;
+                                    }
+                                    Text {
+                                        text: left-caption;
+                                        color: #CBD5E1;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle { width: 1px; background: #2E2A6B; }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Image {
+                                        source: right-image;
+                                        image-fit: contain;
+                                        vertical-stretch: 1;
+                                    }
+                                    Text {
+                                        text: right-caption;
+                                        color: #CBD5E1;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            if compare-mode == 1 || compare-mode == 2: VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+                                Image {
+                                    source: compare-mode == 1 ? left-image : right-image;
+                                    image-fit: contain;
+                                    vertical-stretch: 1;
+                                }
+                                Text {
+                                    text: compare-mode == 1 ? ("[A] " + left-caption) : ("[B] " + right-caption);
+                                    color: #38BDF8;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if compare-mode == 3: VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+                                Image {
+                                    source: diff-image;
+                                    image-fit: contain;
+                                    vertical-stretch: 1;
+                                }
+                                Text {
+                                    text: compare-reason;
+                                    color: #F59E0B;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Reason bar.
+                        Text {
+                            text: compare-reason;
+                            color: #A5B4FC;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+
+                        // Member list with Keep / Discard toggles (Green Groups tab).
+                        if active-tab == 0: Rectangle {
+                            height: 170px;
+                            background: #101124;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #25264A;
+
+                            ListView {
+                                for m[midx] in active-members: Rectangle {
+                                    height: 36px;
+                                    background: midx == selected-member-idx ? #232250 : transparent;
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        TouchArea {
+                                            horizontal-stretch: 1;
+                                            clicked => { root.select-member-compare(midx); }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: "[" + m.relation + "]";
+                                                    color: m.is-reference ? #38BDF8 : #94A3B8;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: m.path;
+                                                    color: #E2E8F0;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: m.meta;
+                                                    color: #94A3B8;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            Button {
+                                                text: strings.btn-keep;
+                                                primary: m.decision == 1;
+                                                clicked => { root.set-member-decision(midx, 1); }
+                                            }
+                                            Button {
+                                                text: strings.btn-discard;
+                                                primary: m.decision == 2;
+                                                clicked => { root.set-member-decision(midx, 2); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Folder A x Folder B tab (v2 plan, step 13) ----
+            if active-tab == 2: HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                Rectangle {
+                    width: 480px;
+                    background: #14152B;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #2E2A6B;
+
+                    ListView {
+                        for fp[idx] in folder-pairs: Rectangle {
+                            height: 62px;
+                            background: idx == selected-folder-pair-idx ? #312E81 : #1A1C36;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #272952;
+
+                            TouchArea {
+                                clicked => { root.select-folder-pair(idx); }
+                            }
+
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 2px;
+                                Text {
+                                    text: "A: " + fp.folder-a;
+                                    color: #E2E8F0;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "B: " + fp.folder-b;
+                                    color: #CBD5E1;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: fp.shared-groups + " grupos  •  A→" + fp.reclaim-keep-a + "  |  B→" + fp.reclaim-keep-b;
+                                    color: #38BDF8;
+                                    font-size: 11px;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #14152B;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #2E2A6B;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: strings.keep-a-discard-b;
+                                primary: folder-keep-a;
+                                clicked => { root.preview-folder-direction(true); }
+                            }
+                            Button {
+                                text: strings.keep-b-discard-a;
+                                primary: !folder-keep-a;
+                                clicked => { root.preview-folder-direction(false); }
+                            }
+                        }
+
+                        Text {
+                            text: folder-preview-text;
+                            color: #E2E8F0;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        if folder-has-downgrade: Rectangle {
+                            background: #451A03;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #F59E0B;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                Text {
+                                    text: folder-downgrade-warning;
+                                    color: #FDE68A;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                Button {
+                                    text: strings.btn-confirm-downgrade;
+                                    primary: folder-downgrade-confirmed;
+                                    clicked => { root.confirm-folder-downgrade(); }
+                                }
+                            }
+                        }
+
+                        Button {
+                            text: strings.btn-apply-folder-rule;
+                            enabled: selected-folder-pair-idx >= 0 && (!folder-has-downgrade || folder-downgrade-confirmed);
+                            clicked => { root.apply-folder-rule(); }
+                        }
+                    }
+                }
+            }
+
+            // ---- History / Undo tab (v2 plan, step 14) ----
+            if active-tab == 3: Rectangle {
+                vertical-stretch: 1;
+                background: #14152B;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #2E2A6B;
+
+                ListView {
+                    for b in batches: Rectangle {
+                        height: 52px;
+                        background: #1A1C36;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #272952;
+
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: b.batch-id + "  [" + b.action-label + "]" + (b.undone ? "  (desfeito)" : "");
+                                    color: #E2E8F0;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: b.summary;
+                                    color: #94A3B8;
+                                    font-size: 11px;
+                                }
+                            }
+
+                            Button {
+                                text: strings.btn-undo-batch;
+                                enabled: b.can-undo && !b.undone;
+                                clicked => { root.undo-batch(b.batch-id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Status footer ----
+            Rectangle {
+                height: 30px;
+                background: #14152B;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #25264A;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    alignment: space-between;
+
+                    Text {
+                        text: status-text != "" ? status-text : strings.safety-note;
+                        color: #CBD5E1;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: pending-action-summary != "" ? pending-action-summary : strings.shortcuts-hint;
+                        color: #94A3B8;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

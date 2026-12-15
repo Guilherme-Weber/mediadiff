@@ -1,0 +1,256 @@
+//! UI-agnostic internationalization catalog (pt-BR default + American English).
+//!
+//! Kept framework-free so both the Stage 5 Slint UI and any future UI front end (e.g. GPUI)
+//! share the exact same strings and formatting helpers.
+
+/// Supported UI languages (pt-BR is the default per project requirements).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Lang {
+    #[default]
+    PtBr,
+    En,
+}
+
+impl Lang {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PtBr => "pt-BR",
+            Self::En => "en",
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::PtBr => Self::En,
+            Self::En => Self::PtBr,
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pt" | "pt-br" | "pt_br" => Some(Self::PtBr),
+            "en" | "en-us" | "en_us" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+/// Complete UI string table for one [`Lang`].
+#[derive(Debug, Clone, Copy)]
+pub struct Labels {
+    pub app_title: &'static str,
+    pub tab_green: &'static str,
+    pub tab_yellow: &'static str,
+    pub tab_folders: &'static str,
+    pub tab_history: &'static str,
+    pub btn_scan_folder: &'static str,
+    pub btn_open_session: &'static str,
+    pub btn_cancel: &'static str,
+    pub btn_auto_best: &'static str,
+    pub btn_recycle_bin: &'static str,
+    pub btn_move_folder: &'static str,
+    pub btn_undo_batch: &'static str,
+    pub btn_keep: &'static str,
+    pub btn_discard: &'static str,
+    pub btn_reviewed: &'static str,
+    pub btn_check_crop: &'static str,
+    pub btn_apply_folder_rule: &'static str,
+    pub btn_confirm_downgrade: &'static str,
+    pub btn_lang_switch: &'static str,
+    pub mode_side_by_side: &'static str,
+    pub mode_blink: &'static str,
+    pub mode_diff_map: &'static str,
+    pub zoom_in: &'static str,
+    pub zoom_out: &'static str,
+    pub zoom_reset: &'static str,
+    pub status_ready: &'static str,
+    pub status_scanning: &'static str,
+    pub status_no_groups: &'static str,
+    pub status_no_alerts: &'static str,
+    pub status_no_folder_pairs: &'static str,
+    pub status_no_batches: &'static str,
+    pub badge_green: &'static str,
+    pub badge_yellow: &'static str,
+    pub badge_reference: &'static str,
+    pub badge_exact: &'static str,
+    pub badge_same_pixels: &'static str,
+    pub badge_reencoded: &'static str,
+    pub badge_edited: &'static str,
+    pub badge_similar: &'static str,
+    pub safety_note: &'static str,
+    pub yellow_isolation_note: &'static str,
+    pub downgrade_warning_title: &'static str,
+    pub keep_a_discard_b: &'static str,
+    pub keep_b_discard_a: &'static str,
+    pub shortcuts_hint: &'static str,
+}
+
+const PT_BR: Labels = Labels {
+    app_title: "mediadiff — Revisão de imagens duplicadas",
+    tab_green: "Duplicatas (Verde)",
+    tab_yellow: "Alertas (Amarelo)",
+    tab_folders: "Pasta A × Pasta B",
+    tab_history: "Histórico / Desfazer",
+    btn_scan_folder: "Varrer pasta...",
+    btn_open_session: "Abrir sessão...",
+    btn_cancel: "Cancelar",
+    btn_auto_best: "Auto: manter melhor",
+    btn_recycle_bin: "Enviar à Lixeira",
+    btn_move_folder: "Mover para pasta...",
+    btn_undo_batch: "Desfazer lote",
+    btn_keep: "Manter",
+    btn_discard: "Descartar",
+    btn_reviewed: "Revisado",
+    btn_check_crop: "Verificar recorte",
+    btn_apply_folder_rule: "Aplicar seleção",
+    btn_confirm_downgrade: "Confirmar rebaixamento",
+    btn_lang_switch: "EN",
+    mode_side_by_side: "Lado a lado",
+    mode_blink: "Piscar (A/B)",
+    mode_diff_map: "Mapa de diferenças",
+    zoom_in: "Zoom +",
+    zoom_out: "Zoom −",
+    zoom_reset: "100%",
+    status_ready: "Pronto — selecione uma pasta para varrer ou abra uma sessão salva.",
+    status_scanning: "Varrendo biblioteca...",
+    status_no_groups: "Nenhum grupo verde carregado.",
+    status_no_alerts: "Nenhum alerta amarelo carregado.",
+    status_no_folder_pairs: "Nenhum par de pastas compartilhando grupos verdes.",
+    status_no_batches: "Nenhum lote aplicado nesta sessão.",
+    badge_green: "VERDE",
+    badge_yellow: "AMARELO",
+    badge_reference: "Referência",
+    badge_exact: "Exata",
+    badge_same_pixels: "Mesmos pixels",
+    badge_reencoded: "Re-codificada",
+    badge_edited: "Editada",
+    badge_similar: "Parecida",
+    safety_note: "Nada é apagado em definitivo. Ao menos 1 cópia física sempre sobrevive.",
+    yellow_isolation_note: "Alertas amarelos nunca entram em ações em massa de grupos verdes.",
+    downgrade_warning_title: "Atenção: a cópia mantida tem qualidade inferior à descartada!",
+    keep_a_discard_b: "Manter Pasta A, descartar B",
+    keep_b_discard_a: "Manter Pasta B, descartar A",
+    shortcuts_hint: "Atalhos: ↑/↓ grupo  •  B piscar  •  D diff  •  +/− zoom  •  R revisado",
+};
+
+const EN: Labels = Labels {
+    app_title: "mediadiff — Duplicate Image Review",
+    tab_green: "Duplicates (Green)",
+    tab_yellow: "Alerts (Yellow)",
+    tab_folders: "Folder A × Folder B",
+    tab_history: "History / Undo",
+    btn_scan_folder: "Scan folder...",
+    btn_open_session: "Open session...",
+    btn_cancel: "Cancel",
+    btn_auto_best: "Auto: keep best",
+    btn_recycle_bin: "Send to Recycle Bin",
+    btn_move_folder: "Move to folder...",
+    btn_undo_batch: "Undo batch",
+    btn_keep: "Keep",
+    btn_discard: "Discard",
+    btn_reviewed: "Reviewed",
+    btn_check_crop: "Check crop",
+    btn_apply_folder_rule: "Apply selection",
+    btn_confirm_downgrade: "Confirm downgrade",
+    btn_lang_switch: "PT",
+    mode_side_by_side: "Side by side",
+    mode_blink: "Blink (A/B)",
+    mode_diff_map: "Diff map",
+    zoom_in: "Zoom +",
+    zoom_out: "Zoom −",
+    zoom_reset: "100%",
+    status_ready: "Ready — pick a folder to scan or open a saved review session.",
+    status_scanning: "Scanning library...",
+    status_no_groups: "No green groups loaded.",
+    status_no_alerts: "No yellow alerts loaded.",
+    status_no_folder_pairs: "No folder pairs share green groups.",
+    status_no_batches: "No batches applied in this session.",
+    badge_green: "GREEN",
+    badge_yellow: "YELLOW",
+    badge_reference: "Reference",
+    badge_exact: "Exact",
+    badge_same_pixels: "Same pixels",
+    badge_reencoded: "Re-encoded",
+    badge_edited: "Edited",
+    badge_similar: "Similar",
+    safety_note: "Never permanently deletes. At least 1 physical copy always survives.",
+    yellow_isolation_note: "Yellow alerts never enter bulk actions on green groups.",
+    downgrade_warning_title: "Warning: kept copy has lower quality than discarded copy!",
+    keep_a_discard_b: "Keep Folder A, discard B",
+    keep_b_discard_a: "Keep Folder B, discard A",
+    shortcuts_hint: "Shortcuts: ↑/↓ group  •  B blink  •  D diff  •  +/− zoom  •  R reviewed",
+};
+
+/// Returns the static label table for `lang`.
+#[must_use]
+pub const fn labels(lang: Lang) -> &'static Labels {
+    match lang {
+        Lang::PtBr => &PT_BR,
+        Lang::En => &EN,
+    }
+}
+
+/// Formats a byte count cleanly in KiB / MiB / GiB.
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Translates a quality downgrade code from `session::QualityDowngrade` into localized text.
+#[must_use]
+pub const fn downgrade_reason(lang: Lang, code: &str) -> &'static str {
+    match (lang, code.as_bytes()) {
+        (Lang::PtBr, b"lower_resolution") => "menor resolução",
+        (Lang::PtBr, b"lossy_vs_lossless") => "com perda × sem perda",
+        (Lang::PtBr, b"lost_alpha") => "sem canal alfa",
+        (Lang::PtBr, b"lost_high_bit_depth") => "8 bits × >8 bits",
+        (Lang::PtBr, b"lost_hdr") => "SDR × HDR",
+        (Lang::PtBr, b"lost_frames") => "menos quadros",
+        (Lang::PtBr, b"smaller_file") => "arquivo menor",
+        (Lang::PtBr, _) => "qualidade inferior",
+        (Lang::En, b"lower_resolution") => "lower resolution",
+        (Lang::En, b"lossy_vs_lossless") => "lossy vs lossless",
+        (Lang::En, b"lost_alpha") => "missing alpha",
+        (Lang::En, b"lost_high_bit_depth") => "8-bit vs >8-bit",
+        (Lang::En, b"lost_hdr") => "SDR vs HDR",
+        (Lang::En, b"lost_frames") => "fewer frames",
+        (Lang::En, b"smaller_file") => "smaller file",
+        (Lang::En, _) => "lower quality",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_language_is_pt_br_and_round_trips() {
+        assert_eq!(Lang::default(), Lang::PtBr);
+        assert_eq!(Lang::PtBr.toggle(), Lang::En);
+        assert_eq!(Lang::En.toggle(), Lang::PtBr);
+        assert_eq!(Lang::parse("pt-BR"), Some(Lang::PtBr));
+        assert_eq!(Lang::parse("en"), Some(Lang::En));
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(
+            downgrade_reason(Lang::PtBr, "lower_resolution"),
+            "menor resolução"
+        );
+    }
+}

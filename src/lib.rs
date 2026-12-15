@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod cache;
+pub mod comparer;
 pub mod decode;
 pub mod embed;
 pub mod engine;
@@ -14,7 +15,9 @@ pub mod exact;
 pub mod features;
 pub mod format;
 pub mod groups;
+pub mod gui;
 pub mod header;
+pub mod i18n;
 pub mod knn;
 pub mod paths;
 pub mod phash;

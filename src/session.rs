@@ -14,8 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::{ActionKind, BatchManifest, ExecutionOutcome};
 use crate::engine::ScanReport;
-use crate::groups::{GreenGroup, GreenMember, YellowAlert, format_quality_tier};
+use crate::exact::Copy;
+use crate::features::GreenAttrs;
+use crate::format::Kind;
+use crate::groups::{
+    GreenGroup, GreenGroupKind, GreenMember, GreenRelation, YellowAlert, format_quality_tier,
+};
 use crate::paths::{is_within, path_key};
+use crate::verify::{CropMatch, FrameMetrics};
 
 /// SQLite `PRAGMA application_id` for mediadiff review sessions (`"mdss"`).
 pub const SESSION_APPLICATION_ID: i64 = 0x6D64_7373;
@@ -256,7 +262,7 @@ impl ReviewSession {
     }
 
     /// Persists a completed [`ScanReport`] into this session, replacing any prior scan snapshot
-    /// while preserving previously saved per-path decisions for matching groups/paths.
+    /// and clearing stale per-group decisions whose group IDs may have shifted.
     ///
     /// # Errors
     /// On SQLite or JSON serialization error.
@@ -278,6 +284,7 @@ impl ReviewSession {
         )?;
         tx.execute("DELETE FROM green_groups", [])?;
         tx.execute("DELETE FROM yellow_alerts", [])?;
+        tx.execute("DELETE FROM decisions", [])?;
 
         {
             let mut st = tx.prepare(
@@ -515,6 +522,45 @@ impl ReviewSession {
         Ok(())
     }
 
+    /// Persists an on-demand FFT/NCC [`CropMatch`] onto a stored yellow alert so it is preserved
+    /// across UI restarts.
+    ///
+    /// # Errors
+    /// On SQLite or JSON serialization error.
+    pub fn update_alert_crop(
+        &mut self,
+        alert_id: u64,
+        crop: &CropMatch,
+    ) -> Result<(), SessionError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM yellow_alerts WHERE alert_id = ?1",
+                [alert_id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(());
+        };
+        let mut alert: StoredYellowAlert = serde_json::from_str(&json)?;
+        alert.crop_ncc = Some(crop.ncc);
+        alert.crop_cover = Some(crop.cover);
+        let note = format!(
+            "crop(ncc={:.3},cover={:.2},cell_err={:.4})",
+            crop.ncc, crop.cover, crop.cell_err
+        );
+        if !alert.reasons.iter().any(|r| r.starts_with("crop(")) {
+            alert.reasons.push(note);
+        }
+        let updated = serde_json::to_string(&alert)?;
+        self.conn.execute(
+            "UPDATE yellow_alerts SET payload_json = ?1 WHERE alert_id = ?2",
+            params![updated, alert_id as i64],
+        )?;
+        Ok(())
+    }
+
     /// Records an executed action batch in the session history.
     ///
     /// # Errors
@@ -590,6 +636,95 @@ impl ReviewSession {
         }
         Ok(out)
     }
+}
+
+impl StoredGreenGroup {
+    /// Reconstructs a full [`GreenGroup`] from a persisted session row so all Stage 5 planners
+    /// (`auto_select`, `folder_pair_summaries`, `preview_folder_rule`, `actions::plan_actions`)
+    /// work identically on reopened sessions without re-scanning.
+    #[must_use]
+    pub fn to_green_group(&self) -> GreenGroup {
+        let kind = match self.kind.as_str() {
+            "exact" => GreenGroupKind::Exact,
+            "same_pixels" => GreenGroupKind::SamePixels,
+            _ => GreenGroupKind::Reencoded,
+        };
+        let members = self
+            .members
+            .iter()
+            .map(|m| {
+                let relation = match m.relation.as_str() {
+                    "reference" => GreenRelation::Reference,
+                    "exact" => GreenRelation::Exact,
+                    "same_pixels" => GreenRelation::SamePixels,
+                    _ => GreenRelation::Reencoded,
+                };
+                let frame = match (m.cell_err, m.cell_bias) {
+                    (Some(cell_err), Some(cell_bias)) => Some(FrameMetrics {
+                        mean: 0.0,
+                        p99: 0.0,
+                        max: 0.0,
+                        cell_err,
+                        cell_bias,
+                        glob_bias: 0.0,
+                        shift: (0, 0),
+                    }),
+                    _ => None,
+                };
+                GreenMember {
+                    content_hash: parse_hex_32(&m.content_hash_hex).unwrap_or([0; 32]),
+                    kind: kind_from_label(&m.format),
+                    width: m.width,
+                    height: m.height,
+                    attrs: GreenAttrs {
+                        frames: m.frames.max(1),
+                        alpha_used: m.alpha_used,
+                        high_bit_depth: m.high_bit_depth,
+                        hdr: m.hdr,
+                        color_profile: crate::header::ColorProfile::Srgb,
+                    },
+                    relation,
+                    copies: m
+                        .copies
+                        .iter()
+                        .map(|c| Copy {
+                            paths: c.paths.clone(),
+                            size: c.size,
+                            file_key: None,
+                        })
+                        .collect(),
+                    frame,
+                    sscd_cosine: m.sscd_cosine,
+                }
+            })
+            .collect();
+        GreenGroup {
+            id: self.id,
+            kind,
+            members,
+        }
+    }
+}
+
+fn kind_from_label(s: &str) -> Kind {
+    Kind::ALL
+        .into_iter()
+        .find(|k| k.label() == s)
+        .unwrap_or(Kind::Unknown)
+}
+
+fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = s.as_bytes();
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
 }
 
 fn stored_from_green(g: &GreenGroup) -> StoredGreenGroup {

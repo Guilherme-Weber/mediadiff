@@ -32,9 +32,11 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 png = "0.18.1"
 rayon = "1.12.0"
 redb = { version = "5.0.1", optional = true }
+rfd = { version = "0.18.0", default-features = false }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
 usearch = { version = "2.26.6", optional = true }
 winapi-util = { version = "0.1.11", optional = true }
 zune-jpeg = { version = "0.5.15", optional = true }
@@ -84,6 +86,9 @@ required-features = ["bench-cache"]
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
 
 # Lint policy (cargo clippy --all-targets --locked -- -D warnings).
 [lints.rust]
