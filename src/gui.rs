@@ -560,7 +560,7 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                 let Some(g) = s.green_groups.get(gi) else {
                     return Ok(());
                 };
-                let flat = flatten_group_copies(g);
+                let flat = flatten_group_copies(g, s.lang);
                 let Some(target) = flat.get(mi) else {
                     return Ok(());
                 };
@@ -863,6 +863,24 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    {
+        let ui_w = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_pan_view(move |dx, dy| {
+            let zoomed = {
+                let mut s = st.borrow_mut();
+                if s.zoom.zoom > 1.01 {
+                    s.zoom.pan(dx, dy);
+                    true
+                } else {
+                    false
+                }
+            };
+            if zoomed && let Some(ui) = ui_w.upgrade() {
+                refresh_comparer_images(&ui, &st);
+            }
+        });
+    }
 
     // ---- Keyboard up/down stepping ----
     {
@@ -887,6 +905,7 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 ui.set_selected_green_idx(next as i32);
                 ui.set_selected_member_idx(1);
+                ui.invoke_ensure_green_visible(next as i32);
                 refresh_active_green(&ui, &st);
             } else if tab == 1 {
                 let len = st.borrow().yellow_alerts.len();
@@ -902,6 +921,7 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                     s.zoom.reset();
                 }
                 ui.set_selected_yellow_idx(next as i32);
+                ui.invoke_ensure_yellow_visible(next as i32);
                 refresh_comparer_images(&ui, &st);
             }
         });
@@ -1332,8 +1352,48 @@ struct FlatCopySlot {
     reason: String,
 }
 
-fn flatten_group_copies(g: &GreenGroup) -> Vec<FlatCopySlot> {
-    let mut out = Vec::new();
+fn format_unix_date(secs: u64) -> String {
+    // Howard Hinnant's civil-from-days algorithm (UTC YYYY-MM-DD HH:MM, zero dependencies).
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn flatten_group_copies(g: &GreenGroup, lang: Lang) -> Vec<FlatCopySlot> {
+    struct RawSlot {
+        path: PathBuf,
+        kind_lbl: String,
+        width: u32,
+        height: u32,
+        size: u64,
+        mtime: Option<u64>,
+        relation: String,
+        is_reference: bool,
+        reason: String,
+    }
+    let mut raw = Vec::new();
     for (mi, m) in g.members.iter().enumerate() {
         let reason = match (m.frame, m.sscd_cosine) {
             (Some(f), Some(c)) => format!(
@@ -1354,15 +1414,13 @@ fn flatten_group_copies(g: &GreenGroup) -> Vec<FlatCopySlot> {
         for (ci, c) in m.copies.iter().enumerate() {
             if let Some(p) = c.paths.first() {
                 let is_ref = mi == 0 && ci == 0;
-                out.push(FlatCopySlot {
+                raw.push(RawSlot {
                     path: p.clone(),
-                    meta: format!(
-                        "{} {}x{} • {}",
-                        m.kind.label().to_ascii_uppercase(),
-                        m.width,
-                        m.height,
-                        i18n::format_bytes(c.size)
-                    ),
+                    kind_lbl: m.kind.label().to_ascii_uppercase(),
+                    width: m.width,
+                    height: m.height,
+                    size: c.size,
+                    mtime: file_mtime_secs(p),
                     relation: if is_ref {
                         "ref".to_owned()
                     } else {
@@ -1374,7 +1432,60 @@ fn flatten_group_copies(g: &GreenGroup) -> Vec<FlatCopySlot> {
             }
         }
     }
-    out
+    let min_mtime = raw.iter().filter_map(|r| r.mtime).min();
+    let max_mtime = raw.iter().filter_map(|r| r.mtime).max();
+    let mtimes_differ = matches!((min_mtime, max_mtime), (Some(a), Some(b)) if a < b);
+
+    // Show exact byte count whenever two distinct file sizes round to the same label (e.g. "1.5 MiB").
+    let mut size_labels: HashMap<String, u64> = HashMap::new();
+    let mut need_exact_bytes = false;
+    for r in &raw {
+        let lbl = i18n::format_bytes(r.size);
+        if let Some(&prev) = size_labels.get(&lbl) {
+            if prev != r.size {
+                need_exact_bytes = true;
+            }
+        } else {
+            size_labels.insert(lbl, r.size);
+        }
+    }
+
+    let oldest_tag = if lang == Lang::PtBr {
+        " ★ mais antiga"
+    } else {
+        " ★ oldest"
+    };
+
+    raw.into_iter()
+        .map(|r| {
+            let size_str = if need_exact_bytes {
+                format!("{} ({} B)", i18n::format_bytes(r.size), r.size)
+            } else {
+                i18n::format_bytes(r.size)
+            };
+            let date_str = match r.mtime {
+                Some(t) => {
+                    let tag = if mtimes_differ && Some(t) == min_mtime {
+                        oldest_tag
+                    } else {
+                        ""
+                    };
+                    format!(" • {}{tag}", format_unix_date(t))
+                }
+                None => String::new(),
+            };
+            FlatCopySlot {
+                path: r.path,
+                meta: format!(
+                    "{} {}x{} • {size_str}{date_str}",
+                    r.kind_lbl, r.width, r.height
+                ),
+                relation: r.relation,
+                is_reference: r.is_reference,
+                reason: r.reason,
+            }
+        })
+        .collect()
 }
 
 fn refresh_active_green(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
@@ -1387,7 +1498,7 @@ fn refresh_active_green(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
         let Some(g) = s.green_groups.get(gi) else {
             return;
         };
-        let flat = flatten_group_copies(g);
+        let flat = flatten_group_copies(g, s.lang);
         let rows: Vec<MemberRow> = flat
             .iter()
             .map(|slot| {
@@ -1424,7 +1535,7 @@ fn refresh_comparer_images(ui: &MainWindow, st: &Rc<RefCell<AppState>>) {
         s.selected_green
             .and_then(|gi| s.green_groups.get(gi))
             .and_then(|g| {
-                let flat = flatten_group_copies(g);
+                let flat = flatten_group_copies(g, s.lang);
                 let left = flat.first()?;
                 let ridx = s.selected_member.min(flat.len().saturating_sub(1));
                 let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);

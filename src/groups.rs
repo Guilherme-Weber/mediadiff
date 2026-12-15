@@ -477,10 +477,12 @@ pub fn build_groups(
         });
     }
 
-    // Sort green groups by descending reclaimable bytes, then descending extra copies, then anchor hash.
+    // Sort green groups with highest-certainty tiers first (`Exact` -> `SamePixels` ->
+    // `Reencoded`), then descending reclaimable bytes, extra copies, and anchor hash.
     green_groups.sort_by(|a, b| {
-        b.extra_bytes()
-            .cmp(&a.extra_bytes())
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| b.extra_bytes().cmp(&a.extra_bytes()))
             .then_with(|| b.extra_copies().cmp(&a.extra_copies()))
             .then_with(|| a.members[0].content_hash.cmp(&b.members[0].content_hash))
     });
