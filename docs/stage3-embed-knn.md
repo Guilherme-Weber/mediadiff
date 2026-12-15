@@ -89,6 +89,10 @@ Stage 2), and warm reruns read 0 bytes from disk.
 - **CUDA vs DirectML-blocked agreement**: `82,083 / 82,196` candidate pairs identical (99.86%
   overlap; the 0.14% boundary delta sits right at the `0.5` f16 tie cutoff and caused 0 change in
   green or yellow recall).
+- **Test suite & quality gates**: 89 unit and `proptest` tests pass, `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings` (default + `spikes`), and `cargo audit`
+  (188 dependencies) all clean; `cargo llvm-cov` **75.99%** line coverage (`knn.rs` 83.81%,
+  `embed.rs` 52.92%, `engine.rs` 75.31%, `phash.rs` 98.62%).
 
 ## Verification
 
