@@ -1188,17 +1188,15 @@ pub fn run<F: FsView + Opener>(
                 if v_out.cancelled {
                     report.cancelled = true;
                 } else {
-                    let features_owned: HashMap<[u8; 32], ImageFeatures> = items
-                        .iter()
-                        .map(|(_, hash, feat)| (*hash, (*feat).clone()))
-                        .collect();
+                    let features_ref: HashMap<[u8; 32], &ImageFeatures> =
+                        items.iter().map(|(_, hash, feat)| (*hash, *feat)).collect();
                     let kind_only: HashMap<[u8; 32], Kind> =
                         kinds_by_hash.iter().map(|(&h, &(k, _))| (h, k)).collect();
                     let size_only: HashMap<[u8; 32], u64> =
                         kinds_by_hash.iter().map(|(&h, &(_, sz))| (h, sz)).collect();
                     let contents = groups::collect_content_meta(
                         &report.grouping,
-                        &features_owned,
+                        &features_ref,
                         &kind_only,
                         &size_only,
                     );
