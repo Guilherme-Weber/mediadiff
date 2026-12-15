@@ -1,7 +1,7 @@
-//! mediadiff command line (Stage 3): `mediadiff scan <folder>...` lists, reads, decodes,
-//! caches image features & SSCD embeddings, runs exact GPU/CPU neighbor search, and reports
-//! exact, same-pixels, and candidate duplicate pairs. Read-only: nothing in the scanned folders
-//! is written, moved or deleted.
+//! mediadiff command line (Stage 4): `mediadiff scan <folder>...` lists, reads, decodes,
+//! caches image features & SSCD embeddings, runs exact GPU/CPU neighbor search, applies layered
+//! Oklab verification, and reports deterministic non-chaining green groups and separate yellow
+//! alerts. Read-only: nothing in the scanned folders is written, moved or deleted.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use mediadiff::cache::Cache;
 use mediadiff::embed::{self, DEFAULT_BATCH_SIZE, EMBED_MIN_SIDE, EpPreference};
 use mediadiff::engine::{
-    self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop, Stage3Options,
+    self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop, Stage3Options, Stage4Options,
 };
+use mediadiff::groups::GreenGroup;
 use mediadiff::knn::{
     DEFAULT_MAX_PHASH, DEFAULT_MIN_COSINE, DEFAULT_TOP_K, KnnEpPreference, KnnOptions,
 };
@@ -21,11 +22,12 @@ use mediadiff::paths::{is_drive_root, is_within, same_path};
 use mediadiff::read::ReadOptions;
 use mediadiff::report;
 use mediadiff::scan::RealFs;
+use mediadiff::verify::{CropMode, VerifyOptions};
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-mediadiff: finds duplicate images (Stage 3: exact + same-pixels + GPU embeddings & kNN, read-only)
+mediadiff: finds duplicate images (Stage 4: layered verification + deterministic groups, read-only)
 
 Usage:
   mediadiff scan <folder>... [options]
@@ -37,8 +39,11 @@ Options:
   --csv <file>           Write the CSV of the exact groups (the file must not exist)
   --threads <n>          Files read at the same time (default 8)
   --decode-threads <n>   Decoder worker threads (default: auto, up to 16)
-  --exact-only           Skip Stage 2 decoding and Stage 3 embeddings (exact duplicates only)
-  --no-embed             Skip Stage 3 embeddings and neighbor search (Stage 1 + 2 only)
+  --exact-only           Skip Stage 2 decoding and Stage 3/4 (exact duplicates only)
+  --no-embed             Skip Stage 3/4 (Stage 1 + 2 only)
+  --no-verify            Skip Stage 4 layered verification and grouping (Stage 1–3 only)
+  --crop-mode <off|auto|always> FFT/NCC crop registration mode (default: auto)
+  --thumb-cache-mib <n>  Thumbnail RAM budget during verification, in MiB (default 512)
   --model <file>         Path to sscd_disc_mixup.onnx (auto-discovered if omitted)
   --ep <auto|dml|cuda|cpu>      Execution provider for SSCD embeddings (default: auto)
   --knn-ep <auto|cuda|dml|cpu>  Execution provider for exact f16 neighbor search (default: auto)
@@ -63,6 +68,9 @@ struct Args {
     decode_threads: usize,
     exact_only: bool,
     no_embed: bool,
+    no_verify: bool,
+    crop_mode: CropMode,
+    thumb_cache_mib: u64,
     model: Option<PathBuf>,
     ep: EpPreference,
     knn_ep: KnnEpPreference,
@@ -94,6 +102,9 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         decode_threads: 0,
         exact_only: false,
         no_embed: false,
+        no_verify: false,
+        crop_mode: CropMode::Auto,
+        thumb_cache_mib: 512,
         model: None,
         ep: EpPreference::Auto,
         knn_ep: KnnEpPreference::Auto,
@@ -116,6 +127,14 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             Long("decode-threads") => a.decode_threads = p.value()?.parse()?,
             Long("exact-only") => a.exact_only = true,
             Long("no-embed") => a.no_embed = true,
+            Long("no-verify") => a.no_verify = true,
+            Long("crop-mode") => {
+                let raw = p.value()?.string()?;
+                a.crop_mode = CropMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --crop-mode {raw:?} (expected off|auto|always)")
+                })?;
+            }
+            Long("thumb-cache-mib") => a.thumb_cache_mib = p.value()?.parse()?,
             Long("model") => a.model = Some(p.value()?.into()),
             Long("ep") => {
                 let raw = p.value()?.string()?;
@@ -286,6 +305,20 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         })
     };
 
+    let stage4 = if stage3.is_some() && !args.no_verify {
+        let budget = usize::try_from(args.thumb_cache_mib.max(16).saturating_mul(1024 * 1024))
+            .unwrap_or(usize::MAX);
+        Some(Stage4Options {
+            verify: VerifyOptions {
+                crop_mode: args.crop_mode,
+                thumb_budget_bytes: budget,
+                ..VerifyOptions::default()
+            },
+        })
+    } else {
+        None
+    };
+
     let progress = Progress::default();
     let opts = EngineOptions {
         roots: &roots,
@@ -298,6 +331,7 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         decode: !args.exact_only,
         decode_threads: args.decode_threads,
         stage3,
+        stage4,
         batch: 5000,
         cancel: &CANCEL,
         progress: &progress,
@@ -382,6 +416,11 @@ fn show_progress(p: &Progress, done: &AtomicBool, start: Instant) {
             }
             Phase::Saving => "Saving the cache".to_owned(),
             Phase::Searching => "Searching nearest neighbors and pHash candidates".to_owned(),
+            Phase::Verifying => format!(
+                "Verifying candidates: {}/{}",
+                r(&p.verified),
+                r(&p.to_verify)
+            ),
             Phase::Done => break,
         };
         let elapsed = start.elapsed().as_secs();
@@ -458,14 +497,36 @@ fn print_summary(r: &ScanReport, elapsed: Duration, cache: &Path) {
             s.knn.total_pairs
         );
     }
+    let v = &s.verify;
+    if v.candidates_in > 0 || !r.green_groups.is_empty() || !r.yellow_alerts.is_empty() {
+        let g_extra: u64 = r.green_groups.iter().map(GreenGroup::extra_copies).sum();
+        let g_bytes: u64 = r.green_groups.iter().map(GreenGroup::extra_bytes).sum();
+        println!(
+            "Stage 4: {} verified ({} green [{} same-px, {} reenc], {} yellow [{} edited, {} similar], {} diff; {} thumbs, {} native-hash) -> {} green groups ({g_extra} extra, {:.1} MiB), {} yellow alerts",
+            v.candidates_in,
+            v.green_same_pixels + v.green_reencoded,
+            v.green_same_pixels,
+            v.green_reencoded,
+            v.yellow_edited + v.yellow_similar,
+            v.yellow_edited,
+            v.yellow_similar,
+            v.different,
+            v.thumbs_decoded,
+            v.native_hashes_computed,
+            r.green_groups.len(),
+            mib(g_bytes),
+            r.yellow_alerts.len()
+        );
+    }
     println!(
-        "Time: {:.1}s (listing {:.1}s, cache {:.1}s, reading {:.1}s, saving {:.1}s, search {:.1}s); pruned {} rows, {} features; cache {}",
+        "Time: {:.1}s (listing {:.1}s, cache {:.1}s, reading {:.1}s, saving {:.1}s, search {:.1}s, verify {:.1}s); pruned {} rows, {} features; cache {}",
         elapsed.as_secs_f64(),
         s.listing.as_secs_f64(),
         s.lookup.as_secs_f64(),
         s.reading.as_secs_f64(),
         s.saving.as_secs_f64(),
         s.searching.as_secs_f64(),
+        s.verifying.as_secs_f64(),
         s.pruned_files,
         s.pruned_features,
         cache.display()

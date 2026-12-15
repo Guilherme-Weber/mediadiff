@@ -12,6 +12,7 @@ pub mod engine;
 pub mod exact;
 pub mod features;
 pub mod format;
+pub mod groups;
 pub mod header;
 pub mod knn;
 pub mod paths;
@@ -19,6 +20,7 @@ pub mod phash;
 pub mod read;
 pub mod report;
 pub mod scan;
+pub mod verify;
 #[cfg(windows)]
 pub mod wic;
 #[cfg(windows)]

@@ -30,6 +30,8 @@ struct Json<'a> {
     groups: Vec<Group>,
     same_pixels: Vec<SamePixelsJson>,
     candidates: Vec<CandidateJson>,
+    green_groups: Vec<GreenGroupJson>,
+    yellow_alerts: Vec<YellowAlertJson>,
     hard_links: Vec<Vec<String>>,
     skipped_images: Vec<SkippedImageJson<'a>>,
     failures: Vec<Failure<'a>>,
@@ -43,6 +45,14 @@ struct Summary {
     exact_groups: u64,
     same_pixels_groups: u64,
     candidate_pairs: u64,
+    green_groups: u64,
+    green_extra_copies: u64,
+    green_extra_bytes: u64,
+    yellow_alerts: u64,
+    verified_pairs: u64,
+    verified_green: u64,
+    verified_yellow: u64,
+    verified_different: u64,
     extra_copies: u64,
     extra_bytes: u64,
     from_cache: u64,
@@ -72,6 +82,49 @@ struct CandidateJson {
     phash_orient: u8,
     from_sscd: bool,
     from_phash: bool,
+}
+
+#[derive(Serialize)]
+struct GreenGroupJson {
+    id: u64,
+    kind: &'static str,
+    extra_copies: u64,
+    extra_bytes: u64,
+    members: Vec<GreenMemberJson>,
+}
+
+#[derive(Serialize)]
+struct GreenMemberJson {
+    content_hash: String,
+    format: &'static str,
+    width: u32,
+    height: u32,
+    relation: &'static str,
+    copies: Vec<Vec<String>>,
+    cell_err: Option<f32>,
+    cell_bias: Option<f32>,
+    sscd_cosine: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct YellowAlertJson {
+    id: u64,
+    class: &'static str,
+    hash_a: String,
+    hash_b: String,
+    rep_a: String,
+    rep_b: String,
+    sscd_cosine: Option<f32>,
+    sscd_csls: Option<f32>,
+    phash_best8: u32,
+    orient: u8,
+    blocking_attrs: Vec<&'static str>,
+    cell_err: Option<f32>,
+    cell_bias: Option<f32>,
+    crop_ncc: Option<f32>,
+    crop_cover: Option<f32>,
+    reasons: Vec<String>,
+    from_unmerged_green: bool,
 }
 
 #[derive(Serialize)]
@@ -156,6 +209,22 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
             exact_groups: groups.len() as u64,
             same_pixels_groups: r.same_pixels.len() as u64,
             candidate_pairs: r.candidates.len() as u64,
+            green_groups: r.green_groups.len() as u64,
+            green_extra_copies: r
+                .green_groups
+                .iter()
+                .map(crate::groups::GreenGroup::extra_copies)
+                .sum(),
+            green_extra_bytes: r
+                .green_groups
+                .iter()
+                .map(crate::groups::GreenGroup::extra_bytes)
+                .sum(),
+            yellow_alerts: r.yellow_alerts.len() as u64,
+            verified_pairs: r.stats.verify.candidates_in,
+            verified_green: r.stats.verify.green_same_pixels + r.stats.verify.green_reencoded,
+            verified_yellow: r.stats.verify.yellow_edited + r.stats.verify.yellow_similar,
+            verified_different: r.stats.verify.different,
             extra_copies: extra_copies(r),
             extra_bytes: groups
                 .iter()
@@ -218,6 +287,58 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
                 phash_orient: c.phash_orient,
                 from_sscd: c.sources.from_sscd,
                 from_phash: c.sources.from_phash,
+            })
+            .collect(),
+        green_groups: r
+            .green_groups
+            .iter()
+            .map(|g| GreenGroupJson {
+                id: g.id,
+                kind: g.kind.label(),
+                extra_copies: g.extra_copies(),
+                extra_bytes: g.extra_bytes(),
+                members: g
+                    .members
+                    .iter()
+                    .map(|m| GreenMemberJson {
+                        content_hash: hex(&m.content_hash),
+                        format: m.kind.label(),
+                        width: m.width,
+                        height: m.height,
+                        relation: m.relation.label(),
+                        copies: m
+                            .copies
+                            .iter()
+                            .map(|c| c.paths.iter().map(|p| text(p)).collect())
+                            .collect(),
+                        cell_err: m.frame.map(|f| f.cell_err),
+                        cell_bias: m.frame.map(|f| f.cell_bias),
+                        sscd_cosine: m.sscd_cosine,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        yellow_alerts: r
+            .yellow_alerts
+            .iter()
+            .map(|a| YellowAlertJson {
+                id: a.id,
+                class: a.class.label(),
+                hash_a: hex(&a.hash_a),
+                hash_b: hex(&a.hash_b),
+                rep_a: text(&a.rep_a),
+                rep_b: text(&a.rep_b),
+                sscd_cosine: a.sscd_cosine,
+                sscd_csls: a.sscd_csls,
+                phash_best8: a.phash_best8,
+                orient: a.orient,
+                blocking_attrs: a.blocking_attrs.iter().map(|b| b.label()).collect(),
+                cell_err: a.frame.map(|f| f.cell_err),
+                cell_bias: a.frame.map(|f| f.cell_bias),
+                crop_ncc: a.crop.map(|c| c.ncc),
+                crop_cover: a.crop.map(|c| c.cover),
+                reasons: a.reasons.clone(),
+                from_unmerged_green: a.from_unmerged_green,
             })
             .collect(),
         hard_links: r
