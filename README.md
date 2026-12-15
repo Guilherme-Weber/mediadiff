@@ -46,7 +46,9 @@ mediadiff scan "D:\Photos" --exact-only
 ### Desktop review UI (pt-BR default + English)
 
 ```powershell
-# Launch UI directly or open an existing review session
+# Double-click mediadiff.exe (or run with no arguments) to launch the UI directly,
+# or open an existing review session:
+mediadiff
 mediadiff ui --session "D:\mediadiff-work\session.sqlite"
 mediadiff ui --session "D:\mediadiff-work\session.sqlite" --lang en
 ```
