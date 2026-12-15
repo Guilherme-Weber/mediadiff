@@ -1,7 +1,7 @@
-//! mediadiff command line (Stage 2): `mediadiff scan <folder>...` lists, reads, decodes and
-//! caches image features (attributes, native pixel hash, 8-orientation perceptual hashes) and
-//! reports exact and same-pixel duplicates. Read-only: nothing in the scanned folders is written,
-//! moved or deleted.
+//! mediadiff command line (Stage 3): `mediadiff scan <folder>...` lists, reads, decodes,
+//! caches image features & SSCD embeddings, runs exact GPU/CPU neighbor search, and reports
+//! exact, same-pixels, and candidate duplicate pairs. Read-only: nothing in the scanned folders
+//! is written, moved or deleted.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mediadiff::cache::Cache;
-use mediadiff::engine::{self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop};
+use mediadiff::embed::{self, DEFAULT_BATCH_SIZE, EMBED_MIN_SIDE, EpPreference};
+use mediadiff::engine::{
+    self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop, Stage3Options,
+};
+use mediadiff::knn::{
+    DEFAULT_MAX_PHASH, DEFAULT_MIN_COSINE, DEFAULT_TOP_K, KnnEpPreference, KnnOptions,
+};
 use mediadiff::paths::{is_drive_root, is_within, same_path};
 use mediadiff::read::ReadOptions;
 use mediadiff::report;
@@ -19,7 +25,7 @@ use mediadiff::scan::RealFs;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-mediadiff: finds duplicate images (Stage 2: exact + same-pixels + image features, read-only)
+mediadiff: finds duplicate images (Stage 3: exact + same-pixels + GPU embeddings & kNN, read-only)
 
 Usage:
   mediadiff scan <folder>... [options]
@@ -31,13 +37,21 @@ Options:
   --csv <file>           Write the CSV of the exact groups (the file must not exist)
   --threads <n>          Files read at the same time (default 8)
   --decode-threads <n>   Decoder worker threads (default: auto, up to 16)
-  --exact-only           Skip Stage 2 image decoding (exact byte duplicates only)
+  --exact-only           Skip Stage 2 decoding and Stage 3 embeddings (exact duplicates only)
+  --no-embed             Skip Stage 3 embeddings and neighbor search (Stage 1 + 2 only)
+  --model <file>         Path to sscd_disc_mixup.onnx (auto-discovered if omitted)
+  --ep <auto|dml|cuda|cpu>      Execution provider for SSCD embeddings (default: auto)
+  --knn-ep <auto|cuda|dml|cpu>  Execution provider for exact f16 neighbor search (default: auto)
+  --embed-min-side <n>   Minimum shorter side in px for SSCD embedding (default 64; 0 = all)
+  --top-k <n>            Top-k neighbors per image in embedding search (default 32)
+  --min-cosine <f>       Minimum SSCD cosine for candidates (default 0.5)
+  --max-phash <n>        Maximum 8-orientation pHash Hamming distance (default 48)
   --memory-mib <n>       Bytes in transit at most, in MiB (default 1024)
   --allow-drive-root     Allow scanning a whole drive
   -h, --help             This help
   -V, --version          Version
 
-Ctrl+C stops the scan; what was read and decoded stays in the cache and the next scan resumes.";
+Ctrl+C stops the scan; what was read, decoded and embedded stays in the cache and the next scan resumes.";
 
 struct Args {
     roots: Vec<PathBuf>,
@@ -48,6 +62,14 @@ struct Args {
     threads: usize,
     decode_threads: usize,
     exact_only: bool,
+    no_embed: bool,
+    model: Option<PathBuf>,
+    ep: EpPreference,
+    knn_ep: KnnEpPreference,
+    embed_min_side: u32,
+    top_k: usize,
+    min_cosine: f32,
+    max_phash: u32,
     memory_mib: u64,
     allow_drive_root: bool,
 }
@@ -55,7 +77,7 @@ struct Args {
 enum Command {
     Help,
     Version,
-    Scan(Args),
+    Scan(Box<Args>),
 }
 
 fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, lexopt::Error> {
@@ -71,6 +93,14 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         threads: 8,
         decode_threads: 0,
         exact_only: false,
+        no_embed: false,
+        model: None,
+        ep: EpPreference::Auto,
+        knn_ep: KnnEpPreference::Auto,
+        embed_min_side: EMBED_MIN_SIDE,
+        top_k: DEFAULT_TOP_K,
+        min_cosine: DEFAULT_MIN_COSINE,
+        max_phash: DEFAULT_MAX_PHASH,
         memory_mib: 1024,
         allow_drive_root: false,
     };
@@ -85,6 +115,23 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             Long("threads") => a.threads = p.value()?.parse()?,
             Long("decode-threads") => a.decode_threads = p.value()?.parse()?,
             Long("exact-only") => a.exact_only = true,
+            Long("no-embed") => a.no_embed = true,
+            Long("model") => a.model = Some(p.value()?.into()),
+            Long("ep") => {
+                let raw = p.value()?.string()?;
+                a.ep = EpPreference::parse(&raw)
+                    .ok_or_else(|| format!("invalid --ep {raw:?} (expected auto|dml|cuda|cpu)"))?;
+            }
+            Long("knn-ep") => {
+                let raw = p.value()?.string()?;
+                a.knn_ep = KnnEpPreference::parse(&raw).ok_or_else(|| {
+                    format!("invalid --knn-ep {raw:?} (expected auto|cuda|dml|cpu)")
+                })?;
+            }
+            Long("embed-min-side") => a.embed_min_side = p.value()?.parse()?,
+            Long("top-k") => a.top_k = p.value()?.parse()?,
+            Long("min-cosine") => a.min_cosine = p.value()?.parse()?,
+            Long("max-phash") => a.max_phash = p.value()?.parse()?,
             Long("memory-mib") => a.memory_mib = p.value()?.parse()?,
             Long("allow-drive-root") => a.allow_drive_root = true,
             Value(v) if command.is_none() => {
@@ -104,7 +151,10 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         Some(_) if a.threads == 0 || a.memory_mib == 0 => {
             Err("--threads and --memory-mib must be at least 1".into())
         }
-        Some(_) => Ok(Command::Scan(a)),
+        Some(_) if !(0.0..=1.0).contains(&a.min_cosine) => {
+            Err("--min-cosine must be between 0.0 and 1.0".into())
+        }
+        Some(_) => Ok(Command::Scan(Box::new(a))),
     }
 }
 
@@ -205,6 +255,36 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     })?;
 
+    let model_path = if args.exact_only || args.no_embed {
+        None
+    } else {
+        embed::discover_model(args.model.as_deref())?
+    };
+    let stage3 = if args.exact_only || args.no_embed {
+        None
+    } else {
+        if let Some(p) = &model_path {
+            eprintln!("Model: {}", p.display());
+        } else {
+            eprintln!(
+                "Model: not found (running pHash8 candidates only; pass --model <sscd_disc_mixup.onnx>)"
+            );
+        }
+        Some(Stage3Options {
+            model_path: model_path.as_deref(),
+            embed_ep: args.ep,
+            batch_size: DEFAULT_BATCH_SIZE,
+            min_side: args.embed_min_side,
+            knn: KnnOptions {
+                ep: args.knn_ep,
+                top_k: args.top_k,
+                min_cosine: args.min_cosine,
+                max_phash: args.max_phash,
+                ..KnnOptions::default()
+            },
+        })
+    };
+
     let progress = Progress::default();
     let opts = EngineOptions {
         roots: &roots,
@@ -216,6 +296,7 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         },
         decode: !args.exact_only,
         decode_threads: args.decode_threads,
+        stage3,
         batch: 5000,
         cancel: &CANCEL,
         progress: &progress,
@@ -284,14 +365,16 @@ fn show_progress(p: &Progress, done: &AtomicBool, start: Instant) {
                     String::new()
                 };
                 format!(
-                    "Reading: {n}/{total} files, {:.0} MiB, {rate:.0} files/s, {eta} ({} cached, {} decoded, {} skipped)",
+                    "Reading: {n}/{total} files, {:.0} MiB, {rate:.0} files/s, {eta} ({} cached, {} decoded, {} embedded, {} skipped)",
                     mib(bytes),
                     r(&p.cached),
                     r(&p.decoded),
+                    r(&p.embedded),
                     r(&p.skipped_images)
                 )
             }
             Phase::Saving => "Saving the cache".to_owned(),
+            Phase::Searching => "Searching nearest neighbors and pHash candidates".to_owned(),
             Phase::Done => break,
         };
         let elapsed = start.elapsed().as_secs();
@@ -356,13 +439,26 @@ fn print_summary(r: &ScanReport, elapsed: Duration, cache: &Path) {
             s.skipped_images
         );
     }
+    if s.embed_backend.is_some() || s.knn.total_pairs > 0 || s.knn.phash_items > 0 {
+        let eb = s.embed_backend.map_or("none", |b| b.label());
+        let kb = s.knn.backend.map_or("none", |b| b.label());
+        println!(
+            "Stage 3: embed={eb} ({} new, {} from cache), knn={kb} ({} SSCD + {} pHash8 -> {} candidates)",
+            s.embedded,
+            s.embeddings_from_cache,
+            s.knn.sscd_pairs,
+            s.knn.phash_pairs,
+            s.knn.total_pairs
+        );
+    }
     println!(
-        "Time: {:.1}s (listing {:.1}s, cache {:.1}s, reading {:.1}s, saving {:.1}s); pruned {} rows, {} features; cache {}",
+        "Time: {:.1}s (listing {:.1}s, cache {:.1}s, reading {:.1}s, saving {:.1}s, search {:.1}s); pruned {} rows, {} features; cache {}",
         elapsed.as_secs_f64(),
         s.listing.as_secs_f64(),
         s.lookup.as_secs_f64(),
         s.reading.as_secs_f64(),
         s.saving.as_secs_f64(),
+        s.searching.as_secs_f64(),
         s.pruned_files,
         s.pruned_features,
         cache.display()

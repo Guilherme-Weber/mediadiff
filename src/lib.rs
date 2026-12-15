@@ -7,11 +7,13 @@
 
 pub mod cache;
 pub mod decode;
+pub mod embed;
 pub mod engine;
 pub mod exact;
 pub mod features;
 pub mod format;
 pub mod header;
+pub mod knn;
 pub mod paths;
 pub mod phash;
 pub mod read;
