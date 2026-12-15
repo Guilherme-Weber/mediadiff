@@ -28,10 +28,12 @@ use crate::features::{
     self, ImageFeatures, STAGE2_MODEL, STAGE2_PIPELINE, SamePixelsGroup, SkipKind, Stage2Result,
 };
 use crate::format::Kind;
+use crate::groups::{self, GreenGroup, GroupStats, YellowAlert};
 use crate::knn::{self, CandidatePair, KnnError, KnnOptions, KnnStats, SearchItem};
 use crate::paths::{path_key, volume_prefix};
 use crate::read::{self, Bytes, Opener, ReadError, ReadFile, ReadOptions};
 use crate::scan::{self, FileKey, FoundFile, FsView, ScanOptions, ScanOutcome, ScanProgress};
+use crate::verify::{self, VerifyOptions, VerifyRep, VerifyStats};
 
 /// Errors returned by [`run`].
 #[derive(Debug)]
@@ -89,7 +91,8 @@ pub enum Phase {
     Reading = 2,
     Saving = 3,
     Searching = 4,
-    Done = 5,
+    Verifying = 5,
+    Done = 6,
 }
 
 /// Live counters for a progress display (read from another thread).
@@ -114,6 +117,10 @@ pub struct Progress {
     pub embedded: AtomicU64,
     /// Distinct image contents whose Stage 3 embeddings came from the cache.
     pub embeddings_cached: AtomicU64,
+    /// Candidate pairs scheduled for Stage 4 layered verification.
+    pub to_verify: AtomicU64,
+    /// Candidate pairs verified in Stage 4 so far.
+    pub verified: AtomicU64,
 }
 
 impl Progress {
@@ -125,6 +132,7 @@ impl Progress {
             2 => Phase::Reading,
             3 => Phase::Saving,
             4 => Phase::Searching,
+            5 => Phase::Verifying,
             _ => Phase::Done,
         }
     }
@@ -162,6 +170,12 @@ impl Default for Stage3Options<'_> {
     }
 }
 
+/// Stage 4 layered verification and deterministic grouping options.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stage4Options {
+    pub verify: VerifyOptions,
+}
+
 /// Options of [`run`].
 #[derive(Debug, Clone, Copy)]
 pub struct EngineOptions<'a> {
@@ -175,6 +189,8 @@ pub struct EngineOptions<'a> {
     pub decode_threads: usize,
     /// Optional Stage 3 GPU embeddings and exact neighbor search (requires `decode = true`).
     pub stage3: Option<Stage3Options<'a>>,
+    /// Optional Stage 4 layered verification and deterministic grouping (requires `stage3`).
+    pub stage4: Option<Stage4Options>,
     /// Cache rows per commit.
     pub batch: usize,
     pub cancel: &'a AtomicBool,
@@ -226,6 +242,10 @@ pub struct Stats {
     pub embedded: u64,
     /// Stage 3 neighbor search metrics.
     pub knn: KnnStats,
+    /// Stage 4 layered verification metrics.
+    pub verify: VerifyStats,
+    /// Stage 4 deterministic grouping metrics.
+    pub groups: GroupStats,
     pub pruned_files: u64,
     pub pruned_features: u64,
     pub listing: Duration,
@@ -233,6 +253,7 @@ pub struct Stats {
     pub reading: Duration,
     pub saving: Duration,
     pub searching: Duration,
+    pub verifying: Duration,
 }
 
 /// What [`run`] found.
@@ -247,6 +268,11 @@ pub struct ScanReport {
     pub same_pixels: Vec<SamePixelsGroup>,
     /// Stage 3 candidate pairs (`SSCD >= min_cosine || best_hamming8(pHash) <= max_phash`).
     pub candidates: Vec<CandidatePair>,
+    /// Stage 4 deterministic non-chaining green duplicate groups (exact + same-pixels + verified
+    /// re-encoded). Highest-quality copy is always `members[0]`.
+    pub green_groups: Vec<GreenGroup>,
+    /// Stage 4 separate review alerts (`Edited` / `Similar`), never mixed into `green_groups`.
+    pub yellow_alerts: Vec<YellowAlert>,
     /// Populated when Stage 3 `Auto` embedding fell back from DirectML to CPU.
     pub embed_fallback: Option<String>,
     /// Populated when Stage 3 `Auto` kNN fell back from CUDA to DirectML or CPU.
@@ -1031,10 +1057,12 @@ pub fn run<F: FsView + Opener>(
     // 5. Exact duplicates & Stage 2 same-pixels groups / skipped images.
     let mut hashed = Vec::new();
     let mut skipped_hashes: HashSet<[u8; 32]> = HashSet::new();
+    let mut kinds_by_hash: HashMap<[u8; 32], (Kind, u64)> = HashMap::new();
     for (f, rec) in report.scan.files.iter().zip(&records) {
         let Some(rec) = rec else { continue };
         *report.kinds.entry(rec.kind).or_default() += 1;
         if let (true, Some(hash)) = (rec.kind.is_image(), rec.hash) {
+            kinds_by_hash.entry(hash).or_insert((rec.kind, rec.size));
             hashed.push(HashedFile {
                 path: f.path.clone(),
                 size: rec.size,
@@ -1121,6 +1149,67 @@ pub fn run<F: FsView + Opener>(
                     report.candidates = knn_out.candidates;
                 }
             }
+
+            if !report.cancelled
+                && let Some(s4) = opts.stage4
+            {
+                progress.set_phase(Phase::Verifying);
+                progress
+                    .to_verify
+                    .store(report.candidates.len() as u64, Ordering::Relaxed);
+                let t = Instant::now();
+                let reps: HashMap<[u8; 32], VerifyRep<'_>> = items
+                    .iter()
+                    .map(|(path, hash, feat)| {
+                        let kind = kinds_by_hash.get(hash).map_or(Kind::Unknown, |&(k, _)| k);
+                        (
+                            *hash,
+                            VerifyRep {
+                                path: path.as_path(),
+                                kind,
+                                features: feat,
+                            },
+                        )
+                    })
+                    .collect();
+                let v_out = verify::verify_candidates(
+                    fs,
+                    &report.candidates,
+                    &reps,
+                    &verify::VerifyContext {
+                        opts: &s4.verify,
+                        read_opts: &opts.read,
+                        decode_threads: opts.decode_threads,
+                        cancel: opts.cancel,
+                        progress: Some(&progress.verified),
+                    },
+                );
+                report.stats.verify = v_out.stats;
+                if v_out.cancelled {
+                    report.cancelled = true;
+                } else {
+                    let features_owned: HashMap<[u8; 32], ImageFeatures> = items
+                        .iter()
+                        .map(|(_, hash, feat)| (*hash, (*feat).clone()))
+                        .collect();
+                    let kind_only: HashMap<[u8; 32], Kind> =
+                        kinds_by_hash.iter().map(|(&h, &(k, _))| (h, k)).collect();
+                    let size_only: HashMap<[u8; 32], u64> =
+                        kinds_by_hash.iter().map(|(&h, &(_, sz))| (h, sz)).collect();
+                    let contents = groups::collect_content_meta(
+                        &report.grouping,
+                        &features_owned,
+                        &kind_only,
+                        &size_only,
+                    );
+                    let grouped =
+                        groups::build_groups(&contents, &report.same_pixels, &v_out.verdicts);
+                    report.stats.groups = grouped.stats;
+                    report.green_groups = grouped.green_groups;
+                    report.yellow_alerts = grouped.yellow_alerts;
+                }
+                report.stats.verifying = t.elapsed();
+            }
         }
     }
     progress.set_phase(Phase::Done);
@@ -1165,6 +1254,7 @@ mod tests {
             decode: false,
             decode_threads: 0,
             stage3: None,
+            stage4: None,
             batch: 2,
             cancel,
             progress: &progress,
@@ -1361,6 +1451,7 @@ mod tests {
             decode: true,
             decode_threads: 2,
             stage3: None,
+            stage4: None,
             batch: 2,
             cancel: &cancel,
             progress: &progress,
@@ -1501,6 +1592,7 @@ mod tests {
             decode: true,
             decode_threads: 2,
             stage3: Some(Stage3Options::default()),
+            stage4: None,
             batch: 2,
             cancel: &cancel,
             progress: &progress,
@@ -1523,6 +1615,113 @@ mod tests {
                 .candidates
                 .iter()
                 .all(|c| c.sources.from_phash && !c.sources.from_sscd)
+        );
+    }
+
+    #[test]
+    fn stage4_verifies_candidates_into_green_groups_and_separate_yellow_alerts() {
+        // 128x96 textured source, a near-lossless +-1 noise re-encode (Green / Reencoded),
+        // and a local bright patch edit (Yellow / Edited).
+        let (w, h) = (128u32, 96u32);
+        let mut base = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (128.0 + (x as f32 * 0.17).sin() * 70.0 + (y as f32 * 0.11).cos() * 40.0)
+                    .clamp(0.0, 255.0) as u8;
+                let g = (110.0 + ((x * 5 + y * 3) % 100) as f32).clamp(0.0, 255.0) as u8;
+                let b = (90.0 + (x as f32 * 0.09 + y as f32 * 0.13).cos() * 60.0).clamp(0.0, 255.0)
+                    as u8;
+                base.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let mut reenc = base.clone();
+        for (i, ch) in reenc.iter_mut().enumerate() {
+            if i % 4 != 3 {
+                *ch = if (i / 4).is_multiple_of(2) {
+                    ch.saturating_add(1)
+                } else {
+                    ch.saturating_sub(1)
+                };
+            }
+        }
+        let mut patch = base.clone();
+        // Local 10x10 bright red patch: trips Oklab worst-cell error/bias (> 0.0206 / 0.0028)
+        // while keeping global 256-bit pHash within <= 48 bits so Stage 3 proposes it even
+        // without the SSCD model.
+        for y in 80..90usize {
+            for x in 110..120usize {
+                let off = (y * w as usize + x) * 4;
+                patch[off] = 245;
+                patch[off + 1] = 20;
+                patch[off + 2] = 20;
+            }
+        }
+        let encode_png = |rgba: &[u8]| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(rgba).unwrap();
+            out
+        };
+
+        let mut fs = MemFs::default();
+        fs.put(
+            Path::new(r"F:\lib\orig.png"),
+            &encode_png(&base),
+            10,
+            key(1),
+        );
+        fs.put(
+            Path::new(r"F:\lib\reenc.png"),
+            &encode_png(&reenc),
+            11,
+            key(2),
+        );
+        fs.put(
+            Path::new(r"F:\lib\edited.png"),
+            &encode_png(&patch),
+            12,
+            key(3),
+        );
+
+        let mut cache = Cache::in_memory().unwrap();
+        let roots = [PathBuf::from(r"F:\lib")];
+        let progress = Progress::default();
+        let cancel = AtomicBool::new(false);
+        let opts = EngineOptions {
+            roots: &roots,
+            exclude: &[],
+            read: ReadOptions {
+                threads: 2,
+                ..ReadOptions::default()
+            },
+            decode: true,
+            decode_threads: 2,
+            stage3: Some(Stage3Options::default()),
+            stage4: Some(Stage4Options::default()),
+            batch: 2,
+            cancel: &cancel,
+            progress: &progress,
+        };
+        let report = run(&fs, &mut cache, &opts, |_, _| {}).unwrap();
+        assert_eq!(report.green_groups.len(), 1);
+        assert_eq!(report.green_groups[0].members.len(), 2);
+        assert!(
+            report.green_groups[0].members.iter().all(|m| {
+                m.copies
+                    .iter()
+                    .all(|c| c.paths[0] != Path::new(r"F:\lib\edited.png"))
+            }),
+            "edited image must never enter a green group"
+        );
+        assert!(!report.yellow_alerts.is_empty());
+        assert!(
+            report
+                .yellow_alerts
+                .iter()
+                .any(|a| a.rep_a.as_ref() == Path::new(r"F:\lib\edited.png")
+                    || a.rep_b.as_ref() == Path::new(r"F:\lib\edited.png"))
         );
     }
 
@@ -1563,6 +1762,7 @@ mod tests {
                 decode: false,
                 decode_threads: 0,
                 stage3: None,
+                stage4: None,
                 batch: 3,
                 cancel: &cancel,
                 progress: &progress,
