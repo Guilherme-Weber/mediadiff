@@ -97,6 +97,8 @@ export component MainWindow inherits Window {
     in-out property <int> selected-yellow-idx: -1;
     in-out property <int> selected-member-idx: 1;
     in-out property <int> selected-folder-pair-idx: -1;
+    in-out property <length> green-scroll-y: 0px;
+    in-out property <length> yellow-scroll-y: 0px;
 
     // Virtualized models backed by Rust Rc<VecModel<...>>.
     in property <[GroupRow]> green-groups;
@@ -146,6 +148,7 @@ export component MainWindow inherits Window {
     callback zoom-in();
     callback zoom-out();
     callback zoom-reset();
+    callback pan-view(float, float); // normalized (dx, dy) viewport shift
     callback check-crop-active-alert();
     callback select-folder-pair(int);
     callback preview-folder-direction(bool); // true = keep A, false = keep B
@@ -153,6 +156,26 @@ export component MainWindow inherits Window {
     callback apply-folder-rule();
     callback undo-batch(string);
     callback step-selection(int); // -1 = prev, +1 = next
+
+    public function ensure-green-visible(idx: int) {
+        if (idx >= 0 && root.height > 200px) {
+            if (idx * 58px < -root.green-scroll-y) {
+                root.green-scroll-y = -(idx * 58px);
+            } else if ((idx + 1) * 58px > -root.green-scroll-y + (root.height - 170px)) {
+                root.green-scroll-y = -((idx + 1) * 58px - (root.height - 170px));
+            }
+        }
+    }
+
+    public function ensure-yellow-visible(idx: int) {
+        if (idx >= 0 && root.height > 230px) {
+            if (idx * 58px < -root.yellow-scroll-y) {
+                root.yellow-scroll-y = -(idx * 58px);
+            } else if ((idx + 1) * 58px > -root.yellow-scroll-y + (root.height - 205px)) {
+                root.yellow-scroll-y = -((idx + 1) * 58px - (root.height - 205px));
+            }
+        }
+    }
 
     // Keyboard shortcuts (v2 plan, step 12).
     FocusScope {
@@ -339,93 +362,104 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if active-tab == 0: ListView {
+                        Rectangle {
                             vertical-stretch: 1;
-                            for g[idx] in green-groups: Rectangle {
-                                height: 58px;
-                                background: idx == selected-green-idx ? #312E81 : (g.reviewed ? #131B26 : #1A1C36);
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: idx == selected-green-idx ? #6366F1 : #272952;
+                            clip: true;
 
-                                TouchArea {
-                                    clicked => { root.select-green-group(idx); }
-                                }
+                            green-list := ListView {
+                                visible: active-tab == 0;
+                                width: 100%;
+                                height: 100%;
+                                content-y <=> root.green-scroll-y;
+                                for g[idx] in green-groups: Rectangle {
+                                    height: 58px;
+                                    background: idx == selected-green-idx ? #312E81 : (g.reviewed ? #131B26 : #1A1C36);
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: idx == selected-green-idx ? #6366F1 : #272952;
 
-                                VerticalLayout {
-                                    padding: 6px;
-                                    spacing: 2px;
-                                    HorizontalLayout {
-                                        alignment: space-between;
+                                    TouchArea {
+                                        clicked => { root.select-green-group(idx); }
+                                    }
+
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: "#" + g.id + "  [" + g.kind-label + "]";
+                                                color: #38BDF8;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: g.extra-bytes + (g.reviewed ? "  ✓" : "");
+                                                color: g.discard-count > 0 ? #F59E0B : #94A3B8;
+                                                font-size: 11px;
+                                            }
+                                        }
                                         Text {
-                                            text: "#" + g.id + "  [" + g.kind-label + "]";
-                                            color: #38BDF8;
+                                            text: g.title;
+                                            color: #F1F5F9;
                                             font-size: 12px;
-                                            font-weight: 700;
+                                            overflow: elide;
                                         }
                                         Text {
-                                            text: g.extra-bytes + (g.reviewed ? "  ✓" : "");
-                                            color: g.discard-count > 0 ? #F59E0B : #94A3B8;
+                                            text: g.subtitle;
+                                            color: #94A3B8;
                                             font-size: 11px;
+                                            overflow: elide;
                                         }
-                                    }
-                                    Text {
-                                        text: g.title;
-                                        color: #F1F5F9;
-                                        font-size: 12px;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: g.subtitle;
-                                        color: #94A3B8;
-                                        font-size: 11px;
-                                        overflow: elide;
                                     }
                                 }
                             }
-                        }
 
-                        if active-tab == 1: ListView {
-                            vertical-stretch: 1;
-                            for a[idx] in yellow-alerts: Rectangle {
-                                height: 58px;
-                                background: idx == selected-yellow-idx ? #422006 : #1A1C36;
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: idx == selected-yellow-idx ? #F59E0B : #272952;
+                            yellow-list := ListView {
+                                visible: active-tab == 1;
+                                width: 100%;
+                                height: 100%;
+                                content-y <=> root.yellow-scroll-y;
+                                for a[idx] in yellow-alerts: Rectangle {
+                                    height: 58px;
+                                    background: idx == selected-yellow-idx ? #422006 : #1A1C36;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: idx == selected-yellow-idx ? #F59E0B : #272952;
 
-                                TouchArea {
-                                    clicked => { root.select-yellow-alert(idx); }
-                                }
+                                    TouchArea {
+                                        clicked => { root.select-yellow-alert(idx); }
+                                    }
 
-                                VerticalLayout {
-                                    padding: 6px;
-                                    spacing: 2px;
-                                    HorizontalLayout {
-                                        alignment: space-between;
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: "#" + a.id + "  [" + a.class-label + "]";
+                                                color: #FBBF24;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: a.reviewed ? "✓" : "";
+                                                color: #38BDF8;
+                                                font-size: 11px;
+                                            }
+                                        }
                                         Text {
-                                            text: "#" + a.id + "  [" + a.class-label + "]";
-                                            color: #FBBF24;
+                                            text: a.title;
+                                            color: #F1F5F9;
                                             font-size: 12px;
-                                            font-weight: 700;
+                                            overflow: elide;
                                         }
                                         Text {
-                                            text: a.reviewed ? "✓" : "";
-                                            color: #38BDF8;
+                                            text: a.subtitle;
+                                            color: #94A3B8;
                                             font-size: 11px;
+                                            overflow: elide;
                                         }
-                                    }
-                                    Text {
-                                        text: a.title;
-                                        color: #F1F5F9;
-                                        font-size: 12px;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: a.subtitle;
-                                        color: #94A3B8;
-                                        font-size: 11px;
-                                        overflow: elide;
                                     }
                                 }
                             }
@@ -500,51 +534,129 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Visual comparison viewport.
+                        // Visual comparison viewport (strict 50/50 split in side-by-side; click to
+                        // swap A <-> B in blink mode; mouse wheel zoom + synchronized drag pan).
                         Rectangle {
                             vertical-stretch: 1;
                             background: #0B0C18;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: #25264A;
+                            clip: true;
 
                             if compare-mode == 0: HorizontalLayout {
                                 padding: 8px;
                                 spacing: 8px;
 
-                                VerticalLayout {
+                                Rectangle {
                                     horizontal-stretch: 1;
-                                    spacing: 4px;
-                                    Image {
-                                        source: left-image;
-                                        image-fit: contain;
-                                        vertical-stretch: 1;
-                                    }
-                                    Text {
-                                        text: left-caption;
-                                        color: #CBD5E1;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
-                                        overflow: elide;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Rectangle {
+                                            vertical-stretch: 1;
+                                            Image {
+                                                width: 100%;
+                                                height: 100%;
+                                                source: left-image;
+                                                image-fit: contain;
+                                            }
+                                            TouchArea {
+                                                property <length> last-x;
+                                                property <length> last-y;
+                                                scroll-event(ev) => {
+                                                    if (ev.delta-y > 0px) {
+                                                        root.zoom-in();
+                                                        return accept;
+                                                    }
+                                                    if (ev.delta-y < 0px) {
+                                                        root.zoom-out();
+                                                        return accept;
+                                                    }
+                                                    return reject;
+                                                }
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                        self.last-x = self.mouse-x;
+                                                        self.last-y = self.mouse-y;
+                                                    }
+                                                }
+                                                moved => {
+                                                    if (self.pressed && self.width > 1px && self.height > 1px) {
+                                                        root.pan-view((self.last-x - self.mouse-x) / self.width, (self.last-y - self.mouse-y) / self.height);
+                                                        self.last-x = self.mouse-x;
+                                                        self.last-y = self.mouse-y;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: left-caption;
+                                            color: #CBD5E1;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                            overflow: elide;
+                                        }
                                     }
                                 }
 
                                 Rectangle { width: 1px; background: #2E2A6B; }
 
-                                VerticalLayout {
+                                Rectangle {
                                     horizontal-stretch: 1;
-                                    spacing: 4px;
-                                    Image {
-                                        source: right-image;
-                                        image-fit: contain;
-                                        vertical-stretch: 1;
-                                    }
-                                    Text {
-                                        text: right-caption;
-                                        color: #CBD5E1;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
-                                        overflow: elide;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Rectangle {
+                                            vertical-stretch: 1;
+                                            Image {
+                                                width: 100%;
+                                                height: 100%;
+                                                source: right-image;
+                                                image-fit: contain;
+                                            }
+                                            TouchArea {
+                                                property <length> last-x;
+                                                property <length> last-y;
+                                                scroll-event(ev) => {
+                                                    if (ev.delta-y > 0px) {
+                                                        root.zoom-in();
+                                                        return accept;
+                                                    }
+                                                    if (ev.delta-y < 0px) {
+                                                        root.zoom-out();
+                                                        return accept;
+                                                    }
+                                                    return reject;
+                                                }
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                        self.last-x = self.mouse-x;
+                                                        self.last-y = self.mouse-y;
+                                                    }
+                                                }
+                                                moved => {
+                                                    if (self.pressed && self.width > 1px && self.height > 1px) {
+                                                        root.pan-view((self.last-x - self.mouse-x) / self.width, (self.last-y - self.mouse-y) / self.height);
+                                                        self.last-x = self.mouse-x;
+                                                        self.last-y = self.mouse-y;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: right-caption;
+                                            color: #CBD5E1;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                            overflow: elide;
+                                        }
                                     }
                                 }
                             }
@@ -552,33 +664,110 @@ export component MainWindow inherits Window {
                             if compare-mode == 1 || compare-mode == 2: VerticalLayout {
                                 padding: 8px;
                                 spacing: 4px;
-                                Image {
-                                    source: compare-mode == 1 ? left-image : right-image;
-                                    image-fit: contain;
+                                Rectangle {
                                     vertical-stretch: 1;
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: compare-mode == 1 ? left-image : right-image;
+                                        image-fit: contain;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        property <length> last-x;
+                                        property <length> last-y;
+                                        property <bool> did-drag;
+                                        scroll-event(ev) => {
+                                            if (ev.delta-y > 0px) {
+                                                root.zoom-in();
+                                                return accept;
+                                            }
+                                            if (ev.delta-y < 0px) {
+                                                root.zoom-out();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                self.last-x = self.mouse-x;
+                                                self.last-y = self.mouse-y;
+                                                self.did-drag = false;
+                                            }
+                                        }
+                                        moved => {
+                                            if (self.pressed && self.width > 1px && self.height > 1px) {
+                                                if (abs(self.mouse-x - self.last-x) > 3px || abs(self.mouse-y - self.last-y) > 3px) {
+                                                    self.did-drag = true;
+                                                    root.pan-view((self.last-x - self.mouse-x) / self.width, (self.last-y - self.mouse-y) / self.height);
+                                                    self.last-x = self.mouse-x;
+                                                    self.last-y = self.mouse-y;
+                                                }
+                                            }
+                                        }
+                                        clicked => {
+                                            if (!self.did-drag) {
+                                                root.toggle-blink();
+                                            }
+                                        }
+                                    }
                                 }
                                 Text {
-                                    text: compare-mode == 1 ? ("[A] " + left-caption) : ("[B] " + right-caption);
-                                    color: #38BDF8;
+                                    text: compare-mode == 1 ? ("[A ⇄ B] " + left-caption) : ("[B ⇄ A] " + right-caption);
+                                    color: compare-mode == 1 ? #38BDF8 : #F59E0B;
                                     font-size: 12px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
                             if compare-mode == 3: VerticalLayout {
                                 padding: 8px;
                                 spacing: 4px;
-                                Image {
-                                    source: diff-image;
-                                    image-fit: contain;
+                                Rectangle {
                                     vertical-stretch: 1;
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: diff-image;
+                                        image-fit: contain;
+                                    }
+                                    TouchArea {
+                                        property <length> last-x;
+                                        property <length> last-y;
+                                        scroll-event(ev) => {
+                                            if (ev.delta-y > 0px) {
+                                                root.zoom-in();
+                                                return accept;
+                                            }
+                                            if (ev.delta-y < 0px) {
+                                                root.zoom-out();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                self.last-x = self.mouse-x;
+                                                self.last-y = self.mouse-y;
+                                            }
+                                        }
+                                        moved => {
+                                            if (self.pressed && self.width > 1px && self.height > 1px) {
+                                                root.pan-view((self.last-x - self.mouse-x) / self.width, (self.last-y - self.mouse-y) / self.height);
+                                                self.last-x = self.mouse-x;
+                                                self.last-y = self.mouse-y;
+                                            }
+                                        }
+                                    }
                                 }
                                 Text {
                                     text: compare-reason;
                                     color: #F59E0B;
                                     font-size: 12px;
                                     horizontal-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                         }
