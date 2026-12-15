@@ -65,13 +65,13 @@ release binary copied to `<work-dir>\stage3-val`.
 
 | Run | Embed EP | kNN EP | Total time | Reading + Decode + Embed | Search (SSCD + pHash8) | Candidates (SSCD / pHash8 / Union) |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| Cold scan | DirectML | CUDA | **25.8 s** | 23.6 s | **0.8 s** | 78,659 / 61,557 / **82,144** |
-| Warm scan | cached (`dml`) | CUDA | **2.0 s** | 0.0 s | **0.6 s** | 78,659 / 61,557 / **82,144** |
-| Warm scan | cached (`dml`) | DirectML (blocked) | **3.1 s** | 0.0 s | **1.5 s** | 78,650 / 61,557 / **82,135** |
-| Warm scan | cached (`dml`) | CPU (`f32`) | **2.1 s** | 0.0 s | **0.7 s** | 78,663 / 61,557 / **82,148** |
+| Cold scan (initial) | DirectML | CUDA | **25.8 s** | 23.6 s | **0.8 s** | 78,659 / 61,557 / 82,144 |
+| Warm scan (post-review) | cached (`dml`, lazy) | CUDA | **1.2 s** | 0.0 s | **0.6 s** | 64,085 / 47,208 / **67,306** |
+| Warm scan (post-review) | cached (`dml`, lazy) | DirectML (blocked) | **1.7 s** | 0.0 s | **1.0 s** | 64,077 / 47,208 / **67,298** |
+| Warm scan (post-review) | cached (`dml`, lazy) | CPU (`f32`) | **1.1 s** | 0.0 s | **0.4 s** | 64,091 / 47,208 / **67,312** |
 
 DirectML SSCD embedding ran completely overlapped with decoding (25.8 s cold total vs 29.2 s in
-Stage 2), and warm reruns read 0 bytes from disk.
+Stage 2), and warm reruns read 0 bytes from disk and skip loading the 98 MB SSCD ONNX session.
 
 ### Parity & candidate recall vs Spike d Python (`emb_sscd_letterbox.npy`, `pairs.csv`)
 
@@ -79,28 +79,45 @@ Stage 2), and warm reruns read 0 bytes from disk.
   extractor failed and emitted dummy black thumbnails while Rust decoded them cleanly):
   - Cosine similarity vs Python: **median 0.999853**, p05 **0.993425**, p01 **0.970490** (remaining
     diffs are transparent PNGs resized with proper single premultiplication in Stage 2 vs Pillow).
-- **Candidate recall** (exact + `same_pixels` + Stage 3 union, identical on CUDA and
-  DirectML-blocked):
+- **Candidate recall** (exact + `same_pixels` + Stage 3 union over canonical `same_pixels`
+  representatives, identical across CUDA, DirectML-blocked, and CPU `f32`):
   - **Green**: `4,174 / 4,322` (**96.58%** overall; **99.86%** excluding the 96 transparent AVIFs
     whose alpha Windows WIC drops and 46 `< 64 px` sprites intentionally routed to Stage 4's native
-    pixel branch). **0 green pairs** were missed due to `top_k = 32`.
+    pixel branch). **0 green pairs** were missed due to `top_k = 32` or `phash_top_k = 64`.
   - **Yellow**: `3,945 / 4,232` (**93.22%**).
   - **Different proposed**: `42 / 611` (**6.87%**).
-- **CUDA vs DirectML-blocked agreement**: `82,083 / 82,196` candidate pairs identical (99.86%
-  overlap; the 0.14% boundary delta sits right at the `0.5` f16 tie cutoff and caused 0 change in
-  green or yellow recall).
-- **Test suite & quality gates**: 89 unit and `proptest` tests pass, `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings` (default + `spikes`), and `cargo audit`
-  (188 dependencies) all clean; `cargo llvm-cov` **75.99%** line coverage (`knn.rs` 83.81%,
-  `embed.rs` 52.92%, `engine.rs` 75.31%, `phash.rs` 98.62%).
+- **Backend agreement & invariants**:
+  - CUDA vs CPU `f32`: `67,285 / 67,333` (**99.93%** overlap); DirectML-blocked vs CPU `f32`:
+    `67,236 / 67,374` (**99.80%** overlap), with 0 change in green or yellow recall.
+  - **0** `from_phash` pairs with `phash_best8 > 48`, **0** out-of-order `(rep_a, rep_b)` pairs,
+    and **0** non-finite scores.
+
+## Post-review fixes
+
+- Collapsed Stage 2 `same_pixels` groups to their canonical representative before kNN so identical-pixel
+  copies in different formats cannot crowd out `top_k` slots (candidates cut from 82,144 to 67,306
+  on the corpus with identical green/yellow recall).
+- Ordered `find_candidates` inputs canonically by `(path_key, hash)` before scanning pHash8 so
+  asymmetric border pairs never flip above `--max-phash`, and capped pHash8 retention at 64
+  closest neighbors per item (`DEFAULT_PHASH_TOP_K`) with contiguous `Hash8` storage.
+- Eliminated extra copies in `SearchItem` (`&Path`, `Option<&Embedding>`), switched `CandidatePair`
+  paths to `Arc<Path>`, and streamed transposed `f16` tensors directly into the ONNX `GraphProto`
+  buffer without intermediate 256 MiB allocations.
+- Added exact `f32` dot-product re-scoring inside multi-chunk `topk_gpu` merges, guarded
+  `k_query >= CSLS_NEIGHBORS + 1`, validated ONNX output lengths, and rejected non-finite
+  (`NaN`/`Inf`) embeddings in `SscdEmbedder` and `l2_normalize`.
+- Deferred `SscdEmbedder::load` until disk work exists (warm CUDA scan 2.0 s -> **1.2 s**),
+  pre-populated `queued_embed` for cached skipped/tiny images, flushed pending SQLite batches on
+  `embed_error`, surfaced `Auto` backend fallback warnings to `stderr`, validated `--max-phash <= 256`,
+  and rejected directories or missing `MEDIADIFF_SSCD_MODEL` paths in `discover_model`.
 
 ## Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
   `cargo clippy --all-targets --locked --features spikes -- -D warnings`, and `cargo audit` (188
   crate dependencies) all pass with zero warnings.
-- `cargo test --locked`: 89 unit and `proptest` tests pass (including letterbox preprocessing,
-  mid-gray alpha compositing, embedding blob round-trip & fuzzing, in-memory plain + 2-stage
-  blocked ONNX TopK graphs, candidate union, and Stage 3 engine integration).
-- `cargo llvm-cov --locked --summary-only`: **75.99%** line coverage (`knn.rs` 83.81%, `embed.rs`
-  52.92%, `engine.rs` 75.31%).
+- `cargo test --locked`: **91** unit and `proptest` tests pass (including letterbox preprocessing,
+  mid-gray alpha compositing, `Inf` normalization & directory rejection, embedding blob round-trip
+  & fuzzing, in-memory plain + 2-stage blocked ONNX TopK graphs, permutation invariance, pHash8
+  cluster capping, CSLS with small `top_k`, and Stage 3 engine integration with `same_pixels`
+  collapse).
