@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -631,10 +632,12 @@ pub fn check_recycle_bin_quotas<B: ActionBackend>(
             continue;
         };
         let vol = volume_prefix(first_path);
+        // On Windows, sending each hard-link path to the Recycle Bin accounts its full size.
+        let need = item.size.saturating_mul(item.paths.len() as u64);
         bytes_by_vol
             .entry(vol)
-            .and_modify(|(sz, _)| *sz = sz.saturating_add(item.size))
-            .or_insert_with(|| (item.size, first_path.clone()));
+            .and_modify(|(sz, _)| *sz = sz.saturating_add(need))
+            .or_insert_with(|| (need, first_path.clone()));
     }
     for (vol, (needed_bytes, sample_path)) in bytes_by_vol {
         let q = backend.recycle_bin_quota(&sample_path)?;
@@ -665,10 +668,12 @@ pub fn execute_plan<B: ActionBackend>(
 ) -> Result<ExecutionOutcome, ActionError> {
     check_recycle_bin_quotas(backend, plan)?;
 
+    static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let batch_id = format!("batch-{now}-{}", std::process::id());
+    let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let batch_id = format!("batch-{now}-{}-{seq}", std::process::id());
 
     let mut entries: Vec<ManifestEntry> = Vec::new();
     let mut summary = ExecutionSummary::default();

@@ -1,7 +1,8 @@
-//! mediadiff command line (Stage 4): `mediadiff scan <folder>...` lists, reads, decodes,
-//! caches image features & SSCD embeddings, runs exact GPU/CPU neighbor search, applies layered
-//! Oklab verification, and reports deterministic non-chaining green groups and separate yellow
-//! alerts. Read-only: nothing in the scanned folders is written, moved or deleted.
+//! mediadiff command line & desktop UI (Stage 5):
+//! - `mediadiff scan <folder>...` runs Stages 1–4 read-only and optionally saves a SQLite review
+//!   session (`--session <file>`) or JSON/CSV report.
+//! - `mediadiff ui [--session <file>]` opens the Slint desktop review interface (pt-BR / English).
+//! - `mediadiff undo <manifest.json>` safely restores a moved action batch from its manifest.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -9,12 +10,15 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use mediadiff::actions::{self, RealActionBackend};
 use mediadiff::cache::Cache;
 use mediadiff::embed::{self, DEFAULT_BATCH_SIZE, EMBED_MIN_SIDE, EpPreference};
 use mediadiff::engine::{
     self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop, Stage3Options, Stage4Options,
 };
 use mediadiff::groups::GreenGroup;
+use mediadiff::gui::{self, UiOptions};
+use mediadiff::i18n::Lang;
 use mediadiff::knn::{
     DEFAULT_MAX_PHASH, DEFAULT_MIN_COSINE, DEFAULT_TOP_K, KnnEpPreference, KnnOptions,
 };
@@ -22,19 +26,23 @@ use mediadiff::paths::{is_drive_root, is_within, same_path};
 use mediadiff::read::ReadOptions;
 use mediadiff::report;
 use mediadiff::scan::RealFs;
+use mediadiff::session::ReviewSession;
 use mediadiff::verify::{CropMode, VerifyOptions};
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-mediadiff: finds duplicate images (Stage 4: layered verification + deterministic groups, read-only)
+mediadiff: finds duplicate images (Stage 5: scan + Slint UI + safe actions & Undo)
 
 Usage:
   mediadiff scan <folder>... [options]
+  mediadiff ui [--session <file>] [--cache <file>] [--model <file>] [--lang pt-BR|en]
+  mediadiff undo <manifest.json> [--session <file>]
 
-Options:
+Scan options:
   --exclude <folder>     Leave a folder out (repeatable)
   --cache <file>         Cache file (default: %LOCALAPPDATA%\\mediadiff\\cache.sqlite)
+  --session <file>       Save scan groups & alerts to a SQLite review session
   --json <file>          Write the JSON report (the file must not exist)
   --csv <file>           Write the CSV of the exact groups (the file must not exist)
   --threads <n>          Files read at the same time (default 8)
@@ -62,6 +70,7 @@ struct Args {
     roots: Vec<PathBuf>,
     exclude: Vec<PathBuf>,
     cache: Option<PathBuf>,
+    session: Option<PathBuf>,
     json: Option<PathBuf>,
     csv: Option<PathBuf>,
     threads: usize,
@@ -82,20 +91,36 @@ struct Args {
     allow_drive_root: bool,
 }
 
+struct UiArgs {
+    session: Option<PathBuf>,
+    cache: Option<PathBuf>,
+    model: Option<PathBuf>,
+    lang: Lang,
+}
+
+struct UndoArgs {
+    manifest: PathBuf,
+    session: Option<PathBuf>,
+}
+
 enum Command {
     Help,
     Version,
     Scan(Box<Args>),
+    Ui(UiArgs),
+    Undo(UndoArgs),
 }
 
 fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, lexopt::Error> {
     use lexopt::prelude::*;
     let mut p = lexopt::Parser::from_args(args);
-    let mut command = None;
+    let mut command: Option<String> = None;
+    let mut lang = Lang::PtBr;
     let mut a = Args {
         roots: Vec::new(),
         exclude: Vec::new(),
         cache: None,
+        session: None,
         json: None,
         csv: None,
         threads: 8,
@@ -121,8 +146,14 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             Short('V') | Long("version") => return Ok(Command::Version),
             Long("exclude") => a.exclude.push(p.value()?.into()),
             Long("cache") => a.cache = Some(p.value()?.into()),
+            Long("session") => a.session = Some(p.value()?.into()),
             Long("json") => a.json = Some(p.value()?.into()),
             Long("csv") => a.csv = Some(p.value()?.into()),
+            Long("lang") => {
+                let raw = p.value()?.string()?;
+                lang = Lang::parse(&raw)
+                    .ok_or_else(|| format!("invalid --lang {raw:?} (expected pt-BR|en)"))?;
+            }
             Long("threads") => a.threads = p.value()?.parse()?,
             Long("decode-threads") => a.decode_threads = p.value()?.parse()?,
             Long("exact-only") => a.exact_only = true,
@@ -155,7 +186,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             Long("allow-drive-root") => a.allow_drive_root = true,
             Value(v) if command.is_none() => {
                 let v = v.string()?;
-                if v != "scan" {
+                if !matches!(v.as_str(), "scan" | "ui" | "undo") {
                     return Err(format!("unknown command {v:?}").into());
                 }
                 command = Some(v);
@@ -164,17 +195,33 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             _ => return Err(arg.unexpected()),
         }
     }
-    match command {
+    match command.as_deref() {
         None => Ok(Command::Help),
-        Some(_) if a.roots.is_empty() => Err("scan needs at least one folder".into()),
-        Some(_) if a.threads == 0 || a.memory_mib == 0 => {
+        Some("ui") => Ok(Command::Ui(UiArgs {
+            session: a.session,
+            cache: a.cache,
+            model: a.model,
+            lang,
+        })),
+        Some("undo") => {
+            let Some(manifest) = a.roots.into_iter().next() else {
+                return Err("undo needs a <manifest.json> path".into());
+            };
+            Ok(Command::Undo(UndoArgs {
+                manifest,
+                session: a.session,
+            }))
+        }
+        Some("scan") if a.roots.is_empty() => Err("scan needs at least one folder".into()),
+        Some("scan") if a.threads == 0 || a.memory_mib == 0 => {
             Err("--threads and --memory-mib must be at least 1".into())
         }
-        Some(_) if !(0.0..=1.0).contains(&a.min_cosine) => {
+        Some("scan") if !(0.0..=1.0).contains(&a.min_cosine) => {
             Err("--min-cosine must be between 0.0 and 1.0".into())
         }
-        Some(_) if a.max_phash > 256 => Err("--max-phash must be between 0 and 256".into()),
-        Some(_) => Ok(Command::Scan(Box::new(a))),
+        Some("scan") if a.max_phash > 256 => Err("--max-phash must be between 0 and 256".into()),
+        Some("scan") => Ok(Command::Scan(Box::new(a))),
+        Some(other) => Err(format!("unknown command {other:?}").into()),
     }
 }
 
@@ -195,11 +242,75 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::Ui(args)) => match run_ui_cmd(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Undo(args)) => match run_undo_cmd(&args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+fn run_ui_cmd(args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let cache_path = std::path::absolute(match &args.cache {
+        Some(p) => p.clone(),
+        None => default_cache()?,
+    })?;
+    let initial_session = match &args.session {
+        Some(p) => Some(std::path::absolute(p)?),
+        None => None,
+    };
+    let model_path = match &args.model {
+        Some(p) => Some(std::path::absolute(p)?),
+        None => None,
+    };
+    gui::run_ui(&UiOptions {
+        initial_session,
+        cache_path,
+        model_path,
+        lang: args.lang,
+    })
+}
+
+fn run_undo_cmd(args: &UndoArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let manifest_path = std::path::absolute(&args.manifest)?;
+    let manifest = actions::read_manifest(&manifest_path)?;
+    let out = actions::undo_manifest(&RealActionBackend, &manifest);
+    println!(
+        "Undo {}: {} restored, {} skipped (destination exists), {} skipped (missing/changed), {} recycled (restore via Windows Recycle Bin), {} failed",
+        manifest.batch_id,
+        out.restored,
+        out.skipped_destination_exists,
+        out.skipped_missing_or_changed,
+        out.recycled_manual_restore,
+        out.failed
+    );
+    for err in &out.errors {
+        eprintln!("  error: {err}");
+    }
+    if out.failed == 0
+        && let Some(sess_path) = &args.session
+    {
+        let mut sess = ReviewSession::open(&std::path::absolute(sess_path)?)?;
+        sess.mark_batch_undone(&manifest.batch_id)?;
+    }
+    Ok(if out.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn default_cache() -> Result<PathBuf, String> {
@@ -232,8 +343,16 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Some(p) => p.clone(),
         None => default_cache()?,
     })?;
-    // Stage 1 writes nothing inside the scanned folders: not the cache, not the reports.
+    // Stage 1 writes nothing inside the scanned folders: not the cache, session, or reports.
     let mut outputs = vec![("cache", cache_path.clone())];
+    let session_path = match &args.session {
+        Some(p) => {
+            let abs = std::path::absolute(p)?;
+            outputs.push(("session", abs.clone()));
+            Some(abs)
+        }
+        None => None,
+    };
     for (what, out) in [("JSON report", &args.json), ("CSV report", &args.csv)] {
         if let Some(out) = out {
             let out = std::path::absolute(out)?;
@@ -356,6 +475,14 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if report.cancelled {
         eprintln!("Cancelled: run the same command again to resume from the cache.");
         return Ok(ExitCode::from(130));
+    }
+    if let Some(path) = &session_path {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut sess = ReviewSession::open(path)?;
+        sess.save_scan(&roots, &report)?;
+        println!("Review session: {}", path.display());
     }
     if let Some(path) = &args.json {
         report::write_json(report::create_report(path)?, &report, &roots)?;
