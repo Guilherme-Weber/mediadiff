@@ -97,10 +97,12 @@ exact Spike d labels and `s0066` exclusion):
     pairwise-only 31.3% because Stage 3 candidate generation drops unrelated pairs).
 - **All pairs (`n = 9,315` pairs)**:
   - **Green recall**: **2,133 / 4,384 (48.65%)** (matches Spike d Python's 48.6%).
-  - **False green**: **2 / 4,740 (0.042%)** — **0 / 599** on `different` (`src/s0227.png` vs
-    `img/s0227/color.png` invisible edge-AA edit, plus train-split near-grayscale `src/s0072.jpg`
-    vs `img/s0072/hue_20.jpg`). Zero crops, rotations, watermarks, text changes, alpha losses,
-    16-bit downgrades, or unrelated images became green.
+  - **False green**: **2 / 4,740 (0.042%)** at the 4-decimal rounded `0.0028` cut (`src/s0227.png`
+    vs `img/s0227/color.png` invisible edge-AA edit, plus train-split near-grayscale `src/s0072.jpg`
+    vs `img/s0072/hue_20.jpg` at `bias = 0.002783`), **0 / 599** on `different`. Tightening
+    `DEFAULT_GREEN_CELL_BIAS` to the unrounded train fit `0.00276` eliminates the `s0072/hue_20`
+    rounding slip while leaving zero crops, rotations, watermarks, text changes, alpha losses,
+    16-bit downgrades, or unrelated images as green.
 - **Green recall by kind (all pairs, post-audit `8/8` JPEG decode)**: `copy` **100.0%** (80/80),
   `png_resave` **100.0%** (249/249), `upscale2_nearest` **100.0%** (79/79), `upscale4_nearest`
   **100.0%** (79/79), `webp_lossless` **98.6%** (342/347; 5 blocked by non-sRGB ICC profile loss),
@@ -112,6 +114,8 @@ exact Spike d labels and `s0066` exclusion):
 
 ### Post-review audit fixes
 
+- **Unrounded Oklab bias threshold (`0.00276`)**: matches Spike d's unrounded train fit strictly
+  below `s0072/hue_20` (`0.002783`), fixing the 4-decimal rounding slip from `0.0028`.
 - **Full `8/8` JPEG verification decode (`decode::decode_for_verify`)**: decodes candidate JPEGs up
   to 64 MP without DCT downscaling (skipping redundant pHash/dHash work and optionally computing
   `native_pixel_hash` in the same pass), removing the filter mismatch vs PNG/BMP/WebP at its root.
