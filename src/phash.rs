@@ -33,14 +33,22 @@ pub const fn hamming(a: &Hash256, b: &Hash256) -> u32 {
 /// Minimum Hamming distance between `a[0]` and `b[o]` across all 8 orientations.
 #[must_use]
 pub fn best_hamming8(a: &Hash8, b: &Hash8) -> u32 {
+    best_hamming8_with_orient(a, b).0
+}
+
+/// Minimum Hamming distance and matching orientation index (`0..8`) between `a[0]` and `b[o]`.
+#[must_use]
+pub fn best_hamming8_with_orient(a: &Hash8, b: &Hash8) -> (u32, u8) {
     let mut best = u32::MAX;
-    for bo in b {
+    let mut best_o = 0u8;
+    for (o, bo) in b.iter().enumerate() {
         let d = hamming(&a[0], bo);
         if d < best {
             best = d;
+            best_o = o as u8;
         }
     }
-    best
+    (best, best_o)
 }
 
 /// Composites RGBA8 onto mid-gray (`128.0`) and returns `w * h` luma floats (`0.0..=255.0`).

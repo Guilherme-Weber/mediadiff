@@ -1,7 +1,6 @@
-# Links the C runtime statically so mediadiff.exe runs on a clean Windows install,
-# without the Visual C++ Redistributable (vcruntime140.dll).
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# Dynamic C runtime (/MD on MSVC): required by the prebuilt ONNX Runtime Windows binary
+# (`ort` 2.0.0-rc.15 links against the dynamic CRT; Stage 3 decision, docs/stage3-embed-knn.md).
+# App-local VC++ runtime DLLs ship next to the binary in releases.
 
 # Dependency cooldown (Rust 1.100, RFC 3923): `cargo update` and `cargo add` skip versions published
 # less than 7 days ago; a malicious or broken release is usually yanked before then.

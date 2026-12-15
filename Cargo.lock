@@ -683,6 +683,7 @@ dependencies = [
  "crossbeam-channel",
  "ctrlc",
  "fast_image_resize",
+ "half",
  "image",
  "imagesize",
  "lexopt",

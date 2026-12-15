@@ -21,13 +21,14 @@ blake3 = "1.8.9"
 crossbeam-channel = "0.5.17"
 ctrlc = "3.5.4"
 fast_image_resize = "6.2.0"
+half = "2.7.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
 imagesize = { version = "0.15.0", optional = true }
 lexopt = "0.3.2"
 matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true }
 moxcms = "0.8.1"
 mozjpeg = "0.10.13"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"] }
 png = "0.18.1"
 rayon = "1.12.0"
 redb = { version = "5.0.1", optional = true }
@@ -44,8 +45,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 
 [features]
 spikes = ["dep:imagesize", "dep:winapi-util"]
-# Native code (ONNX Runtime, usearch, zune-jpeg): not built in CI.
-spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:ort", "dep:zune-jpeg"]
+# Native code (usearch, matrixmultiply, zune-jpeg): not built in CI.
+spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:zune-jpeg"]
 # Stage 1 cache decision (examples/cache_bench.rs): both stores side by side.
 bench-cache = ["dep:redb"]
 

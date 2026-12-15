@@ -29,6 +29,7 @@ struct Json<'a> {
     summary: Summary,
     groups: Vec<Group>,
     same_pixels: Vec<SamePixelsJson>,
+    candidates: Vec<CandidateJson>,
     hard_links: Vec<Vec<String>>,
     skipped_images: Vec<SkippedImageJson<'a>>,
     failures: Vec<Failure<'a>>,
@@ -41,6 +42,7 @@ struct Summary {
     images: u64,
     exact_groups: u64,
     same_pixels_groups: u64,
+    candidate_pairs: u64,
     extra_copies: u64,
     extra_bytes: u64,
     from_cache: u64,
@@ -49,9 +51,27 @@ struct Summary {
     bytes_read: u64,
     features_from_cache: u64,
     decoded: u64,
+    embeddings_from_cache: u64,
+    embedded: u64,
+    embed_backend: Option<&'static str>,
+    knn_backend: Option<&'static str>,
     skipped_images: u64,
     failures: u64,
     cancelled: bool,
+}
+
+#[derive(Serialize)]
+struct CandidateJson {
+    hash_a: String,
+    hash_b: String,
+    rep_a: String,
+    rep_b: String,
+    sscd_cosine: Option<f32>,
+    sscd_csls: Option<f32>,
+    phash_best8: u32,
+    phash_orient: u8,
+    from_sscd: bool,
+    from_phash: bool,
 }
 
 #[derive(Serialize)]
@@ -135,6 +155,7 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
             images: r.images,
             exact_groups: groups.len() as u64,
             same_pixels_groups: r.same_pixels.len() as u64,
+            candidate_pairs: r.candidates.len() as u64,
             extra_copies: extra_copies(r),
             extra_bytes: groups
                 .iter()
@@ -146,6 +167,10 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
             bytes_read: r.stats.bytes_read,
             features_from_cache: r.stats.features_from_cache,
             decoded: r.stats.decoded,
+            embeddings_from_cache: r.stats.embeddings_from_cache,
+            embedded: r.stats.embedded,
+            embed_backend: r.stats.embed_backend.map(crate::embed::EmbedBackend::label),
+            knn_backend: r.stats.knn.backend.map(crate::knn::KnnBackend::label),
             skipped_images: r.skipped_images.len() as u64,
             failures: r.failures.len() as u64,
             cancelled: r.cancelled,
@@ -177,6 +202,22 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
                         representative: text(&m.representative),
                     })
                     .collect(),
+            })
+            .collect(),
+        candidates: r
+            .candidates
+            .iter()
+            .map(|c| CandidateJson {
+                hash_a: hex(&c.hash_a),
+                hash_b: hex(&c.hash_b),
+                rep_a: text(&c.rep_a),
+                rep_b: text(&c.rep_b),
+                sscd_cosine: c.sscd_cosine,
+                sscd_csls: c.sscd_csls,
+                phash_best8: c.phash_best8,
+                phash_orient: c.phash_orient,
+                from_sscd: c.sources.from_sscd,
+                from_phash: c.sources.from_phash,
             })
             .collect(),
         hard_links: r
