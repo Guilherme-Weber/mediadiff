@@ -132,6 +132,7 @@ pub enum EmbedError {
     Resize(String),
     InvalidInput { expected: usize, got: usize },
     InvalidOutputShape { expected: usize, got: usize },
+    NonFiniteOutput,
 }
 
 impl std::fmt::Display for EmbedError {
@@ -152,6 +153,9 @@ impl std::fmt::Display for EmbedError {
                     f,
                     "invalid SSCD output length: expected {expected}, got {got}"
                 )
+            }
+            Self::NonFiniteOutput => {
+                f.write_str("SSCD model produced non-finite (NaN/Inf) embedding values")
             }
         }
     }
@@ -185,27 +189,26 @@ pub fn ort_env() -> Result<&'static ort::environment::Environment, EmbedError> {
 
 /// Resolves the SSCD ONNX model path.
 ///
-/// - If `explicit` is `Some(path)`, verifies it exists and returns [`EmbedError::ModelNotFound`]
-///   if absent.
-/// - If `explicit` is `None`, checks `MEDIADIFF_SSCD_MODEL`, `<exe_dir>/models/<default>`,
-///   `<exe_dir>/<default>`, and `%LOCALAPPDATA%/mediadiff/models/<default>`. Returns `Ok(None)`
-///   when no model file is present.
+/// - If `explicit` is `Some(path)`, verifies it is an existing regular file and returns
+///   [`EmbedError::ModelNotFound`] otherwise.
+/// - If `explicit` is `None` and `MEDIADIFF_SSCD_MODEL` is set and non-empty, treats it as an
+///   explicit path (fails if missing or not a file).
+/// - Otherwise checks `<exe_dir>/models/<default>`, `<exe_dir>/<default>`, and
+///   `%LOCALAPPDATA%/mediadiff/models/<default>`, ignoring per-path permission errors. Returns
+///   `Ok(None)` when no model file is present.
 ///
 /// # Errors
-/// On an explicit missing path or filesystem error while checking existence.
+/// On an explicit (CLI or env var) missing/non-file path or filesystem error checking it.
 pub fn discover_model(explicit: Option<&Path>) -> Result<Option<PathBuf>, EmbedError> {
     if let Some(p) = explicit {
-        if p.try_exists()? {
-            return Ok(Some(p.to_path_buf()));
-        }
-        return Err(EmbedError::ModelNotFound(p.to_path_buf()));
+        return check_explicit_model(p).map(Some);
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(env_path) = std::env::var_os(MODEL_ENV_VAR)
         && !env_path.is_empty()
     {
-        candidates.push(PathBuf::from(env_path));
+        return check_explicit_model(Path::new(&env_path)).map(Some);
     }
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -221,11 +224,21 @@ pub fn discover_model(explicit: Option<&Path>) -> Result<Option<PathBuf>, EmbedE
         );
     }
     for cand in candidates {
-        if cand.try_exists()? {
+        if std::fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
             return Ok(Some(cand));
         }
     }
     Ok(None)
+}
+
+fn check_explicit_model(p: &Path) -> Result<PathBuf, EmbedError> {
+    if !p.try_exists()? {
+        return Err(EmbedError::ModelNotFound(p.to_path_buf()));
+    }
+    if !std::fs::metadata(p)?.is_file() {
+        return Err(EmbedError::ModelNotFound(p.to_path_buf()));
+    }
+    Ok(p.to_path_buf())
 }
 
 /// Computes the letterbox target dimensions `(new_w, new_h)` fitting `(w, h)` inside `size x size`.
@@ -325,11 +338,12 @@ pub fn preprocess_letterbox(thumb: &RgbaImage) -> Result<Vec<f32>, EmbedError> {
     Ok(out)
 }
 
-/// Normalizes an embedding to unit L2 length (leaving near-zero vectors unchanged to avoid NaN).
+/// Normalizes an embedding to unit L2 length (leaving near-zero or non-finite vectors unchanged
+/// to avoid dividing by zero or producing NaN from `Inf * 0.0`).
 pub fn l2_normalize(v: &mut Embedding) {
     let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
     let norm = norm_sq.sqrt();
-    if norm > 1e-12 {
+    if norm.is_finite() && norm > 1e-12 {
         let inv = (1.0 / norm) as f32;
         for x in v.iter_mut() {
             *x *= inv;
@@ -370,12 +384,14 @@ pub fn decode_embedding(bytes: &[u8]) -> Option<Embedding> {
 pub struct SscdEmbedder {
     session: Session,
     backend: EmbedBackend,
+    fallback_reason: Option<String>,
 }
 
 impl std::fmt::Debug for SscdEmbedder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SscdEmbedder")
             .field("backend", &self.backend)
+            .field("fallback_reason", &self.fallback_reason)
             .finish_non_exhaustive()
     }
 }
@@ -387,35 +403,40 @@ impl SscdEmbedder {
     /// Returns [`EmbedError`] if the model is missing or no acceptable execution provider can
     /// initialize a session.
     pub fn load(model_path: &Path, pref: EpPreference) -> Result<Self, EmbedError> {
-        if !model_path.try_exists()? {
-            return Err(EmbedError::ModelNotFound(model_path.to_path_buf()));
-        }
+        let _ = check_explicit_model(model_path)?;
         let env = ort_env()?;
         match pref {
-            EpPreference::Auto => {
-                if let Ok(session) = build_session(env, model_path, EmbedBackend::DirectMl) {
-                    return Ok(Self {
-                        session,
-                        backend: EmbedBackend::DirectMl,
-                    });
-                }
-                let session = build_session(env, model_path, EmbedBackend::Cpu)?;
-                Ok(Self {
+            EpPreference::Auto => match build_session(env, model_path, EmbedBackend::DirectMl) {
+                Ok(session) => Ok(Self {
                     session,
-                    backend: EmbedBackend::Cpu,
-                })
-            }
+                    backend: EmbedBackend::DirectMl,
+                    fallback_reason: None,
+                }),
+                Err(dml_err) => {
+                    let session = build_session(env, model_path, EmbedBackend::Cpu)?;
+                    Ok(Self {
+                        session,
+                        backend: EmbedBackend::Cpu,
+                        fallback_reason: Some(format!(
+                            "DirectML embedder unavailable ({dml_err}); fell back to CPU"
+                        )),
+                    })
+                }
+            },
             EpPreference::DirectMl => Ok(Self {
                 session: build_session(env, model_path, EmbedBackend::DirectMl)?,
                 backend: EmbedBackend::DirectMl,
+                fallback_reason: None,
             }),
             EpPreference::Cuda => Ok(Self {
                 session: build_session(env, model_path, EmbedBackend::CudaFp32)?,
                 backend: EmbedBackend::CudaFp32,
+                fallback_reason: None,
             }),
             EpPreference::Cpu => Ok(Self {
                 session: build_session(env, model_path, EmbedBackend::Cpu)?,
                 backend: EmbedBackend::Cpu,
+                fallback_reason: None,
             }),
         }
     }
@@ -428,6 +449,12 @@ impl SscdEmbedder {
     #[must_use]
     pub const fn model_id(&self) -> &'static str {
         self.backend.cache_model_id()
+    }
+
+    /// Reason why `EpPreference::Auto` fell back from DirectML to CPU, if it did.
+    #[must_use]
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
     }
 
     /// Runs SSCD inference on an owned contiguous batch of `count` CHW tensors (`count * 3 * 288 * 288`),
@@ -464,7 +491,13 @@ impl SscdEmbedder {
         let mut results = Vec::with_capacity(count);
         for chunk in raw.as_chunks::<EMBED_DIM>().0 {
             let mut emb = *chunk;
+            if !emb.iter().all(|x| x.is_finite()) {
+                return Err(EmbedError::NonFiniteOutput);
+            }
             l2_normalize(&mut emb);
+            if !emb.iter().all(|x| x.is_finite()) {
+                return Err(EmbedError::NonFiniteOutput);
+            }
             results.push(emb);
         }
         Ok(results)
@@ -590,6 +623,22 @@ mod tests {
         let mut zero = [0.0f32; EMBED_DIM];
         l2_normalize(&mut zero);
         assert!(zero.iter().all(|&x| x == 0.0));
+
+        // Infinite vector must not turn into NaN (`Inf * 0.0`).
+        let mut inf = [0.0f32; EMBED_DIM];
+        inf[0] = f32::INFINITY;
+        l2_normalize(&mut inf);
+        assert_eq!(inf[0], f32::INFINITY);
+        assert!(inf[1..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn discover_model_rejects_directories() {
+        let dir = std::env::temp_dir();
+        assert!(matches!(
+            discover_model(Some(&dir)),
+            Err(EmbedError::ModelNotFound(_))
+        ));
     }
 
     #[test]

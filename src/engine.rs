@@ -247,6 +247,10 @@ pub struct ScanReport {
     pub same_pixels: Vec<SamePixelsGroup>,
     /// Stage 3 candidate pairs (`SSCD >= min_cosine || best_hamming8(pHash) <= max_phash`).
     pub candidates: Vec<CandidatePair>,
+    /// Populated when Stage 3 `Auto` embedding fell back from DirectML to CPU.
+    pub embed_fallback: Option<String>,
+    /// Populated when Stage 3 `Auto` kNN fell back from CUDA to DirectML or CPU.
+    pub knn_fallback: Option<String>,
     /// Image files skipped during Stage 2 decoding, with reason.
     pub skipped_images: Vec<SkippedImage>,
     pub failures: Vec<Failure>,
@@ -271,18 +275,23 @@ pub fn run<F: FsView + Opener>(
     let progress = opts.progress;
     let mut report = ScanReport::default();
 
-    // Load Stage 3 SSCD session early so we know its cache model id before Phase 2 lookup.
+    // Stage 3 config: defer loading the 98 MB ONNX session until Phase 3 so 100% warm scans
+    // skip GPU session startup and VRAM allocation completely.
     let stage3 = if opts.decode { opts.stage3 } else { None };
-    let mut embedder: Option<SscdEmbedder> = if let Some(s3) = stage3
-        && let Some(model_path) = s3.model_path
-    {
-        let emb = SscdEmbedder::load(model_path, s3.embed_ep)?;
-        report.stats.embed_backend = Some(emb.backend());
-        Some(emb)
-    } else {
-        None
-    };
-    let embed_model_id: Option<&'static str> = embedder.as_ref().map(SscdEmbedder::model_id);
+    let model_path = stage3.and_then(|s| s.model_path);
+    if let Some(p) = model_path {
+        let _ = embed::discover_model(Some(p))?;
+    }
+    let initial_embed_backend: Option<EmbedBackend> =
+        model_path.map(
+            |_| match stage3.map_or(EpPreference::Auto, |s| s.embed_ep) {
+                EpPreference::Auto | EpPreference::DirectMl => EmbedBackend::DirectMl,
+                EpPreference::Cuda => EmbedBackend::CudaFp32,
+                EpPreference::Cpu => EmbedBackend::Cpu,
+            },
+        );
+    let mut embed_model_id: Option<&'static str> =
+        initial_embed_backend.map(EmbedBackend::cache_model_id);
     let embed_min_side = stage3.map_or(EMBED_MIN_SIDE, |s| s.min_side);
     let embed_batch_size = stage3.map_or(DEFAULT_BATCH_SIZE, |s| s.batch_size).max(1);
 
@@ -378,8 +387,8 @@ pub fn run<F: FsView + Opener>(
     let mut need_decode_hash: HashSet<[u8; 32]> = HashSet::new();
     let mut embeddings_map: HashMap<[u8; 32], Embedding> = HashMap::new();
     let mut need_embed_hash: HashSet<[u8; 32]> = HashSet::new();
+    let mut cached_hashes: Vec<[u8; 32]> = Vec::new();
     if opts.decode {
-        let mut cached_hashes: Vec<[u8; 32]> = Vec::new();
         let mut seen_h: HashSet<[u8; 32]> = HashSet::new();
         for rec in records.iter().flatten() {
             if rec.kind.is_image()
@@ -424,7 +433,7 @@ pub fn run<F: FsView + Opener>(
                 .embeddings_cached
                 .store(report.stats.embeddings_from_cache, Ordering::Relaxed);
         }
-        for h in cached_hashes {
+        for &h in &cached_hashes {
             match features_map.get(&h) {
                 None => {
                     need_decode_hash.insert(h);
@@ -481,6 +490,65 @@ pub fn run<F: FsView + Opener>(
             links.entry(first).or_default().push(i);
         }
     }
+
+    // Load the SSCD ONNX session only if there is disk work that may produce new embeddings.
+    let mut embedder: Option<SscdEmbedder> = if let (Some(s3), Some(mp)) = (stage3, model_path) {
+        if readers.is_empty() {
+            report.stats.embed_backend = initial_embed_backend;
+            None
+        } else {
+            let emb = SscdEmbedder::load(mp, s3.embed_ep)?;
+            let actual_backend = emb.backend();
+            report.stats.embed_backend = Some(actual_backend);
+            report.embed_fallback = emb.fallback_reason().map(str::to_owned);
+            if Some(actual_backend) != initial_embed_backend {
+                // `Auto` fell back from DirectML to CPU: reload cached embeddings under the CPU
+                // model id and schedule any newly-missing representatives for reading.
+                let new_model_id = emb.model_id();
+                embed_model_id = Some(new_model_id);
+                embeddings_map.clear();
+                cache.get_features_many(
+                    cached_hashes.iter(),
+                    EMBED_PIPELINE,
+                    new_model_id,
+                    |idx, blob| {
+                        if let Some(vec) = embed::decode_embedding(&blob) {
+                            embeddings_map.insert(cached_hashes[idx], vec);
+                        }
+                    },
+                )?;
+                report.stats.embeddings_from_cache = embeddings_map.len() as u64;
+                progress
+                    .embeddings_cached
+                    .store(report.stats.embeddings_from_cache, Ordering::Relaxed);
+                let mut extra_need: HashSet<[u8; 32]> = HashSet::new();
+                for &h in &cached_hashes {
+                    if let Some(Stage2Result::Ok(feat)) = features_map.get(&h)
+                        && feat.width.min(feat.height) >= embed_min_side
+                        && !embeddings_map.contains_key(&h)
+                    {
+                        extra_need.insert(h);
+                    }
+                }
+                let already_reading: HashSet<usize> = readers.iter().copied().collect();
+                for (i, rec) in records.iter().enumerate() {
+                    if let Some(rec) = rec
+                        && rec.kind.is_image()
+                        && let Some(h) = rec.hash
+                        && extra_need.remove(&h)
+                        && !already_reading.contains(&i)
+                    {
+                        readers.push(i);
+                    }
+                }
+                readers.sort_unstable();
+            }
+            Some(emb)
+        }
+    } else {
+        None
+    };
+    drop(cached_hashes);
     report.stats.hard_link_reuse = links.values().map(|v| v.len() as u64).sum();
     progress
         .to_read
@@ -502,6 +570,19 @@ pub fn run<F: FsView + Opener>(
     let mut pending_embeddings: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     let mut queued_stage2: HashSet<[u8; 32]> = features_map.keys().copied().collect();
     let mut queued_embed: HashSet<[u8; 32]> = embeddings_map.keys().copied().collect();
+    // Already-cached skipped images and sub-threshold sprites never need embedding, so mark them
+    // queued up front to avoid re-decoding new copies of them.
+    for (&h, res) in &features_map {
+        match res {
+            Stage2Result::Skipped { .. } => {
+                queued_embed.insert(h);
+            }
+            Stage2Result::Ok(feat) if feat.width.min(feat.height) < embed_min_side => {
+                queued_embed.insert(h);
+            }
+            Stage2Result::Ok(_) => {}
+        }
+    }
     let batch = opts.batch.max(1);
 
     struct DecodeJob {
@@ -823,6 +904,14 @@ pub fn run<F: FsView + Opener>(
                                 progress.skipped_images.fetch_add(1, Ordering::Relaxed);
                                 pending_features.push((hash, res.encode()));
                                 features_map.insert(hash, res);
+                            } else if need_embed {
+                                report.failures.push(Failure {
+                                    path: files[i].path.clone(),
+                                    reason: format!(
+                                        "file ({} bytes) exceeds read memory budget for embedding",
+                                        rf.meta.size
+                                    ),
+                                });
                             }
                         }
                     }
@@ -907,6 +996,14 @@ pub fn run<F: FsView + Opener>(
         return Err(EngineError::Cache(e));
     }
     if let Some(e) = embed_error {
+        // Persist all file records, Stage 2 features, and embeddings completed before the error
+        // so the next scan resumes without redoing them.
+        let _ = cache.put_batch(&pending);
+        let _ = cache.put_features_batch(&pending_features, STAGE2_PIPELINE, STAGE2_MODEL);
+        if let Some(model_id) = embed_model_id {
+            let _ = cache.put_features_batch(&pending_embeddings, EMBED_PIPELINE, model_id);
+        }
+        let _ = cache.checkpoint();
         return Err(EngineError::Embed(e));
     }
 
@@ -979,18 +1076,45 @@ pub fn run<F: FsView + Opener>(
             if let Some(s3) = stage3 {
                 progress.set_phase(Phase::Searching);
                 let t = Instant::now();
+                // Collapse `same_pixels` equivalence classes to their canonical representative
+                // (`members[0]`) before kNN so identical-pixel copies in different formats never
+                // fill up `top_k` slots and crowd out true re-encoded or edited neighbors.
+                let mut same_px_non_canon: HashSet<[u8; 32]> = HashSet::new();
+                let mut same_px_emb_fallback: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+                for group in &report.same_pixels {
+                    let Some(canon) = group.members.first() else {
+                        continue;
+                    };
+                    for m in group.members.iter().skip(1) {
+                        same_px_non_canon.insert(m.content_hash);
+                    }
+                    if !embeddings_map.contains_key(&canon.content_hash)
+                        && let Some(donor) = group
+                            .members
+                            .iter()
+                            .skip(1)
+                            .find(|m| embeddings_map.contains_key(&m.content_hash))
+                    {
+                        same_px_emb_fallback.insert(canon.content_hash, donor.content_hash);
+                    }
+                }
                 let search_items: Vec<SearchItem<'_>> = items
                     .iter()
-                    .map(|(path, hash, feat)| SearchItem {
-                        hash: *hash,
-                        representative: path.clone(),
-                        features: feat,
-                        embedding: embeddings_map.get(hash).copied(),
+                    .filter(|(_, hash, _)| !same_px_non_canon.contains(hash))
+                    .map(|(path, hash, feat)| {
+                        let emb_key = same_px_emb_fallback.get(hash).unwrap_or(hash);
+                        SearchItem {
+                            hash: *hash,
+                            representative: path.as_path(),
+                            features: feat,
+                            embedding: embeddings_map.get(emb_key),
+                        }
                     })
                     .collect();
                 let knn_out = knn::find_candidates(&search_items, &s3.knn, opts.cancel)?;
                 report.stats.searching = t.elapsed();
                 report.stats.knn = knn_out.stats;
+                report.knn_fallback = knn_out.fallback_reason;
                 if knn_out.cancelled {
                     report.cancelled = true;
                 } else {
@@ -1383,8 +1507,17 @@ mod tests {
         };
         let report = run(&fs, &mut cache, &opts, |_, _| {}).unwrap();
         assert_eq!(report.same_pixels.len(), 1);
-        // a_edit matches both a.png and a_same.bmp via pHash, while (a.png, a_same.bmp) is skipped.
-        assert_eq!(report.candidates.len(), 2);
+        // a.png and a_same.bmp collapse into one canonical representative (a.png) before kNN,
+        // leaving exactly 1 candidate pair: (a.png, a_edit.png).
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(
+            report.candidates[0].rep_a.as_ref(),
+            Path::new(r"F:\lib\a.png")
+        );
+        assert_eq!(
+            report.candidates[0].rep_b.as_ref(),
+            Path::new(r"F:\lib\a_edit.png")
+        );
         assert!(
             report
                 .candidates

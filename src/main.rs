@@ -154,6 +154,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         Some(_) if !(0.0..=1.0).contains(&a.min_cosine) => {
             Err("--min-cosine must be between 0.0 and 1.0".into())
         }
+        Some(_) if a.max_phash > 256 => Err("--max-phash must be between 0 and 256".into()),
         Some(_) => Ok(Command::Scan(Box::new(a))),
     }
 }
@@ -310,6 +311,12 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         let _done = SetOnDrop(&done);
         engine::run(&RealFs, &mut cache, &opts, |_, _| {})
     })?;
+    if let Some(msg) = &report.embed_fallback {
+        eprintln!("Warning: {msg}");
+    }
+    if let Some(msg) = &report.knn_fallback {
+        eprintln!("Warning: {msg}");
+    }
     print_summary(&report, start.elapsed(), &cache_path);
 
     if report.cancelled {

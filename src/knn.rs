@@ -14,7 +14,8 @@
 //!   greens and 97.4% of yellows on the labeled corpus.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,10 @@ use crate::phash::{self, Hash8};
 
 /// Default number of nearest neighbors retrieved per image in the embedding search.
 pub const DEFAULT_TOP_K: usize = 32;
+
+/// Default maximum pHash8 neighbors retained per image during the upper-triangle scan.
+/// Bounds memory to `O(N * DEFAULT_PHASH_TOP_K)` even on large clusters of flat game sprites.
+pub const DEFAULT_PHASH_TOP_K: usize = 64;
 
 /// Default minimum exact f32 SSCD cosine similarity for candidate proposal (Spike d).
 pub const DEFAULT_MIN_COSINE: f32 = 0.5;
@@ -116,6 +121,8 @@ pub struct KnnOptions {
     pub top_k: usize,
     pub min_cosine: f32,
     pub max_phash: u32,
+    /// Maximum pHash8 neighbors retained per canonical item (`0` disables pHash8 scan).
+    pub phash_top_k: usize,
     pub chunk_size: usize,
     pub query_batch: usize,
     /// Use 2-stage blocked TopK graph on DirectML for large chunks.
@@ -133,6 +140,7 @@ impl Default for KnnOptions {
             top_k: DEFAULT_TOP_K,
             min_cosine: DEFAULT_MIN_COSINE,
             max_phash: DEFAULT_MAX_PHASH,
+            phash_top_k: DEFAULT_PHASH_TOP_K,
             chunk_size: DEFAULT_CHUNK_SIZE,
             query_batch: DEFAULT_QUERY_BATCH,
             dml_blocked_topk: true,
@@ -154,8 +162,8 @@ pub struct CandidateSources {
 pub struct CandidatePair {
     pub hash_a: [u8; 32],
     pub hash_b: [u8; 32],
-    pub rep_a: PathBuf,
-    pub rep_b: PathBuf,
+    pub rep_a: Arc<Path>,
+    pub rep_b: Arc<Path>,
     /// Exact f32 SSCD cosine similarity (present when both items have embeddings).
     pub sscd_cosine: Option<f32>,
     /// CSLS-adjusted score `2 * cos(a, b) - r(a) - r(b)` (present when both items have embeddings).
@@ -171,9 +179,9 @@ pub struct CandidatePair {
 /// Input descriptor for one distinct image content entering Stage 3 candidate search.
 pub struct SearchItem<'a> {
     pub hash: [u8; 32],
-    pub representative: PathBuf,
+    pub representative: &'a Path,
     pub features: &'a ImageFeatures,
-    pub embedding: Option<Embedding>,
+    pub embedding: Option<&'a Embedding>,
 }
 
 /// Summary metrics of Stage 3 neighbor search.
@@ -193,6 +201,8 @@ pub struct KnnStats {
 pub struct KnnOutcome {
     pub candidates: Vec<CandidatePair>,
     pub stats: KnnStats,
+    /// Populated when `KnnEpPreference::Auto` fell back from CUDA to DirectML or CPU.
+    pub fallback_reason: Option<String>,
     pub cancelled: bool,
 }
 
@@ -257,16 +267,30 @@ pub fn find_candidates(
         return Ok(outcome);
     }
 
-    // 1. Collect embedded items and build index mapping between `items` and `embedded`.
+    // 0. Canonical ordering by (path_key, hash): guarantees deterministic candidate pairs
+    //    independent of input order and ensures `phash_candidates` evaluates every pair in its
+    //    final `(rep_a, rep_b)` direction (no asymmetric swap after thresholding).
+    let mut keys_order: Vec<(String, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (path_key(it.representative), i))
+        .collect();
+    keys_order.sort_by(|(ka, ia), (kb, ib)| {
+        ka.cmp(kb)
+            .then_with(|| items[*ia].hash.cmp(&items[*ib].hash))
+    });
+    let ordered: Vec<&SearchItem<'_>> = keys_order.into_iter().map(|(_, i)| &items[i]).collect();
+
+    // 1. Collect embedded items and build index mapping between canonical `ordered` and `vectors`.
     let mut emb_to_item: Vec<usize> = Vec::new();
-    let mut item_to_emb: Vec<Option<usize>> = vec![None; items.len()];
+    let mut item_to_emb: Vec<Option<usize>> = vec![None; ordered.len()];
     let mut vectors: Vec<Embedding> = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, item) in ordered.iter().enumerate() {
         if let Some(emb) = item.embedding {
             let eidx = vectors.len();
             item_to_emb[idx] = Some(eidx);
             emb_to_item.push(idx);
-            vectors.push(emb);
+            vectors.push(*emb);
         }
     }
     outcome.stats.embedded_items = vectors.len() as u64;
@@ -275,9 +299,15 @@ pub fn find_candidates(
     let mut sscd_pairs: HashMap<(usize, usize), f32> = HashMap::new();
     let mut csls_means: Vec<f32> = vec![0.0; vectors.len()];
     if vectors.len() >= 2 && opts.top_k > 0 {
-        let k_query = (opts.top_k + 1).min(vectors.len());
-        let (backend, raw_neighbors) = search_topk_vectors(&vectors, k_query, opts, cancel)?;
-        outcome.stats.backend = Some(backend);
+        let k_query = opts
+            .top_k
+            .max(CSLS_NEIGHBORS)
+            .saturating_add(1)
+            .min(vectors.len());
+        let topk = search_topk_vectors(&vectors, k_query, opts, cancel)?;
+        let raw_neighbors = topk.neighbors;
+        outcome.stats.backend = Some(topk.backend);
+        outcome.fallback_reason = topk.fallback_reason;
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
             outcome.stats.elapsed = t0.elapsed();
@@ -292,7 +322,9 @@ pub fn find_candidates(
                     continue;
                 }
                 let cos = dot_f32(&vectors[ei], &vectors[ej]);
-                exact.push((cos, ej));
+                if cos.is_finite() {
+                    exact.push((cos, ej));
+                }
             }
             exact.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             exact.dedup_by_key(|x| x.1);
@@ -319,8 +351,9 @@ pub fn find_candidates(
         return Ok(outcome);
     }
 
-    // 3. Parallel 8-orientation pHash scan (best_hamming8 <= max_phash).
-    let phash_list: Vec<(usize, usize, u32, u8)> = phash_candidates(items, opts.max_phash, cancel);
+    // 3. Parallel 8-orientation pHash scan (best_hamming8 <= max_phash, bounded per item).
+    let phash_list: Vec<(usize, usize, u32, u8)> =
+        phash_candidates(&ordered, opts.max_phash, opts.phash_top_k, cancel);
     if cancel.load(Ordering::Relaxed) {
         outcome.cancelled = true;
         outcome.stats.elapsed = t0.elapsed();
@@ -359,10 +392,14 @@ pub fn find_candidates(
             ));
     }
 
+    let rep_arcs: Vec<Arc<Path>> = ordered
+        .iter()
+        .map(|it| Arc::<Path>::from(it.representative))
+        .collect();
     let mut candidates = Vec::with_capacity(merged.len());
     for ((ia, ib), (sources, cached_ph)) in merged {
-        let a = &items[ia];
-        let b = &items[ib];
+        let a = ordered[ia];
+        let b = ordered[ib];
         if a.hash == b.hash {
             continue;
         }
@@ -373,20 +410,11 @@ pub fn find_candidates(
         {
             continue;
         }
-        // Canonicalize orientation of the pair by path_key(rep_a) <= path_key(rep_b).
-        let swap = {
-            let ka = path_key(&a.representative);
-            let kb = path_key(&b.representative);
-            ka > kb || (ka == kb && a.hash > b.hash)
-        };
-        let (first, second, idx_first, idx_second) =
-            if swap { (b, a, ib, ia) } else { (a, b, ia, ib) };
-        let (phash_best8, phash_orient) = if !swap && let Some(ph) = cached_ph {
-            ph
-        } else {
-            phash::best_hamming8_with_orient(&first.features.phash8, &second.features.phash8)
-        };
-        let (sscd_cosine, sscd_csls) = match (item_to_emb[idx_first], item_to_emb[idx_second]) {
+        // `ia < ib` is already in canonical `(path_key, hash)` order.
+        let (phash_best8, phash_orient) = cached_ph.unwrap_or_else(|| {
+            phash::best_hamming8_with_orient(&a.features.phash8, &b.features.phash8)
+        });
+        let (sscd_cosine, sscd_csls) = match (item_to_emb[ia], item_to_emb[ib]) {
             (Some(ea), Some(eb)) => {
                 let cos = sscd_pairs
                     .get(&(ia, ib))
@@ -398,10 +426,10 @@ pub fn find_candidates(
             _ => (None, None),
         };
         candidates.push(CandidatePair {
-            hash_a: first.hash,
-            hash_b: second.hash,
-            rep_a: first.representative.clone(),
-            rep_b: second.representative.clone(),
+            hash_a: a.hash,
+            hash_b: b.hash,
+            rep_a: Arc::clone(&rep_arcs[ia]),
+            rep_b: Arc::clone(&rep_arcs[ib]),
             sscd_cosine,
             sscd_csls,
             phash_best8,
@@ -425,10 +453,15 @@ pub fn find_candidates(
     Ok(outcome)
 }
 
+/// Result of [`search_topk_vectors`].
+#[derive(Debug)]
+pub struct TopKResult {
+    pub backend: KnnBackend,
+    pub neighbors: Vec<Vec<usize>>,
+    pub fallback_reason: Option<String>,
+}
+
 /// Runs exact top-k search across `vectors` using the configured backend strategy.
-///
-/// Returns `(active_backend, neighbors_per_query)` where each inner vector holds up to `k`
-/// candidate indices into `vectors`.
 ///
 /// # Errors
 /// Returns [`KnnError`] if an explicit GPU backend fails.
@@ -437,33 +470,63 @@ pub fn search_topk_vectors(
     k: usize,
     opts: &KnnOptions,
     cancel: &AtomicBool,
-) -> Result<(KnnBackend, Vec<Vec<usize>>), KnnError> {
+) -> Result<TopKResult, KnnError> {
     let n = vectors.len();
     if n == 0 || k == 0 {
-        return Ok((KnnBackend::Cpu, vec![Vec::new(); n]));
+        return Ok(TopKResult {
+            backend: KnnBackend::Cpu,
+            neighbors: vec![Vec::new(); n],
+            fallback_reason: None,
+        });
     }
     let k = k.min(n);
     match opts.ep {
-        KnnEpPreference::Cpu => Ok((KnnBackend::Cpu, topk_cpu(vectors, k, cancel))),
-        KnnEpPreference::Cuda => {
-            let res = topk_gpu(vectors, k, KnnBackend::Cuda, opts, cancel)?;
-            Ok((KnnBackend::Cuda, res))
-        }
-        KnnEpPreference::DirectMl => {
-            let res = topk_gpu(vectors, k, KnnBackend::DirectMl, opts, cancel)?;
-            Ok((KnnBackend::DirectMl, res))
-        }
+        KnnEpPreference::Cpu => Ok(TopKResult {
+            backend: KnnBackend::Cpu,
+            neighbors: topk_cpu(vectors, k, cancel),
+            fallback_reason: None,
+        }),
+        KnnEpPreference::Cuda => Ok(TopKResult {
+            backend: KnnBackend::Cuda,
+            neighbors: topk_gpu(vectors, k, KnnBackend::Cuda, opts, cancel)?,
+            fallback_reason: None,
+        }),
+        KnnEpPreference::DirectMl => Ok(TopKResult {
+            backend: KnnBackend::DirectMl,
+            neighbors: topk_gpu(vectors, k, KnnBackend::DirectMl, opts, cancel)?,
+            fallback_reason: None,
+        }),
         KnnEpPreference::Auto => {
             if n < opts.gpu_threshold {
-                return Ok((KnnBackend::Cpu, topk_cpu(vectors, k, cancel)));
+                return Ok(TopKResult {
+                    backend: KnnBackend::Cpu,
+                    neighbors: topk_cpu(vectors, k, cancel),
+                    fallback_reason: None,
+                });
             }
-            if let Ok(res) = topk_gpu(vectors, k, KnnBackend::Cuda, opts, cancel) {
-                return Ok((KnnBackend::Cuda, res));
+            match topk_gpu(vectors, k, KnnBackend::Cuda, opts, cancel) {
+                Ok(neighbors) => Ok(TopKResult {
+                    backend: KnnBackend::Cuda,
+                    neighbors,
+                    fallback_reason: None,
+                }),
+                Err(cuda_err) => match topk_gpu(vectors, k, KnnBackend::DirectMl, opts, cancel) {
+                    Ok(neighbors) => Ok(TopKResult {
+                        backend: KnnBackend::DirectMl,
+                        neighbors,
+                        fallback_reason: Some(format!(
+                            "CUDA kNN unavailable ({cuda_err}); fell back to DirectML"
+                        )),
+                    }),
+                    Err(dml_err) => Ok(TopKResult {
+                        backend: KnnBackend::Cpu,
+                        neighbors: topk_cpu(vectors, k, cancel),
+                        fallback_reason: Some(format!(
+                            "CUDA ({cuda_err}) and DirectML ({dml_err}) kNN unavailable; fell back to CPU"
+                        )),
+                    }),
+                },
             }
-            if let Ok(res) = topk_gpu(vectors, k, KnnBackend::DirectMl, opts, cancel) {
-                return Ok((KnnBackend::DirectMl, res));
-            }
-            Ok((KnnBackend::Cpu, topk_cpu(vectors, k, cancel)))
         }
     }
 }
@@ -547,11 +610,26 @@ fn topk_gpu(
             }
             let q_tensor = Tensor::from_array(([b, EMBED_DIM], q_buf.into_boxed_slice()))?;
             let outputs = session.run(ort::inputs![q_tensor])?;
+            if outputs.len() < 2 {
+                return Err(KnnError::Ort(format!(
+                    "expected 2 top-k outputs, got {}",
+                    outputs.len()
+                )));
+            }
             let (_, scores) = outputs[0].try_extract_tensor::<f32>()?;
             let (_, indices) = outputs[1].try_extract_tensor::<i64>()?;
+            let expected = b * k_chunk;
+            if scores.len() != expected || indices.len() != expected {
+                return Err(KnnError::Ort(format!(
+                    "unexpected top-k output size: expected {expected}, got scores={} indices={}",
+                    scores.len(),
+                    indices.len()
+                )));
+            }
 
             for r in 0..b {
-                let row = &mut best[q_start + r];
+                let q_idx = q_start + r;
+                let row = &mut best[q_idx];
                 let base_off = r * k_chunk;
                 for j in 0..k_chunk {
                     let local_idx = indices[base_off + j];
@@ -563,8 +641,13 @@ fn topk_gpu(
                         // Ignore padded columns from 2-stage blocked TopK.
                         continue;
                     }
-                    let score = scores[base_off + j];
-                    row.push((score, chunk_start + local_us));
+                    let global_idx = chunk_start + local_us;
+                    // Re-score immediately in exact f32 so multi-chunk merges never break f16 ties
+                    // in favor of earlier chunks.
+                    let score = dot_f32(&vectors[q_idx], &vectors[global_idx]);
+                    if score.is_finite() {
+                        row.push((score, global_idx));
+                    }
                 }
                 if row.len() > k {
                     row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -604,17 +687,23 @@ fn build_knn_session(
     Ok(builder.commit_from_memory(proto)?)
 }
 
-/// Parallel upper-triangle scan for pairs with `best_hamming8(phash8[i], phash8[j]) <= max_dist`.
+/// Parallel upper-triangle scan for pairs with `best_hamming8(phash8[i], phash8[j]) <= max_dist`,
+/// retaining up to `per_item_cap` closest matches per row `i` to bound memory on dense clusters.
+///
+/// Expects `items` already sorted in canonical `(path_key, hash)` order so `(i, j)` with `i < j`
+/// is evaluated in its final direction.
 fn phash_candidates(
-    items: &[SearchItem<'_>],
+    items: &[&SearchItem<'_>],
     max_dist: u32,
+    per_item_cap: usize,
     cancel: &AtomicBool,
 ) -> Vec<(usize, usize, u32, u8)> {
     let n = items.len();
-    if n < 2 {
+    if n < 2 || per_item_cap == 0 {
         return Vec::new();
     }
-    let hashes: Vec<&Hash8> = items.iter().map(|it| &it.features.phash8).collect();
+    // Contiguous value array avoids double pointer indirection inside the inner scan loop.
+    let hashes: Vec<Hash8> = items.iter().map(|it| it.features.phash8).collect();
     // Chunk outer rows for low rayon scheduling overhead and fast cancellation checks.
     const ROW_BLOCK: usize = 64;
     let blocks: Vec<usize> = (0..n).step_by(ROW_BLOCK).collect();
@@ -626,16 +715,28 @@ fn phash_candidates(
                 return local;
             }
             let end = (start + ROW_BLOCK).min(n);
+            let mut row_best: Vec<(u32, usize, u8)> = Vec::with_capacity(per_item_cap.min(256) + 1);
             for i in start..end {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let hi = hashes[i];
+                row_best.clear();
+                let hi = &hashes[i];
                 for (j, hj) in hashes.iter().enumerate().skip(i + 1) {
                     let (d, o) = phash::best_hamming8_with_orient(hi, hj);
                     if d <= max_dist {
-                        local.push((i, j, d, o));
+                        if row_best.len() < per_item_cap {
+                            let pos = row_best.partition_point(|&(bd, _, _)| bd <= d);
+                            row_best.insert(pos, (d, j, o));
+                        } else if d < row_best[per_item_cap - 1].0 {
+                            let pos = row_best.partition_point(|&(bd, _, _)| bd <= d);
+                            row_best.insert(pos, (d, j, o));
+                            row_best.truncate(per_item_cap);
+                        }
                     }
+                }
+                for &(d, j, o) in &row_best {
+                    local.push((i, j, d, o));
                 }
             }
             local
@@ -654,11 +755,12 @@ const ATTR_INT: i32 = 2;
 /// `query [batch, 512] f32 -> Cast f16 -> MatMul(q16, base_t) -> Cast f32 -> TopK(k, axis=1)`.
 #[must_use]
 pub fn build_topk_onnx(base_rows: &[Embedding], k: usize) -> Vec<u8> {
-    let n = base_rows.len();
-    let base_t = transpose_to_f16_bytes(base_rows, n);
+    let n = base_rows.len().max(1);
+    let k = k.clamp(1, n);
     let k_bytes = (k as i64).to_le_bytes();
+    let raw_len = EMBED_DIM * n * 2;
 
-    let mut graph = Vec::with_capacity(base_t.len() + 2048);
+    let mut graph = Vec::with_capacity(raw_len + 2048);
     // Nodes
     pb_msg(
         &mut graph,
@@ -692,17 +794,8 @@ pub fn build_topk_onnx(base_rows: &[Embedding], k: usize) -> Vec<u8> {
     );
     // Graph name
     pb_str(&mut graph, 2, "knn_chunk");
-    // Initializers
-    pb_msg(
-        &mut graph,
-        5,
-        &encode_tensor(
-            "base_t",
-            &[EMBED_DIM as i64, n as i64],
-            ONNX_FLOAT16,
-            &base_t,
-        ),
-    );
+    // Initializers (stream transposed f16 directly into `graph` to avoid duplicate 256 MiB buffers)
+    pb_f16_transposed_tensor_field(&mut graph, 5, "base_t", base_rows, n);
     pb_msg(
         &mut graph,
         5,
@@ -748,13 +841,13 @@ pub fn build_topk_onnx(base_rows: &[Embedding], k: usize) -> Vec<u8> {
 /// 4. Final `TopK(k, axis=1)` + `GatherElements` to map positions back to global indices.
 #[must_use]
 pub fn build_blocked_topk_onnx(base_rows: &[Embedding], k: usize, block_size: usize) -> Vec<u8> {
-    let n = base_rows.len();
+    let n = base_rows.len().max(1);
+    let k = k.clamp(1, n);
     let block_size = block_size.max(k).max(1);
     let blocks = n.div_ceil(block_size).max(1);
     let n_pad = blocks * block_size;
     let k_block = k.min(block_size);
 
-    let base_t = transpose_to_f16_bytes(base_rows, n_pad);
     let k_block_bytes = (k_block as i64).to_le_bytes();
     let k_bytes = (k as i64).to_le_bytes();
 
@@ -770,17 +863,18 @@ pub fn build_blocked_topk_onnx(base_rows: &[Embedding], k: usize, block_size: us
     for b in 0..blocks {
         offsets.extend_from_slice(&((b * block_size) as i64).to_le_bytes());
     }
-    let has_pad = n_pad > n;
+    let has_pad = n_pad > base_rows.len();
     let mut pad_mask = Vec::new();
     if has_pad {
         pad_mask.reserve(n_pad * 4);
         for i in 0..n_pad {
-            let v: f32 = if i < n { 0.0 } else { -1e4 };
+            let v: f32 = if i < base_rows.len() { 0.0 } else { -1e4 };
             pad_mask.extend_from_slice(&v.to_le_bytes());
         }
     }
 
-    let mut graph = Vec::with_capacity(base_t.len() + pad_mask.len() + 4096);
+    let raw_len = EMBED_DIM * n_pad * 2;
+    let mut graph = Vec::with_capacity(raw_len + pad_mask.len() + 4096);
     pb_msg(
         &mut graph,
         1,
@@ -868,16 +962,7 @@ pub fn build_blocked_topk_onnx(base_rows: &[Embedding], k: usize, block_size: us
     );
 
     pb_str(&mut graph, 2, "knn_chunk_blocked");
-    pb_msg(
-        &mut graph,
-        5,
-        &encode_tensor(
-            "base_t",
-            &[EMBED_DIM as i64, n_pad as i64],
-            ONNX_FLOAT16,
-            &base_t,
-        ),
-    );
+    pb_f16_transposed_tensor_field(&mut graph, 5, "base_t", base_rows, n_pad);
     pb_msg(
         &mut graph,
         5,
@@ -942,10 +1027,31 @@ pub fn build_blocked_topk_onnx(base_rows: &[Embedding], k: usize, block_size: us
     wrap_model_proto(&graph)
 }
 
-/// Transposes `base_rows` (`[n, 512]`) to `[512, cols]` in little-endian IEEE 754 `f16` bytes,
-/// zero-padding any extra columns `n..cols`.
-fn transpose_to_f16_bytes(base_rows: &[Embedding], cols: usize) -> Vec<u8> {
-    let mut out = vec![0u8; EMBED_DIM * cols * 2];
+/// Appends a length-delimited `TensorProto` field directly into `dst`, writing the transposed
+/// `[512, cols]` IEEE 754 `f16` matrix in place without intermediate tensor copies.
+fn pb_f16_transposed_tensor_field(
+    dst: &mut Vec<u8>,
+    field: u32,
+    name: &str,
+    base_rows: &[Embedding],
+    cols: usize,
+) {
+    let raw_len = EMBED_DIM * cols * 2;
+    let mut header = Vec::with_capacity(64);
+    pb_varint_field(&mut header, 1, EMBED_DIM as u64);
+    pb_varint_field(&mut header, 1, cols as u64);
+    pb_varint_field(&mut header, 2, ONNX_FLOAT16 as u64);
+    pb_str(&mut header, 8, name);
+    pb_tag(&mut header, 9, 2);
+    pb_varint(&mut header, raw_len as u64);
+
+    let msg_len = header.len() + raw_len;
+    pb_tag(dst, field, 2);
+    pb_varint(dst, msg_len as u64);
+    dst.extend_from_slice(&header);
+    let data_start = dst.len();
+    dst.resize(data_start + raw_len, 0);
+    let out = &mut dst[data_start..data_start + raw_len];
     for (col, row) in base_rows.iter().enumerate() {
         for (d, &val) in row.iter().enumerate() {
             let off = (d * cols + col) * 2;
@@ -954,7 +1060,6 @@ fn transpose_to_f16_bytes(base_rows: &[Embedding], cols: usize) -> Vec<u8> {
             out[off + 1] = bytes[1];
         }
     }
-    out
 }
 
 fn wrap_model_proto(graph: &[u8]) -> Vec<u8> {
@@ -1203,33 +1308,33 @@ mod tests {
         let items = vec![
             SearchItem {
                 hash: [1; 32],
-                representative: PathBuf::from(r"F:\a.png"),
+                representative: Path::new(r"F:\a.png"),
                 features: &f_a,
-                embedding: Some(base_v),
+                embedding: Some(&base_v),
             },
             SearchItem {
                 hash: [2; 32],
-                representative: PathBuf::from(r"F:\a_same.bmp"),
+                representative: Path::new(r"F:\a_same.bmp"),
                 features: &f_same_px,
-                embedding: Some(base_v),
+                embedding: Some(&base_v),
             },
             SearchItem {
                 hash: [3; 32],
-                representative: PathBuf::from(r"F:\rot.png"),
+                representative: Path::new(r"F:\rot.png"),
                 features: &f_rot_tiny,
                 embedding: None,
             },
             SearchItem {
                 hash: [4; 32],
-                representative: PathBuf::from(r"F:\crop.jpg"),
+                representative: Path::new(r"F:\crop.jpg"),
                 features: &f_sscd_only,
-                embedding: Some(near_v),
+                embedding: Some(&near_v),
             },
             SearchItem {
                 hash: [5; 32],
-                representative: PathBuf::from(r"F:\other.jpg"),
+                representative: Path::new(r"F:\other.jpg"),
                 features: &f_unrelated,
-                embedding: Some(other_v),
+                embedding: Some(&other_v),
             },
         ];
 
@@ -1264,5 +1369,55 @@ mod tests {
         assert!(rot_pair.sources.from_phash);
         assert_eq!(rot_pair.phash_best8, 0);
         assert_eq!(rot_pair.phash_orient, 3);
+
+        // Permuting the input items must yield the exact same candidate list (canonical order).
+        let reversed: Vec<SearchItem<'_>> = items.into_iter().rev().collect();
+        let res_rev = find_candidates(&reversed, &opts, &AtomicBool::new(false)).unwrap();
+        assert_eq!(res.candidates, res_rev.candidates);
+    }
+
+    #[test]
+    fn phash_cap_bounds_dense_clusters_and_small_topk_still_computes_csls() {
+        let mut feats = Vec::new();
+        let mut vecs = Vec::new();
+        for i in 0..16u8 {
+            feats.push(ImageFeatures {
+                width: 64,
+                height: 64,
+                attrs: GreenAttrs::default(),
+                pixel_hash: Some([i; 32]),
+                phash8: [[0x1234_5678_9ABC_DEF0; 4]; 8],
+                dhash8: [[0; 4]; 8],
+            });
+            vecs.push(make_vec(u64::from(i) + 100));
+        }
+        let paths: Vec<std::path::PathBuf> = (0..16)
+            .map(|i| std::path::PathBuf::from(format!(r"F:\sprite_{i:02}.png")))
+            .collect();
+        let items: Vec<SearchItem<'_>> = (0..16)
+            .map(|i| SearchItem {
+                hash: [i as u8 + 1; 32],
+                representative: &paths[i],
+                features: &feats[i],
+                embedding: Some(&vecs[i]),
+            })
+            .collect();
+
+        let opts = KnnOptions {
+            ep: KnnEpPreference::Cpu,
+            top_k: 2, // intentionally < CSLS_NEIGHBORS (10)
+            phash_top_k: 3,
+            min_cosine: 0.99,
+            ..KnnOptions::default()
+        };
+        let res = find_candidates(&items, &opts, &AtomicBool::new(false)).unwrap();
+        // With 16 items and per_item_cap = 3 on upper triangle: at most 12*3 + 3 + 2 + 1 = 42 pairs.
+        assert_eq!(res.stats.phash_pairs, 42);
+        assert!(
+            res.candidates
+                .iter()
+                .all(|c| c.phash_best8 <= opts.max_phash)
+        );
+        assert!(res.candidates.iter().all(|c| c.sscd_csls.is_some()));
     }
 }
