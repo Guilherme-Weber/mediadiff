@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod actions;
 pub mod cache;
 pub mod decode;
 pub mod embed;
@@ -18,8 +19,11 @@ pub mod knn;
 pub mod paths;
 pub mod phash;
 pub mod read;
+#[cfg(windows)]
+pub mod recycle;
 pub mod report;
 pub mod scan;
+pub mod session;
 pub mod verify;
 #[cfg(windows)]
 pub mod wic;
