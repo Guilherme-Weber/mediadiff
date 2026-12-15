@@ -18,7 +18,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::exact::{Copy, Grouping};
@@ -347,11 +347,7 @@ pub fn build_groups(
         let key = if ca < cb { (ca, cb) } else { (cb, ca) };
         let replace = match green_edges.get(&key) {
             None => true,
-            Some(prev) => {
-                let err_new = v.frame.map_or(f32::INFINITY, |m| m.cell_err);
-                let err_old = prev.frame.map_or(f32::INFINITY, |m| m.cell_err);
-                err_new < err_old
-            }
+            Some(prev) => better_green_edge(v, prev),
         };
         if replace {
             if !green_edges.contains_key(&key) {
@@ -492,69 +488,79 @@ pub fn build_groups(
         g.id = (i + 1) as u64;
     }
 
-    // 4. Separate yellow alerts (all `Yellow` verdicts + any direct `Reencoded` edge intentionally
-    //    not merged across two green groups to avoid transitive chaining).
-    let mut yellow_alerts: Vec<YellowAlert> = Vec::new();
-    let mut seen_yellow_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
+    // 4. Separate yellow alerts (all `Yellow` verdicts between distinct groups/classes + any
+    //    direct `Reencoded` edge intentionally not merged across two green groups to avoid
+    //    transitive chaining). Deduplicated per equivalence-class pair.
+    let mut yellow_by_class_pair: BTreeMap<(usize, usize), YellowAlert> = BTreeMap::new();
 
     for v in verdicts {
-        let pair_key = if v.hash_a < v.hash_b {
-            (v.hash_a, v.hash_b)
-        } else {
-            (v.hash_b, v.hash_a)
+        let (Some(&ca), Some(&cb)) = (hash_to_class.get(&v.hash_a), hash_to_class.get(&v.hash_b))
+        else {
+            continue;
         };
-        if v.certainty == Certainty::Yellow {
-            if seen_yellow_pairs.insert(pair_key) {
-                yellow_alerts.push(YellowAlert {
-                    id: 0,
-                    class: v.class,
-                    hash_a: v.hash_a,
-                    hash_b: v.hash_b,
-                    rep_a: Arc::clone(&v.rep_a),
-                    rep_b: Arc::clone(&v.rep_b),
-                    orient: v.orient,
-                    blocking_attrs: v.blocking_attrs.clone(),
-                    sscd_cosine: v.sscd_cosine,
-                    sscd_csls: v.sscd_csls,
-                    phash_best8: v.phash_best8,
-                    frame: v.frame,
-                    crop: v.crop,
-                    reasons: v.reasons.clone(),
-                    from_unmerged_green: false,
-                });
-            }
-        } else if v.class == PairClass::Reencoded
-            && let (Some(&ca), Some(&cb)) =
-                (hash_to_class.get(&v.hash_a), hash_to_class.get(&v.hash_b))
-            && ca != cb
-        {
-            let key = if ca < cb { (ca, cb) } else { (cb, ca) };
-            let same_group =
-                assigned_group[ca].is_some() && assigned_group[ca] == assigned_group[cb];
-            if !same_group && !used_green_edges.contains(&key) && seen_yellow_pairs.insert(pair_key)
-            {
-                let mut reasons = v.reasons.clone();
-                reasons.push("non_chained_green_link".into());
-                yellow_alerts.push(YellowAlert {
-                    id: 0,
-                    class: PairClass::Edited,
-                    hash_a: v.hash_a,
-                    hash_b: v.hash_b,
-                    rep_a: Arc::clone(&v.rep_a),
-                    rep_b: Arc::clone(&v.rep_b),
-                    orient: v.orient,
-                    blocking_attrs: v.blocking_attrs.clone(),
-                    sscd_cosine: v.sscd_cosine,
-                    sscd_csls: v.sscd_csls,
-                    phash_best8: v.phash_best8,
-                    frame: v.frame,
-                    crop: v.crop,
-                    reasons,
-                    from_unmerged_green: true,
-                });
-            }
+        if ca == cb {
+            continue;
+        }
+        let same_group = assigned_group[ca].is_some() && assigned_group[ca] == assigned_group[cb];
+        if same_group {
+            // Both endpoints are already inside the same GreenGroup; do not also emit a noisy
+            // intra-group YellowAlert.
+            continue;
+        }
+        let class_key = if ca < cb { (ca, cb) } else { (cb, ca) };
+        let alert = if v.certainty == Certainty::Yellow {
+            Some(YellowAlert {
+                id: 0,
+                class: v.class,
+                hash_a: v.hash_a,
+                hash_b: v.hash_b,
+                rep_a: Arc::clone(&v.rep_a),
+                rep_b: Arc::clone(&v.rep_b),
+                orient: v.orient,
+                blocking_attrs: v.blocking_attrs.clone(),
+                sscd_cosine: v.sscd_cosine,
+                sscd_csls: v.sscd_csls,
+                phash_best8: v.phash_best8,
+                frame: v.frame,
+                crop: v.crop,
+                reasons: v.reasons.clone(),
+                from_unmerged_green: false,
+            })
+        } else if v.class == PairClass::Reencoded && !used_green_edges.contains(&class_key) {
+            let mut reasons = v.reasons.clone();
+            reasons.push("non_chained_green_link".into());
+            Some(YellowAlert {
+                id: 0,
+                class: PairClass::Edited,
+                hash_a: v.hash_a,
+                hash_b: v.hash_b,
+                rep_a: Arc::clone(&v.rep_a),
+                rep_b: Arc::clone(&v.rep_b),
+                orient: v.orient,
+                blocking_attrs: v.blocking_attrs.clone(),
+                sscd_cosine: v.sscd_cosine,
+                sscd_csls: v.sscd_csls,
+                phash_best8: v.phash_best8,
+                frame: v.frame,
+                crop: v.crop,
+                reasons,
+                from_unmerged_green: true,
+            })
+        } else {
+            None
+        };
+        if let Some(cand) = alert {
+            yellow_by_class_pair
+                .entry(class_key)
+                .and_modify(|existing| {
+                    if better_yellow_alert(&cand, existing) {
+                        *existing = cand.clone();
+                    }
+                })
+                .or_insert(cand);
         }
     }
+    let mut yellow_alerts: Vec<YellowAlert> = yellow_by_class_pair.into_values().collect();
 
     // Deterministic sort of yellow alerts: Edited before Similar, then descending SSCD cosine.
     yellow_alerts.sort_by(|a, b| {
@@ -602,11 +608,39 @@ pub fn build_groups(
     }
 }
 
+/// Deterministic total-order comparison for choosing the best direct green edge between two
+/// equivalence classes (lower `cell_err` -> higher `sscd_cosine` -> lower canonical hashes).
+fn better_green_edge(cand: &PairVerdict, prev: &PairVerdict) -> bool {
+    let err_new = cand.frame.map_or(f32::INFINITY, |m| m.cell_err);
+    let err_old = prev.frame.map_or(f32::INFINITY, |m| m.cell_err);
+    let cos_new = cand.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+    let cos_old = prev.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+    err_new
+        .total_cmp(&err_old)
+        .then_with(|| cos_old.total_cmp(&cos_new))
+        .then_with(|| cand.hash_a.cmp(&prev.hash_a))
+        .then_with(|| cand.hash_b.cmp(&prev.hash_b))
+        .is_lt()
+}
+
+/// Deterministic total-order comparison for deduplicating yellow alerts per class pair.
+fn better_yellow_alert(cand: &YellowAlert, prev: &YellowAlert) -> bool {
+    let cos_new = cand.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+    let cos_old = prev.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+    cand.class
+        .cmp(&prev.class)
+        .then_with(|| cos_old.total_cmp(&cos_new))
+        .then_with(|| cand.phash_best8.cmp(&prev.phash_best8))
+        .then_with(|| cand.hash_a.cmp(&prev.hash_a))
+        .then_with(|| cand.hash_b.cmp(&prev.hash_b))
+        .is_lt()
+}
+
 /// Helper to build the `ContentMeta` map from Stage 1 `Grouping` + Stage 2 features + file records.
 #[must_use]
 pub fn collect_content_meta(
     grouping: &Grouping,
-    features: &HashMap<[u8; 32], ImageFeatures>,
+    features: &HashMap<[u8; 32], &ImageFeatures>,
     kinds_by_hash: &HashMap<[u8; 32], Kind>,
     single_copy_sizes: &HashMap<[u8; 32], u64>,
 ) -> HashMap<[u8; 32], ContentMeta> {
@@ -619,7 +653,7 @@ pub fn collect_content_meta(
             g.hash,
             ContentMeta {
                 kind,
-                features: features.get(&g.hash).cloned(),
+                features: features.get(&g.hash).map(|f| (*f).clone()),
                 copies: g.copies.clone(),
             },
         );
@@ -648,7 +682,7 @@ pub fn collect_content_meta(
             *hash,
             ContentMeta {
                 kind,
-                features: features.get(hash).cloned(),
+                features: features.get(hash).map(|f| (*f).clone()),
                 copies: vec![copy],
             },
         );
@@ -656,14 +690,11 @@ pub fn collect_content_meta(
     out
 }
 
-/// Ensures `path` helper stays unused-free if callers only pass `PathBuf`.
-#[allow(dead_code)]
-fn _path_check(_p: &Path, _pb: &PathBuf) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::path::PathBuf;
 
     fn meta(path: &str, size: u64, kind: Kind, w: u32, h: u32) -> ContentMeta {
         ContentMeta {
@@ -758,6 +789,25 @@ mod tests {
             && y.hash_b == [4; 32]));
     }
 
+    #[test]
+    fn yellow_verdict_between_members_of_same_green_group_is_suppressed() {
+        let mut contents = HashMap::new();
+        contents.insert([1; 32], meta(r"F:\a.png", 5_000, Kind::Png, 2000, 2000));
+        contents.insert([2; 32], meta(r"F:\b.jpg", 2_000, Kind::Jpeg, 2000, 2000));
+        contents.insert([3; 32], meta(r"F:\c.webp", 1_500, Kind::WebP, 2000, 2000));
+        // A is green with B and C -> {A, B, C} all land in GreenGroup #1.
+        // Direct (B, C) pair drifted slightly to Yellow: must NOT also create a YellowAlert.
+        let verdicts = vec![
+            verdict(1, 2, r"F:\a.png", r"F:\b.jpg", PairClass::Reencoded),
+            verdict(1, 3, r"F:\a.png", r"F:\c.webp", PairClass::Reencoded),
+            verdict(2, 3, r"F:\b.jpg", r"F:\c.webp", PairClass::Edited),
+        ];
+        let res = build_groups(&contents, &[], &verdicts);
+        assert_eq!(res.green_groups.len(), 1);
+        assert_eq!(res.green_groups[0].members.len(), 3);
+        assert!(res.yellow_alerts.is_empty());
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -816,16 +866,24 @@ mod tests {
             prop_assert_eq!(&out1.yellow_alerts, &out2.yellow_alerts);
 
             // Every content hash appears in at most one GreenGroup; every Reencoded member has a
-            // direct green edge to the group's anchor (zero transitive chaining).
-            let mut seen_in_green: HashSet<[u8; 32]> = HashSet::new();
+            // direct green edge to the group's anchor (zero transitive chaining); no YellowAlert
+            // connects two members already inside the same GreenGroup.
+            let mut hash_to_gid: HashMap<[u8; 32], u64> = HashMap::new();
             for g in &out1.green_groups {
                 prop_assert!(g.physical_copies() >= 2);
                 let anchor = g.members[0].content_hash[0];
                 for m in &g.members {
-                    prop_assert!(seen_in_green.insert(m.content_hash));
+                    prop_assert!(hash_to_gid.insert(m.content_hash, g.id).is_none());
                     if m.relation == GreenRelation::Reencoded {
                         prop_assert!(direct_green.contains(&(anchor, m.content_hash[0])));
                     }
+                }
+            }
+            for y in &out1.yellow_alerts {
+                if let (Some(&ga), Some(&gb)) =
+                    (hash_to_gid.get(&y.hash_a), hash_to_gid.get(&y.hash_b))
+                {
+                    prop_assert_ne!(ga, gb, "intra-group yellow alert emitted");
                 }
             }
         }

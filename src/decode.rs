@@ -128,6 +128,53 @@ pub fn decode_image(kind: Kind, data: &[u8]) -> Result<DecodedImage, DecodeSkip>
     })
 }
 
+/// Decodes analysis thumbnail(s) for Stage 4 candidate verification, avoiding JPEG DCT
+/// downscaling whenever the image fits within [`MAX_FULL_DECODE_PIXELS`] (64 MP) so JPEG
+/// thumbnails use the exact same full-resolution Lanczos3 filter as PNG/BMP/WebP.
+///
+/// When `want_native_hash` is true, also returns the native premultiplied RGBA `pixel_hash` in
+/// the same decode pass (avoiding a second decode for scaled JPEGs).
+///
+/// # Errors
+/// Returns [`DecodeSkip`] when the format is unsupported, exceeds pixel limits, lacks a codec,
+/// or fails to decode.
+pub fn decode_for_verify(
+    kind: Kind,
+    data: &[u8],
+    want_native_hash: bool,
+) -> Result<(Vec<RgbaImage>, Option<[u8; 32]>), DecodeSkip> {
+    let hdr = header::parse(kind, data);
+    if hdr.width > 0 && hdr.height > 0 && hdr.pixels() > MAX_PIXELS {
+        return Err(DecodeSkip::too_large(hdr.width, hdr.height, MAX_PIXELS));
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if kind == Kind::Jpeg {
+            let d = decode_jpeg_with_opts(data, hdr.clone(), false, false, want_native_hash)?;
+            let mut ph = d.features.pixel_hash;
+            if want_native_hash && ph.is_none() {
+                ph = native_jpeg_pixel_hash(data, &hdr).ok();
+            }
+            Ok((d.thumbs, ph))
+        } else {
+            let d = decode_inner(kind, data, hdr)?;
+            let ph = if want_native_hash {
+                d.features.pixel_hash
+            } else {
+                None
+            };
+            Ok((d.thumbs, ph))
+        }
+    }))
+    .unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "decoder panicked".to_owned());
+        Err(DecodeSkip::corrupt(msg))
+    })
+}
+
 /// Computes the native-resolution premultiplied RGBA `pixel_hash` on demand (used by Stage 4
 /// when two images match on dimensions and thumbnail hash but were decoded scaled, e.g. large
 /// JPEGs).
@@ -169,14 +216,34 @@ fn decode_inner(kind: Kind, data: &[u8], hdr: ParsedHeader) -> Result<DecodedIma
 }
 
 fn finish_single_frame(
-    mut native_or_scaled: RgbaImage,
+    native_or_scaled: RgbaImage,
     native_w: u32,
     native_h: u32,
     is_native: bool,
     hdr: &ParsedHeader,
     alpha_used: bool,
 ) -> Result<DecodedImage, DecodeSkip> {
-    let pixel_hash = if is_native {
+    finish_single_frame_with_opts(
+        native_or_scaled,
+        native_w,
+        native_h,
+        hdr,
+        alpha_used,
+        true,
+        is_native,
+    )
+}
+
+fn finish_single_frame_with_opts(
+    mut native_or_scaled: RgbaImage,
+    native_w: u32,
+    native_h: u32,
+    hdr: &ParsedHeader,
+    alpha_used: bool,
+    compute_hashes: bool,
+    compute_pixel_hash: bool,
+) -> Result<DecodedImage, DecodeSkip> {
+    let pixel_hash = if compute_pixel_hash {
         let mut h = PixelHasher::new();
         h.begin_frame(native_or_scaled.width, native_or_scaled.height);
         h.update_rgba(&native_or_scaled.rgba);
@@ -202,7 +269,11 @@ fn finish_single_frame(
     // Convert non-sRGB thumbnails to sRGB for consistent perceptual hashing & visual comparison.
     convert_thumb_to_srgb(&mut thumb.rgba, hdr);
 
-    let (phash8, dhash8) = phash::compute_hashes(&thumb.rgba, thumb.width, thumb.height);
+    let (phash8, dhash8) = if compute_hashes {
+        phash::compute_hashes(&thumb.rgba, thumb.width, thumb.height)
+    } else {
+        ([[0; 4]; 8], [[0; 4]; 8])
+    };
     let features = ImageFeatures {
         width: native_w,
         height: native_h,
@@ -225,7 +296,17 @@ fn finish_single_frame(
 
 // ---- JPEG (mozjpeg / libjpeg-turbo with DCT scaling) ---------------------------------------
 
-fn decode_jpeg(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+fn decode_jpeg(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+    decode_jpeg_with_opts(data, hdr, true, true, true)
+}
+
+fn decode_jpeg_with_opts(
+    data: &[u8],
+    mut hdr: ParsedHeader,
+    allow_dct_scale: bool,
+    compute_hashes: bool,
+    want_pixel_hash: bool,
+) -> Result<DecodedImage, DecodeSkip> {
     let mut d =
         mozjpeg::Decompress::new_mem(data).map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
     let (w, h) = d.size();
@@ -241,17 +322,19 @@ fn decode_jpeg(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, Decod
         return Err(DecodeSkip::too_large(w, h, MAX_PIXELS));
     }
 
-    let (tw, th) = fit_max_side(w, h, THUMB_MAX_SIDE);
     let mut scale_num = 8u8;
-    for n in [1u8, 2, 4] {
-        let sw = (u64::from(w) * u64::from(n)) / 8;
-        let sh = (u64::from(h) * u64::from(n)) / 8;
-        if sw >= u64::from(tw) && sh >= u64::from(th) {
-            scale_num = n;
-            break;
+    if allow_dct_scale {
+        let (tw, th) = fit_max_side(w, h, THUMB_MAX_SIDE);
+        for n in [1u8, 2, 4] {
+            let sw = (u64::from(w) * u64::from(n)) / 8;
+            let sh = (u64::from(h) * u64::from(n)) / 8;
+            if sw >= u64::from(tw) && sh >= u64::from(th) {
+                scale_num = n;
+                break;
+            }
         }
     }
-    // Guarantee scaled buffer fits comfortably inside MAX_FULL_DECODE_PIXELS.
+    // Guarantee decoded buffer fits comfortably inside MAX_FULL_DECODE_PIXELS (64 MP).
     while scale_num > 1 {
         let sw = (u64::from(w) * u64::from(scale_num)).div_ceil(8);
         let sh = (u64::from(h) * u64::from(scale_num)).div_ceil(8);
@@ -313,7 +396,15 @@ fn decode_jpeg(data: &[u8], mut hdr: ParsedHeader) -> Result<DecodedImage, Decod
     if is_cmyk {
         hdr.icc_profile = None;
     }
-    finish_single_frame(img, native_w, native_h, is_native, &hdr, false)
+    finish_single_frame_with_opts(
+        img,
+        native_w,
+        native_h,
+        &hdr,
+        false,
+        compute_hashes,
+        is_native && want_pixel_hash,
+    )
 }
 
 fn native_jpeg_pixel_hash(data: &[u8], hdr: &ParsedHeader) -> Result<[u8; 32], DecodeSkip> {
@@ -1374,5 +1465,11 @@ mod tests {
         let ph = native_pixel_hash(Kind::Jpeg, &jpg).unwrap();
         // Calling native_pixel_hash again is deterministic.
         assert_eq!(ph, native_pixel_hash(Kind::Jpeg, &jpg).unwrap());
+
+        // `decode_for_verify` decodes JPEG at full 8/8 scale and returns both the thumbnail and
+        // matching native pixel hash in a single pass.
+        let (v_thumbs, v_ph) = decode_for_verify(Kind::Jpeg, &jpg, true).unwrap();
+        assert_eq!(v_thumbs.len(), 1);
+        assert_eq!(v_ph, Some(ph));
     }
 }

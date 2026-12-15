@@ -82,11 +82,12 @@ pub const DEFAULT_THUMB_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// Controls when FFT/NCC crop registration runs during verification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CropMode {
-    /// Never run crop registration (fastest; crops still land in `Yellow` via SSCD/pHash8).
+    /// Never run crop registration during batch scan (default per Spike d conclusion 8:
+    /// crops still land in `Yellow` via SSCD/pHash8; Stage 5 UI runs `register_crop` lazily).
+    #[default]
     Off,
     /// Run crop registration on non-green, non-tiny pairs whose aspect ratios differ or whose
     /// same-frame error is large, when SSCD/pHash8 indicates visual relatedness.
-    #[default]
     Auto,
     /// Run crop registration on every non-green, non-tiny pair (matches Spike d evaluation).
     Always,
@@ -348,10 +349,11 @@ pub fn choose_orientation(a: &ImageFeatures, b: &ImageFeatures) -> (u8, u32, u32
 #[must_use]
 pub fn orient_rgba(img: &RgbaImage, orient: u8) -> RgbaImage {
     let o = orient & 7;
-    if o == 0 || img.width == 0 || img.height == 0 {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if o == 0 || w == 0 || h == 0 || img.rgba.len() < expected {
         return img.clone();
     }
-    let (w, h) = (img.width as usize, img.height as usize);
     let (ow, oh) = if o % 2 == 1 { (h, w) } else { (w, h) };
     let mut out = vec![0u8; ow * oh * 4];
     for r in 0..oh {
@@ -449,7 +451,8 @@ pub fn box_resize_rgba(img: &RgbaImage, dst_w: u32, dst_h: u32, alpha: bool) -> 
     let sh = img.height as usize;
     let dw = dst_w.max(1) as usize;
     let dh = dst_h.max(1) as usize;
-    if sw == 0 || sh == 0 || (sw == dw && sh == dh) {
+    let expected = sw.saturating_mul(sh).saturating_mul(4);
+    if sw == 0 || sh == 0 || (sw == dw && sh == dh) || img.rgba.len() < expected {
         return img.clone();
     }
     let horiz = box_weights(sw, dw);
@@ -574,30 +577,34 @@ fn lab_layers(img: &RgbaImage, alpha: bool) -> Vec<Vec<[f32; 3]>> {
     let n = (img.width as usize).saturating_mul(img.height as usize);
     let lut = srgb_lut();
     if !alpha {
-        let mut layer = Vec::with_capacity(n);
-        for px in img.rgba.as_chunks::<4>().0.iter().take(n) {
-            layer.push(linear_rgb_to_oklab(
+        let mut layer = vec![[0.0f32; 3]; n];
+        for (dst, px) in layer.iter_mut().zip(img.rgba.as_chunks::<4>().0) {
+            *dst = linear_rgb_to_oklab(
                 lut[px[0] as usize],
                 lut[px[1] as usize],
                 lut[px[2] as usize],
-            ));
+            );
         }
         return vec![layer];
     }
-    let mut on_black = Vec::with_capacity(n);
-    let mut on_white = Vec::with_capacity(n);
-    for px in img.rgba.as_chunks::<4>().0.iter().take(n) {
+    let mut on_black = vec![[0.0f32; 3]; n];
+    let mut on_white = vec![[1.0f32, 0.0, 0.0]; n];
+    for ((dst_b, dst_w), px) in on_black
+        .iter_mut()
+        .zip(&mut on_white)
+        .zip(img.rgba.as_chunks::<4>().0)
+    {
         if px[3] == 255 {
             let lab = linear_rgb_to_oklab(
                 lut[px[0] as usize],
                 lut[px[1] as usize],
                 lut[px[2] as usize],
             );
-            on_black.push(lab);
-            on_white.push(lab);
+            *dst_b = lab;
+            *dst_w = lab;
         } else if px[3] == 0 {
-            on_black.push([0.0, 0.0, 0.0]);
-            on_white.push([1.0, 0.0, 0.0]);
+            *dst_b = [0.0, 0.0, 0.0];
+            *dst_w = [1.0, 0.0, 0.0];
         } else {
             let a = f32::from(px[3]) / 255.0;
             let inv_255 = 1.0 / 255.0;
@@ -607,13 +614,13 @@ fn lab_layers(img: &RgbaImage, alpha: bool) -> Vec<Vec<[f32; 3]>> {
             let rb = srgb_to_linear_f32(r * a);
             let gb = srgb_to_linear_f32(g * a);
             let bb = srgb_to_linear_f32(b * a);
-            on_black.push(linear_rgb_to_oklab(rb, gb, bb));
+            *dst_b = linear_rgb_to_oklab(rb, gb, bb);
 
             let bg = 1.0 - a;
             let rw = srgb_to_linear_f32(r * a + bg);
             let gw = srgb_to_linear_f32(g * a + bg);
             let bw = srgb_to_linear_f32(b * a + bg);
-            on_white.push(linear_rgb_to_oklab(rw, gw, bw));
+            *dst_w = linear_rgb_to_oklab(rw, gw, bw);
         }
     }
     vec![on_black, on_white]
@@ -1301,14 +1308,18 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
         None
     };
 
-    let crop_confirmed =
-        crop.is_some_and(|c| c.ncc >= opts.crop_ncc_min && c.cell_err <= opts.crop_cell_err_max);
+    // A true crop must cover strictly less than the full frame (< 96% area) so full-frame
+    // re-encodes or color edits are not mislabeled as crops.
+    let crop_confirmed = crop.is_some_and(|c| {
+        c.ncc >= opts.crop_ncc_min && c.cell_err <= opts.crop_cell_err_max && c.cover < 0.96
+    });
     let rot_confirmed = orient != 0
         && frame_metrics.is_some_and(|m| m.cell_err <= opts.yellow_rotated_cell_err_max);
-    let sim_yellow = match input.sscd_cosine {
-        Some(cos) => cos >= opts.yellow_sscd_min,
-        None => phash_best8 <= opts.yellow_phash8_max,
-    };
+    let sim_yellow = is_same_px
+        || match input.sscd_cosine {
+            Some(cos) => cos >= opts.yellow_sscd_min,
+            None => phash_best8 <= opts.yellow_phash8_max,
+        };
 
     if crop_confirmed {
         if let Some(c) = crop {
@@ -1557,13 +1568,9 @@ pub fn verify_candidates<F: FsView + Opener>(
         }
     }
 
-    // Sort thumbnail-requiring pairs by `(hash_a, hash_b)` for maximum thumbnail reuse across batches.
-    thumb_indices.sort_by(|&x, &y| {
-        candidates[x]
-            .hash_a
-            .cmp(&candidates[y].hash_a)
-            .then_with(|| candidates[x].hash_b.cmp(&candidates[y].hash_b))
-    });
+    // Order thumbnail-requiring pairs by connected component so clusters of related images land in
+    // the same memory-bounded batch (drastically reducing redundant thumbnail decodes across batches).
+    cluster_pairs_by_component(&mut thumb_indices, candidates);
 
     // 2. Partition `thumb_indices` into memory-bounded batches whose unique thumbnails fit inside
     //    `opts.thumb_budget_bytes`.
@@ -1667,13 +1674,13 @@ pub fn verify_candidates<F: FsView + Opener>(
                             drop(job.bytes);
                             break;
                         }
-                        let thumbs = decode::decode_image(job.kind, &job.bytes)
-                            .ok()
-                            .map(|d| d.thumbs);
-                        let native = if job.want_native {
-                            decode::native_pixel_hash(job.kind, &job.bytes).ok()
-                        } else {
-                            None
+                        let (thumbs, native) = match decode::decode_for_verify(
+                            job.kind,
+                            &job.bytes,
+                            job.want_native,
+                        ) {
+                            Ok((t, nh)) => (Some(t), nh),
+                            Err(_) => (None, None),
                         };
                         drop(job.bytes);
                         if otx.send((job.hash, thumbs, native)).is_err() {
@@ -1806,6 +1813,49 @@ pub fn verify_candidates<F: FsView + Opener>(
     outcome.verdicts = all_verdicts;
     outcome.stats.elapsed = t0.elapsed();
     outcome
+}
+
+/// Groups candidate indices by connected components of their `(hash_a, hash_b)` graph so pairs
+/// sharing images pack into the same thumbnail batch. Deterministic regardless of input order.
+fn cluster_pairs_by_component(thumb_indices: &mut [usize], candidates: &[CandidatePair]) {
+    if thumb_indices.len() < 2 {
+        return;
+    }
+    let mut nodes: Vec<[u8; 32]> = Vec::with_capacity(thumb_indices.len() * 2);
+    for &ci in thumb_indices.iter() {
+        nodes.push(candidates[ci].hash_a);
+        nodes.push(candidates[ci].hash_b);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    let idx_of: HashMap<[u8; 32], usize> = nodes.iter().enumerate().map(|(i, &h)| (h, i)).collect();
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            let p = parent[x];
+            parent[x] = parent[p];
+            x = p;
+        }
+        x
+    };
+    for &ci in thumb_indices.iter() {
+        let ra = find(&mut parent, idx_of[&candidates[ci].hash_a]);
+        let rb = find(&mut parent, idx_of[&candidates[ci].hash_b]);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    }
+    let mut comp_size: Vec<usize> = vec![0; nodes.len()];
+    for i in 0..nodes.len() {
+        let r = find(&mut parent, i);
+        comp_size[r] += 1;
+    }
+    thumb_indices.sort_by_cached_key(|&ci| {
+        let c = &candidates[ci];
+        let r = find(&mut parent, idx_of[&c.hash_a]);
+        (std::cmp::Reverse(comp_size[r]), r, c.hash_a, c.hash_b)
+    });
 }
 
 #[cfg(test)]

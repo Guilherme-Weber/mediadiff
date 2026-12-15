@@ -42,7 +42,7 @@ Options:
   --exact-only           Skip Stage 2 decoding and Stage 3/4 (exact duplicates only)
   --no-embed             Skip Stage 3/4 (Stage 1 + 2 only)
   --no-verify            Skip Stage 4 layered verification and grouping (Stage 1–3 only)
-  --crop-mode <off|auto|always> FFT/NCC crop registration mode (default: auto)
+  --crop-mode <off|auto|always> FFT/NCC crop registration mode (default: off)
   --thumb-cache-mib <n>  Thumbnail RAM budget during verification, in MiB (default 512)
   --model <file>         Path to sscd_disc_mixup.onnx (auto-discovered if omitted)
   --ep <auto|dml|cuda|cpu>      Execution provider for SSCD embeddings (default: auto)
@@ -103,7 +103,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         exact_only: false,
         no_embed: false,
         no_verify: false,
-        crop_mode: CropMode::Auto,
+        crop_mode: CropMode::Off,
         thumb_cache_mib: 512,
         model: None,
         ep: EpPreference::Auto,
