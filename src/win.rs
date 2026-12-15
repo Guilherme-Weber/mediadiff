@@ -24,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdExtdDirectoryInfo,
     FileIdExtdDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandleEx,
 };
+use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 
 use crate::scan::{ATTR_DIRECTORY, EntryInfo, EntryKind, FileKey, is_link};
 
@@ -191,6 +192,20 @@ pub fn parse_extd_dir_info(buf: &[u8], dir: &Path, volume: u64, out: &mut Vec<En
             return;
         };
         at = n;
+    }
+}
+
+/// Detaches the console window when `mediadiff.exe` is the sole process attached to it (i.e.
+/// double-clicked from Windows Explorer rather than launched from an interactive shell).
+pub fn detach_owned_console() {
+    let mut pids = [0u32; 2];
+    // SAFETY: `pids` is a writable stack buffer of length 2 matching the `dwProcessCount` argument.
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
+    if count == 1 {
+        // SAFETY: safe Win32 call detaching this process from its auto-created console window.
+        unsafe {
+            FreeConsole();
+        }
     }
 }
 

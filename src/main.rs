@@ -32,11 +32,12 @@ use mediadiff::verify::{CropMode, VerifyOptions};
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-mediadiff: finds duplicate images (Stage 5: scan + Slint UI + safe actions & Undo)
+mediadiff: precision-first duplicate image finder (CLI + desktop UI)
 
 Usage:
-  mediadiff scan <folder>... [options]
+  mediadiff                                  Launch the desktop review UI
   mediadiff ui [--session <file>] [--cache <file>] [--model <file>] [--lang pt-BR|en]
+  mediadiff scan <folder>... [options]
   mediadiff undo <manifest.json> [--session <file>]
 
 Scan options:
@@ -196,7 +197,24 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         }
     }
     match command.as_deref() {
-        None => Ok(Command::Help),
+        None => {
+            if !a.exclude.is_empty()
+                || a.json.is_some()
+                || a.csv.is_some()
+                || a.exact_only
+                || a.no_embed
+                || a.no_verify
+                || a.allow_drive_root
+            {
+                return Err("scan options require the `scan <folder>...` command".into());
+            }
+            Ok(Command::Ui(UiArgs {
+                session: a.session,
+                cache: a.cache,
+                model: a.model,
+                lang,
+            }))
+        }
         Some("ui") => Ok(Command::Ui(UiArgs {
             session: a.session,
             cache: a.cache,
@@ -264,6 +282,8 @@ fn main() -> ExitCode {
 }
 
 fn run_ui_cmd(args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    mediadiff::win::detach_owned_console();
     let cache_path = std::path::absolute(match &args.cache {
         Some(p) => p.clone(),
         None => default_cache()?,
