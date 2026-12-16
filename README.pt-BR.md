@@ -3,8 +3,9 @@
   <p><strong>Localizador de imagens duplicadas focado em precisão para Windows: busca de candidatos na GPU, verificação em camadas no espaço Oklab, grupos sem encadeamento e ações reversíveis que nunca apagam arquivos em definitivo.</strong></p>
 
   <p>
-    <a href="CHANGELOG.pt-BR.md"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Versão 0.1.0" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="Licença MIT" /></a>
+    <a href="https://github.com/Guilherme-Weber/mediadiff/releases"><img src="https://img.shields.io/github/v/release/Guilherme-Weber/mediadiff?style=flat-square" alt="Última versão" /></a>
+    <a href="https://github.com/Guilherme-Weber/mediadiff/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Guilherme-Weber/mediadiff/ci.yml?branch=main&style=flat-square&label=CI" alt="Status da CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Guilherme-Weber/mediadiff?style=flat-square" alt="Licença MIT" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/rust-1.100-orange?style=flat-square" alt="Rust 1.100" />
   </p>
@@ -49,7 +50,7 @@ As medições abaixo vêm de um corpus rotulado de 9.315 pares (8.719 imagens, 7
 
 ## Instalação
 
-1. Baixe `mediadiff-<versao>-x86_64-pc-windows-msvc.zip` nas Releases do GitHub e extraia em uma pasta local.
+1. Baixe `mediadiff-<versao>-x86_64-pc-windows-msvc.zip` em [GitHub Releases](https://github.com/Guilherme-Weber/mediadiff/releases) e extraia em uma pasta local.
 2. Dê duplo clique em `mediadiff.exe` para abrir a interface desktop, ou execute pelo PowerShell para varreduras via CLI.
 3. Modelo opcional de GPU: coloque `sscd_disc_mixup.onnx` na pasta `models\` ao lado do `mediadiff.exe` (ou em `%LOCALAPPDATA%\mediadiff\models\`). Sem o modelo, o `mediadiff` continua funcionando com bytes exatos, mesmos pixels nativos e candidatos `pHash`/`dHash` nas 8 orientações.
 

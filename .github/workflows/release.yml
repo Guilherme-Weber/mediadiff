@@ -1,5 +1,9 @@
 name: release
 
+# Push of a v<version> tag (matching Cargo.toml): runs ci.yml, builds a clean Windows x64
+# portable archive (no rust-cache) with scripts/package-release.ps1, issues a build provenance
+# attestation, and creates a draft release through the protected `release` environment.
+# Started by hand (workflow_dispatch): builds and uploads the archive as a workflow artifact.
 on:
   push:
     tags: ['v*']
@@ -9,23 +13,34 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  check:
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
   build:
-    needs: verify
+    needs: check
     runs-on: windows-2025
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check tag against Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:TAG_NAME) { throw "tag $($env:TAG_NAME) differs from Cargo.toml ($v)" }
       - name: Toolchain
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af35729047b0fab8f12e0 # v2.9.3
+      # Clean build (no rust-cache) so published binaries inherit no artifacts from earlier runs.
       - name: Build and package portable Windows x64 archive
         shell: pwsh
         run: .\scripts\package-release.ps1 -OutDir dist
@@ -36,15 +51,41 @@ jobs:
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "mediadiff --version failed" }
       - name: Attest build provenance
+        if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
           subject-path: dist/*.zip
-      - name: Upload release artifacts
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          draft: true
-          generate_release_notes: true
-          files: |
+          name: mediadiff-dist
+          path: |
             dist/*.zip
             dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mediadiff-dist
+          path: dist
+      - name: Verify checksum and create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          zip="dist/mediadiff-${TAG#v}-x86_64-pc-windows-msvc.zip"
+          test -f "$zip"
+          test -f dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$TAG" --repo "$REPO" --draft --verify-tag \
+            --title "mediadiff ${TAG#v}" --generate-notes \
+            "$zip" dist/SHA256SUMS.txt
