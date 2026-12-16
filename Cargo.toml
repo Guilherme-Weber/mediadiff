@@ -26,7 +26,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 imagesize = { version = "0.15.0", optional = true }
 lexopt = "0.3.2"
 matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true }
-moxcms = "0.8.1"
+moxcms = "0.9.2"
 mozjpeg = "0.10.13"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"] }
 png = "0.18.1"
