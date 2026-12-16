@@ -5,6 +5,13 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [0.1.1] - 2026-12-15
+
+### Alterado
+
+- **Dependências atualizadas respeitando o cooldown de 7 dias.** Atualizadas `windows-sys` (`0.61.2` para `0.101.0`, alinhada ao `windows 0.101.0`), `moxcms` (`0.8.1` para `0.9.2`), `serde` (`1.0.228` para `1.0.230`) e crates transitivas (`getrandom 0.4.4`, `r-efi 7.2.0`, `schannel 0.1.31`, `unicode-segmentation 1.14.0`).
+- **CI e pipeline de release aprimorados.** Atualizada `actions/attest-build-provenance` para `v4.2.2`, atualizado `cargo-llvm-cov` na CI para `0.9.4` (com SHA-256 verificado) e restringido o gatilho `push` da CI à branch `main` para evitar execuções duplicadas em PRs.
+
 ## [0.1.0] - 2026-12-15
 
 ### Adicionado
