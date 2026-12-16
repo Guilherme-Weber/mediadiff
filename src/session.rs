@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::actions::{ActionKind, BatchManifest, ExecutionOutcome};
+use crate::actions::{self, ActionKind, BatchManifest, EntryStatus, ExecutionOutcome};
 use crate::engine::ScanReport;
 use crate::exact::Copy;
 use crate::features::GreenAttrs;
@@ -20,7 +20,10 @@ use crate::format::Kind;
 use crate::groups::{
     GreenGroup, GreenGroupKind, GreenMember, GreenRelation, YellowAlert, format_quality_tier,
 };
+use crate::header::ColorProfile;
 use crate::paths::{is_within, path_key};
+use crate::report::{hex, parse_hex};
+use crate::scan::FileKey;
 use crate::verify::{CropMatch, FrameMetrics};
 
 /// SQLite `PRAGMA application_id` for mediadiff review sessions (`"mdss"`).
@@ -123,10 +126,23 @@ pub struct StoredGreenMember {
     pub alpha_used: bool,
     pub high_bit_depth: bool,
     pub hdr: bool,
+    /// `None` for standard sRGB; `Some(16-char hex)` for `ColorProfile::NonSrgb([u8; 8])`.
+    #[serde(default)]
+    pub color_profile_hex: Option<String>,
     pub relation: String,
     pub copies: Vec<StoredCopy>,
     pub cell_err: Option<f32>,
     pub cell_bias: Option<f32>,
+    #[serde(default)]
+    pub frame_mean: Option<f32>,
+    #[serde(default)]
+    pub frame_p99: Option<f32>,
+    #[serde(default)]
+    pub frame_max: Option<f32>,
+    #[serde(default)]
+    pub frame_glob_bias: Option<f32>,
+    #[serde(default)]
+    pub frame_shift: Option<(i8, i8)>,
     pub sscd_cosine: Option<f32>,
 }
 
@@ -134,6 +150,10 @@ pub struct StoredGreenMember {
 pub struct StoredCopy {
     pub size: u64,
     pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub volume: Option<u64>,
+    #[serde(default)]
+    pub file_id_hex: Option<String>,
 }
 
 /// Serializable snapshot of a [`YellowAlert`] inside the SQLite session.
@@ -638,12 +658,41 @@ impl ReviewSession {
         }
         Ok(out)
     }
+
+    /// Computes the set of `path_key`s already moved or recycled across all non-undone batches
+    /// recorded in this session by reading their durable JSON manifests.
+    ///
+    /// # Errors
+    /// On SQLite or batch JSON error.
+    pub fn disposed_path_keys(&self) -> Result<HashSet<String>, SessionError> {
+        let batches = self.batches()?;
+        Ok(disposed_keys_from_batches(&batches))
+    }
+}
+
+/// Hydrates `path_key`s already moved or recycled across all non-undone batches.
+#[must_use]
+pub fn disposed_keys_from_batches(batches: &[SessionBatch]) -> HashSet<String> {
+    let mut disposed = HashSet::new();
+    for b in batches.iter().filter(|b| !b.undone) {
+        if let Some(mp) = &b.manifest_path
+            && let Ok(m) = actions::read_manifest(mp)
+        {
+            for e in &m.entries {
+                if matches!(e.status, EntryStatus::Moved | EntryStatus::Recycled) {
+                    disposed.insert(path_key(&e.src));
+                }
+            }
+        }
+    }
+    disposed
 }
 
 impl StoredGreenGroup {
-    /// Reconstructs a full [`GreenGroup`] from a persisted session row so all Stage 5 planners
-    /// (`auto_select`, `folder_pair_summaries`, `preview_folder_rule`, `actions::plan_actions`)
-    /// work identically on reopened sessions without re-scanning.
+    /// Reconstructs a full [`GreenGroup`] from a persisted session row (preserving `ColorProfile`,
+    /// `FileKey`, and `FrameMetrics` when present; backwards-compatible with legacy sessions) so
+    /// all Stage 5 planners (`auto_select`, `folder_pair_summaries`, `preview_folder_rule`,
+    /// `actions::plan_actions`) work identically on reopened sessions without re-scanning.
     #[must_use]
     pub fn to_green_group(&self) -> GreenGroup {
         let kind = match self.kind.as_str() {
@@ -663,18 +712,23 @@ impl StoredGreenGroup {
                 };
                 let frame = match (m.cell_err, m.cell_bias) {
                     (Some(cell_err), Some(cell_bias)) => Some(FrameMetrics {
-                        mean: 0.0,
-                        p99: 0.0,
-                        max: 0.0,
+                        mean: m.frame_mean.unwrap_or(0.0),
+                        p99: m.frame_p99.unwrap_or(0.0),
+                        max: m.frame_max.unwrap_or(0.0),
                         cell_err,
                         cell_bias,
-                        glob_bias: 0.0,
-                        shift: (0, 0),
+                        glob_bias: m.frame_glob_bias.unwrap_or(0.0),
+                        shift: m.frame_shift.unwrap_or((0, 0)),
                     }),
                     _ => None,
                 };
+                let color_profile = m
+                    .color_profile_hex
+                    .as_deref()
+                    .and_then(parse_hex::<8>)
+                    .map_or(ColorProfile::Srgb, ColorProfile::NonSrgb);
                 GreenMember {
-                    content_hash: parse_hex_32(&m.content_hash_hex).unwrap_or([0; 32]),
+                    content_hash: parse_hex::<32>(&m.content_hash_hex).unwrap_or([0; 32]),
                     kind: kind_from_label(&m.format),
                     width: m.width,
                     height: m.height,
@@ -683,16 +737,28 @@ impl StoredGreenGroup {
                         alpha_used: m.alpha_used,
                         high_bit_depth: m.high_bit_depth,
                         hdr: m.hdr,
-                        color_profile: crate::header::ColorProfile::Srgb,
+                        color_profile,
                     },
                     relation,
                     copies: m
                         .copies
                         .iter()
-                        .map(|c| Copy {
-                            paths: c.paths.clone(),
-                            size: c.size,
-                            file_key: None,
+                        .map(|c| {
+                            let file_key = match (
+                                c.volume,
+                                c.file_id_hex.as_deref().and_then(parse_hex::<16>),
+                            ) {
+                                (Some(volume), Some(id_bytes)) => Some(FileKey {
+                                    volume,
+                                    id: u128::from_be_bytes(id_bytes),
+                                }),
+                                _ => None,
+                            };
+                            Copy {
+                                paths: c.paths.clone(),
+                                size: c.size,
+                                file_key,
+                            }
                         })
                         .collect(),
                     frame,
@@ -715,20 +781,6 @@ fn kind_from_label(s: &str) -> Kind {
         .unwrap_or(Kind::Unknown)
 }
 
-fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = s.as_bytes();
-    for i in 0..32 {
-        let hi = (bytes[i * 2] as char).to_digit(16)?;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Some(out)
-}
-
 fn stored_from_green(g: &GreenGroup) -> StoredGreenGroup {
     StoredGreenGroup {
         id: g.id,
@@ -739,28 +791,42 @@ fn stored_from_green(g: &GreenGroup) -> StoredGreenGroup {
         members: g
             .members
             .iter()
-            .map(|m| StoredGreenMember {
-                content_hash_hex: crate::report::hex(&m.content_hash),
-                format: m.kind.label().to_owned(),
-                width: m.width,
-                height: m.height,
-                lossless_tier: format_quality_tier(m.kind),
-                frames: m.attrs.frames,
-                alpha_used: m.attrs.alpha_used,
-                high_bit_depth: m.attrs.high_bit_depth,
-                hdr: m.attrs.hdr,
-                relation: m.relation.label().to_owned(),
-                copies: m
-                    .copies
-                    .iter()
-                    .map(|c| StoredCopy {
-                        size: c.size,
-                        paths: c.paths.clone(),
-                    })
-                    .collect(),
-                cell_err: m.frame.map(|f| f.cell_err),
-                cell_bias: m.frame.map(|f| f.cell_bias),
-                sscd_cosine: m.sscd_cosine,
+            .map(|m| {
+                let color_profile_hex = match m.attrs.color_profile {
+                    ColorProfile::Srgb => None,
+                    ColorProfile::NonSrgb(tag) => Some(hex(&tag)),
+                };
+                StoredGreenMember {
+                    content_hash_hex: hex(&m.content_hash),
+                    format: m.kind.label().to_owned(),
+                    width: m.width,
+                    height: m.height,
+                    lossless_tier: format_quality_tier(m.kind),
+                    frames: m.attrs.frames,
+                    alpha_used: m.attrs.alpha_used,
+                    high_bit_depth: m.attrs.high_bit_depth,
+                    hdr: m.attrs.hdr,
+                    color_profile_hex,
+                    relation: m.relation.label().to_owned(),
+                    copies: m
+                        .copies
+                        .iter()
+                        .map(|c| StoredCopy {
+                            size: c.size,
+                            paths: c.paths.clone(),
+                            volume: c.file_key.map(|k| k.volume),
+                            file_id_hex: c.file_key.map(|k| hex(&k.id.to_be_bytes())),
+                        })
+                        .collect(),
+                    cell_err: m.frame.map(|f| f.cell_err),
+                    cell_bias: m.frame.map(|f| f.cell_bias),
+                    frame_mean: m.frame.map(|f| f.mean),
+                    frame_p99: m.frame.map(|f| f.p99),
+                    frame_max: m.frame.map(|f| f.max),
+                    frame_glob_bias: m.frame.map(|f| f.glob_bias),
+                    frame_shift: m.frame.map(|f| f.shift),
+                    sscd_cosine: m.sscd_cosine,
+                }
             })
             .collect(),
     }
@@ -770,8 +836,8 @@ fn stored_from_yellow(y: &YellowAlert) -> StoredYellowAlert {
     StoredYellowAlert {
         id: y.id,
         class: y.class.label().to_owned(),
-        hash_a_hex: crate::report::hex(&y.hash_a),
-        hash_b_hex: crate::report::hex(&y.hash_b),
+        hash_a_hex: hex(&y.hash_a),
+        hash_b_hex: hex(&y.hash_b),
         rep_a: y.rep_a.to_path_buf(),
         rep_b: y.rep_b.to_path_buf(),
         orient: y.orient,
@@ -1191,5 +1257,34 @@ mod tests {
         let keep_b = preview_folder_rule(&[g], Path::new(r"F:\B"), Path::new(r"F:\A"));
         assert_eq!(keep_b.items.len(), 1);
         assert!(keep_b.downgrades.is_empty());
+    }
+
+    #[test]
+    fn stored_green_group_round_trips_color_profile_file_key_and_frame_metrics() {
+        let mut g = sample_group(
+            7,
+            (r"F:\A\p3.png", Kind::Png, 2000, 1500, 3_000_000),
+            (r"F:\B\p3.jpg", Kind::Jpeg, 2000, 1500, 400_000),
+        );
+        g.members[0].attrs.color_profile = ColorProfile::NonSrgb([1, 2, 3, 4, 5, 6, 7, 8]);
+        g.members[0].copies[0].file_key = Some(FileKey {
+            volume: 0xDEAD_BEEF,
+            id: 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10,
+        });
+        g.members[1].frame = Some(FrameMetrics {
+            mean: 0.002,
+            p99: 0.015,
+            max: 0.031,
+            cell_err: 0.009,
+            cell_bias: 0.0011,
+            glob_bias: 0.0004,
+            shift: (-1, 1),
+        });
+
+        let stored = stored_from_green(&g);
+        let json = serde_json::to_string(&stored).unwrap();
+        let back: StoredGreenGroup = serde_json::from_str(&json).unwrap();
+        let rebuilt = back.to_green_group();
+        assert_eq!(rebuilt, g);
     }
 }

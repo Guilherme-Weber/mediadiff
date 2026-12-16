@@ -11,21 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mediadiff::actions::{self, RealActionBackend};
-use mediadiff::cache::Cache;
-use mediadiff::embed::{self, DEFAULT_BATCH_SIZE, EMBED_MIN_SIDE, EpPreference};
-use mediadiff::engine::{
-    self, EngineOptions, Phase, Progress, ScanReport, SetOnDrop, Stage3Options, Stage4Options,
-};
+use mediadiff::embed::{EMBED_MIN_SIDE, EpPreference};
+use mediadiff::engine::{self, Phase, Progress, ScanJobConfig, ScanReport, SetOnDrop};
 use mediadiff::groups::GreenGroup;
 use mediadiff::gui::{self, UiOptions};
 use mediadiff::i18n::Lang;
 use mediadiff::knn::{
     DEFAULT_MAX_PHASH, DEFAULT_MIN_COSINE, DEFAULT_TOP_K, KnnEpPreference, KnnOptions,
 };
-use mediadiff::paths::{is_drive_root, is_within, same_path};
 use mediadiff::read::ReadOptions;
 use mediadiff::report;
-use mediadiff::scan::RealFs;
 use mediadiff::session::ReviewSession;
 use mediadiff::verify::{CropMode, VerifyOptions};
 
@@ -342,129 +337,25 @@ fn default_cache() -> Result<PathBuf, String> {
 }
 
 fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let mut roots = Vec::new();
-    for r in &args.roots {
-        let abs = std::path::absolute(r)?;
-        if !std::fs::metadata(&abs).is_ok_and(|m| m.is_dir()) {
-            return Err(format!("not a folder: {}", abs.display()).into());
-        }
-        if is_drive_root(&abs) && !args.allow_drive_root {
-            return Err(format!(
-                "{} is a whole drive: pass --allow-drive-root to scan it",
-                abs.display()
-            )
-            .into());
-        }
-        roots.push(abs);
-    }
-    let exclude: Vec<PathBuf> = args
-        .exclude
-        .iter()
-        .map(std::path::absolute)
-        .collect::<Result<_, _>>()?;
-    let cache_path = std::path::absolute(match &args.cache {
+    let cache_path = match &args.cache {
         Some(p) => p.clone(),
         None => default_cache()?,
-    })?;
-    // Stage 1 writes nothing inside the scanned folders: not the cache, session, or reports.
-    let mut outputs = vec![("cache", cache_path.clone())];
-    let session_path = match &args.session {
-        Some(p) => {
-            let abs = std::path::absolute(p)?;
-            outputs.push(("session", abs.clone()));
-            Some(abs)
-        }
-        None => None,
     };
-    for (what, out) in [("JSON report", &args.json), ("CSV report", &args.csv)] {
-        if let Some(out) = out {
-            let out = std::path::absolute(out)?;
-            if out.try_exists()? {
-                return Err(
-                    format!("{} already exists (reports never overwrite)", out.display()).into(),
-                );
-            }
-            let parent_ok = out.parent().is_some_and(Path::is_dir);
-            if !parent_ok {
-                return Err(
-                    format!("the folder of the {what} does not exist: {}", out.display()).into(),
-                );
-            }
-            outputs.push((what, out));
-        }
+    let mut report_outputs = Vec::new();
+    if let Some(p) = &args.json {
+        report_outputs.push(("JSON report", p.clone()));
     }
-    for (i, (what, out)) in outputs.iter().enumerate() {
-        if let Some(root) = roots.iter().find(|r| is_within(out, r)) {
-            return Err(format!(
-                "the {what} {} is inside the scanned folder {}: put it elsewhere",
-                out.display(),
-                root.display()
-            )
-            .into());
-        }
-        if outputs[..i].iter().any(|(_, o)| same_path(o, out)) {
-            return Err(format!("{} is given twice", out.display()).into());
-        }
+    if let Some(p) = &args.csv {
+        report_outputs.push(("CSV report", p.clone()));
     }
-    if let Some(dir) = cache_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut cache = Cache::open(&cache_path)?;
-
-    ctrlc::set_handler(|| {
-        if !CANCEL.swap(true, Ordering::Relaxed) {
-            eprintln!("\nCancelling: finishing the files in flight and saving the cache...");
-        }
-    })?;
-
-    let model_path = if args.exact_only || args.no_embed {
-        None
-    } else {
-        embed::discover_model(args.model.as_deref())?
-    };
-    let stage3 = if args.exact_only || args.no_embed {
-        None
-    } else {
-        if let Some(p) = &model_path {
-            eprintln!("Model: {}", p.display());
-        } else {
-            eprintln!(
-                "Model: not found (running pHash8 candidates only; pass --model <sscd_disc_mixup.onnx>)"
-            );
-        }
-        Some(Stage3Options {
-            model_path: model_path.as_deref(),
-            embed_ep: args.ep,
-            batch_size: DEFAULT_BATCH_SIZE,
-            min_side: args.embed_min_side,
-            knn: KnnOptions {
-                ep: args.knn_ep,
-                top_k: args.top_k,
-                min_cosine: args.min_cosine,
-                max_phash: args.max_phash,
-                ..KnnOptions::default()
-            },
-        })
-    };
-
-    let stage4 = if stage3.is_some() && !args.no_verify {
-        let budget = usize::try_from(args.thumb_cache_mib.max(16).saturating_mul(1024 * 1024))
-            .unwrap_or(usize::MAX);
-        Some(Stage4Options {
-            verify: VerifyOptions {
-                crop_mode: args.crop_mode,
-                thumb_budget_bytes: budget,
-                ..VerifyOptions::default()
-            },
-        })
-    } else {
-        None
-    };
-
-    let progress = Progress::default();
-    let opts = EngineOptions {
-        roots: &roots,
-        exclude: &exclude,
+    let budget = usize::try_from(args.thumb_cache_mib.max(16).saturating_mul(1024 * 1024))
+        .unwrap_or(usize::MAX);
+    let cfg = ScanJobConfig {
+        roots: args.roots.clone(),
+        exclude: args.exclude.clone(),
+        cache_path,
+        session_path: args.session.clone(),
+        report_outputs,
         read: ReadOptions {
             threads: args.threads,
             budget: args.memory_mib.saturating_mul(1024 * 1024),
@@ -472,47 +363,79 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
         },
         decode: !args.exact_only,
         decode_threads: args.decode_threads,
-        stage3,
-        stage4,
-        batch: 5000,
-        cancel: &CANCEL,
-        progress: &progress,
+        run_stage3: !args.exact_only && !args.no_embed,
+        run_stage4: !args.exact_only && !args.no_embed && !args.no_verify,
+        model_path: args.model.clone(),
+        embed_ep: args.ep,
+        embed_min_side: args.embed_min_side,
+        knn: KnnOptions {
+            ep: args.knn_ep,
+            top_k: args.top_k,
+            min_cosine: args.min_cosine,
+            max_phash: args.max_phash,
+            ..KnnOptions::default()
+        },
+        verify: VerifyOptions {
+            crop_mode: args.crop_mode,
+            thumb_budget_bytes: budget,
+            ..VerifyOptions::default()
+        },
+        allow_drive_root: args.allow_drive_root,
     };
+    // Pre-validate before registering Ctrl+C or printing banners.
+    let pre = engine::validate_scan_job(&cfg)?;
+    if cfg.run_stage3 {
+        if let Some(p) = &pre.model_path {
+            eprintln!("Model: {}", p.display());
+        } else {
+            eprintln!(
+                "Model: not found (running pHash8 candidates only; pass --model <sscd_disc_mixup.onnx>)"
+            );
+        }
+    }
+    eprintln!("Cache: {}", pre.cache_path.display());
+
+    ctrlc::set_handler(|| {
+        if !CANCEL.swap(true, Ordering::Relaxed) {
+            eprintln!("\nCancelling: finishing the files in flight and saving the cache...");
+        }
+    })?;
+
+    let progress = Progress::default();
     let start = Instant::now();
-    eprintln!("Cache: {}", cache_path.display());
     let done = AtomicBool::new(false);
-    let report = std::thread::scope(|s| {
+    let outcome = std::thread::scope(|s| {
         s.spawn(|| show_progress(&progress, &done, start));
         // Set even if the engine panics, so the progress thread ends.
         let _done = SetOnDrop(&done);
-        engine::run(&RealFs, &mut cache, &opts, |_, _| {})
+        engine::run_scan_job(&cfg, &CANCEL, &progress)
     })?;
-    if let Some(msg) = &report.embed_fallback {
+    for msg in &outcome.warnings {
         eprintln!("Warning: {msg}");
     }
-    if let Some(msg) = &report.knn_fallback {
-        eprintln!("Warning: {msg}");
-    }
-    print_summary(&report, start.elapsed(), &cache_path);
+    print_summary(
+        &outcome.report,
+        start.elapsed(),
+        &outcome.validated.cache_path,
+    );
 
-    if report.cancelled {
+    if outcome.report.cancelled {
         eprintln!("Cancelled: run the same command again to resume from the cache.");
         return Ok(ExitCode::from(130));
     }
-    if let Some(path) = &session_path {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut sess = ReviewSession::open(path)?;
-        sess.save_scan(&roots, &report)?;
+    if let Some(path) = &outcome.validated.session_path {
         println!("Review session: {}", path.display());
     }
     if let Some(path) = &args.json {
-        report::write_json(report::create_report(path)?, &report, &roots)?;
+        report::write_json(
+            report::create_report(path)?,
+            &outcome.report,
+            &outcome.validated.roots,
+        )?;
         println!("JSON report: {}", path.display());
     }
     if let Some(path) = &args.csv {
-        report::write_csv(report::create_report(path)?, &report)?;
+        report::write_csv(report::create_report(path)?, &outcome.report)?;
         println!("CSV report: {}", path.display());
     }
     Ok(ExitCode::SUCCESS)

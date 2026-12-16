@@ -1,0 +1,1489 @@
+//! UI-agnostic review workspace state machine and background workers.
+//!
+//! Owns all review state, live survivor guards (`disposed_keys`), Folder A x Folder B downgrade
+//! confirmation, action execution and undo, preview caching, and scan-job configuration behind a
+//! framework-free interface. Thin UI adapters (`src/gui.rs` for Slint 1.19, and a future GPUI
+//! adapter) only bind widgets to this module.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crossbeam_channel::Receiver;
+
+use crate::actions::{
+    self, ActionBackend, ActionKind, BatchManifest, EntryStatus, ExecutionOutcome, UndoOutcome,
+};
+use crate::comparer::{self, CompareMode, ImageLru, ZoomState};
+use crate::decode::RgbaImage;
+use crate::embed::{EMBED_MIN_SIDE, EpPreference};
+use crate::engine::{Phase, Progress, ScanJobConfig};
+use crate::groups::{self, GreenGroup};
+use crate::i18n::{self, Lang};
+use crate::knn::{KnnEpPreference, KnnOptions};
+use crate::paths::path_key;
+use crate::read::ReadOptions;
+use crate::session::{
+    self, AutoSelectRule, Decision, FolderPairSummary, FolderRulePreview, ReviewSession,
+    SessionBatch, StoredGreenGroup, StoredYellowAlert,
+};
+use crate::verify::{self, CropMatch, CropMode, VerifyOptions};
+
+/// Initial configuration for a [`ReviewWorkspace`].
+#[derive(Debug, Clone)]
+pub struct WorkspaceConfig {
+    pub cache_path: PathBuf,
+    pub model_path: Option<PathBuf>,
+    pub session_path: Option<PathBuf>,
+    pub lang: Lang,
+}
+
+/// Snapshot loaded from a SQLite [`ReviewSession`] on a background thread.
+#[derive(Debug)]
+pub struct LoadedSessionData {
+    pub path: PathBuf,
+    pub roots: Vec<PathBuf>,
+    pub stored_greens: Vec<StoredGreenGroup>,
+    pub green_groups: Vec<GreenGroup>,
+    pub yellow_alerts: Vec<StoredYellowAlert>,
+    pub decisions: HashMap<(u64, String), Decision>,
+    pub disposed_keys: HashSet<String>,
+    pub folder_pairs: Vec<FolderPairSummary>,
+    pub batches: Vec<SessionBatch>,
+}
+
+/// Request sent to the persistent background preview worker thread.
+#[derive(Debug)]
+pub struct PreviewRequest {
+    pub req_id: u64,
+    pub lang: Lang,
+    pub left_path: PathBuf,
+    pub right_path: PathBuf,
+    pub left_cached: Option<Arc<RgbaImage>>,
+    pub right_cached: Option<Arc<RgbaImage>>,
+    pub want_diff: bool,
+    pub orient: u8,
+    pub mtime_paths: Vec<PathBuf>,
+    pub prefetch: Vec<PathBuf>,
+}
+
+/// Events produced by background threads and delivered to the UI adapter.
+#[derive(Debug)]
+pub enum WorkspaceEvent {
+    PreviewReady {
+        req_id: u64,
+        left: Option<(PathBuf, Arc<RgbaImage>)>,
+        right: Option<(PathBuf, Arc<RgbaImage>)>,
+        diff: Option<((String, String, u8), Arc<RgbaImage>)>,
+        mtimes: Vec<(String, Option<u64>)>,
+    },
+    Prefetched {
+        path: PathBuf,
+        img: Arc<RgbaImage>,
+    },
+    SessionLoaded {
+        path: PathBuf,
+        result: Result<Box<LoadedSessionData>, String>,
+    },
+    ScanFinished(Result<(PathBuf, Vec<String>), String>),
+}
+
+/// Flattened physical copy entry for displaying a [`GreenGroup`]'s members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatCopySlot {
+    pub path: PathBuf,
+    pub meta: String,
+    pub relation: String,
+    pub is_reference: bool,
+    pub reason: String,
+}
+
+/// Active comparison pair metadata for either the Green Groups or Yellow Alerts tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePairInfo {
+    pub left_path: PathBuf,
+    pub right_path: PathBuf,
+    pub left_caption: String,
+    pub right_caption: String,
+    pub reason: String,
+    pub orient: u8,
+}
+
+/// UI-agnostic state machine backing the desktop review experience.
+pub struct ReviewWorkspace {
+    pub lang: Lang,
+    pub cache_path: PathBuf,
+    pub model_path: Option<PathBuf>,
+    pub session_path: Option<PathBuf>,
+    pub session: Option<ReviewSession>,
+    pub roots: Vec<PathBuf>,
+
+    pub stored_greens: Vec<StoredGreenGroup>,
+    pub green_groups: Vec<GreenGroup>,
+    pub yellow_alerts: Vec<StoredYellowAlert>,
+    pub decisions: HashMap<(u64, String), Decision>,
+    /// `path_key`s already moved or recycled in non-undone batches so survivor guards never count
+    /// already-disposed files as surviving copies, and Undo cleanly re-enables them.
+    pub disposed_keys: HashSet<String>,
+    pub folder_pairs: Vec<FolderPairSummary>,
+    pub batches: Vec<SessionBatch>,
+
+    pub selected_green: Option<usize>,
+    pub selected_yellow: Option<usize>,
+    pub selected_member: usize,
+    pub selected_folder_pair: Option<usize>,
+    pub folder_keep_a: bool,
+    pub folder_preview: Option<FolderRulePreview>,
+    pub folder_downgrade_confirmed: bool,
+
+    pub compare_mode: CompareMode,
+    pub zoom: ZoomState,
+    pub active_crop: Option<CropMatch>,
+    pub lru: ImageLru,
+    pub mtime_cache: HashMap<String, Option<u64>>,
+    pub diff_cache: Option<((String, String, u8), Arc<RgbaImage>)>,
+
+    pub scan_cancel: Option<Arc<AtomicBool>>,
+    pub loading_session: bool,
+    pub pending_scan_warnings: Vec<String>,
+}
+
+impl ReviewWorkspace {
+    #[must_use]
+    pub fn new(cfg: &WorkspaceConfig) -> Self {
+        Self {
+            lang: cfg.lang,
+            cache_path: cfg.cache_path.clone(),
+            model_path: cfg.model_path.clone(),
+            session_path: cfg.session_path.clone(),
+            session: None,
+            roots: Vec::new(),
+            stored_greens: Vec::new(),
+            green_groups: Vec::new(),
+            yellow_alerts: Vec::new(),
+            decisions: HashMap::new(),
+            disposed_keys: HashSet::new(),
+            folder_pairs: Vec::new(),
+            batches: Vec::new(),
+            selected_green: None,
+            selected_yellow: None,
+            selected_member: 1,
+            selected_folder_pair: None,
+            folder_keep_a: true,
+            folder_preview: None,
+            folder_downgrade_confirmed: false,
+            compare_mode: CompareMode::SideBySide,
+            zoom: ZoomState::default(),
+            active_crop: None,
+            lru: ImageLru::default(),
+            mtime_cache: HashMap::new(),
+            diff_cache: None,
+            scan_cancel: None,
+            loading_session: false,
+            pending_scan_warnings: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn manifests_dir(&self) -> PathBuf {
+        self.session_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.cache_path.parent())
+            .unwrap_or_else(|| Path::new("."))
+            .join("manifests")
+    }
+
+    #[must_use]
+    pub fn default_session_path(&self) -> PathBuf {
+        if let Some(p) = &self.session_path {
+            return p.clone();
+        }
+        self.cache_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("session.sqlite")
+    }
+
+    /// Builds a unified [`ScanJobConfig`] for scanning `folder` from the desktop UI, sharing the
+    /// exact same safety validation (`is_drive_root`, output isolation, fallback warnings) as CLI.
+    #[must_use]
+    pub fn build_scan_job_config(&self, folder: PathBuf) -> ScanJobConfig {
+        ScanJobConfig {
+            roots: vec![folder],
+            exclude: Vec::new(),
+            cache_path: self.cache_path.clone(),
+            session_path: Some(self.default_session_path()),
+            report_outputs: Vec::new(),
+            read: ReadOptions::default(),
+            decode: true,
+            decode_threads: 0,
+            run_stage3: true,
+            run_stage4: true,
+            model_path: self.model_path.clone(),
+            embed_ep: EpPreference::Auto,
+            embed_min_side: EMBED_MIN_SIDE,
+            knn: KnnOptions {
+                ep: KnnEpPreference::Auto,
+                ..KnnOptions::default()
+            },
+            verify: VerifyOptions {
+                crop_mode: CropMode::Off,
+                ..VerifyOptions::default()
+            },
+            allow_drive_root: false,
+        }
+    }
+
+    /// Installs a background-loaded session snapshot and opens its writable SQLite handle.
+    ///
+    /// # Errors
+    /// If opening the writable `ReviewSession` fails.
+    pub fn apply_loaded_session(&mut self, data: LoadedSessionData) -> Result<(), String> {
+        let sess = ReviewSession::open(&data.path).map_err(|e| e.to_string())?;
+        self.session = Some(sess);
+        self.apply_snapshot_fields(data);
+        Ok(())
+    }
+
+    /// Installs a session snapshot without touching disk (for headless unit tests).
+    pub fn apply_loaded_session_in_memory(&mut self, data: LoadedSessionData) {
+        self.session = ReviewSession::in_memory().ok();
+        self.apply_snapshot_fields(data);
+    }
+
+    fn apply_snapshot_fields(&mut self, data: LoadedSessionData) {
+        self.session_path = Some(data.path);
+        self.roots = data.roots;
+        self.stored_greens = data.stored_greens;
+        self.green_groups = data.green_groups;
+        self.yellow_alerts = data.yellow_alerts;
+        self.decisions = data.decisions;
+        self.disposed_keys = data.disposed_keys;
+        self.folder_pairs = data.folder_pairs;
+        self.batches = data.batches;
+        self.selected_green = (!self.green_groups.is_empty()).then_some(0);
+        self.selected_yellow = (!self.yellow_alerts.is_empty()).then_some(0);
+        self.selected_member = 1;
+        self.selected_folder_pair = (!self.folder_pairs.is_empty()).then_some(0);
+        self.folder_preview = None;
+        self.folder_downgrade_confirmed = false;
+        self.active_crop = None;
+        self.diff_cache = None;
+        self.zoom.reset();
+    }
+
+    #[must_use]
+    pub fn discard_keys(&self) -> HashSet<String> {
+        self.decisions
+            .iter()
+            .filter(|&((_, pk), &d)| d == Decision::Discard && !self.disposed_keys.contains(pk))
+            .map(|((_, pk), _)| pk.clone())
+            .collect()
+    }
+
+    /// Returns green groups pruned of copies already moved/recycled in non-undone batches so
+    /// `actions::plan_actions` never treats an already-disposed file as a surviving copy.
+    #[must_use]
+    pub fn live_green_groups(&self) -> Vec<GreenGroup> {
+        if self.disposed_keys.is_empty() {
+            return self.green_groups.clone();
+        }
+        self.green_groups
+            .iter()
+            .map(|g| {
+                let members = g
+                    .members
+                    .iter()
+                    .filter_map(|m| {
+                        let copies: Vec<_> = m
+                            .copies
+                            .iter()
+                            .filter(|c| {
+                                !c.paths
+                                    .iter()
+                                    .all(|p| self.disposed_keys.contains(&path_key(p)))
+                            })
+                            .cloned()
+                            .collect();
+                        if copies.is_empty() {
+                            None
+                        } else {
+                            let mut cloned = m.clone();
+                            cloned.copies = copies;
+                            Some(cloned)
+                        }
+                    })
+                    .collect();
+                GreenGroup {
+                    id: g.id,
+                    kind: g.kind,
+                    members,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns `(discard_file_count, discard_bytes)` across currently live green copies.
+    #[must_use]
+    pub fn pending_discard_counts(&self) -> (u64, u64) {
+        let discards = self.discard_keys();
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        for g in &self.green_groups {
+            for m in &g.members {
+                for c in &m.copies {
+                    if c.paths.iter().any(|p| discards.contains(&path_key(p))) {
+                        files += 1;
+                        bytes = bytes.saturating_add(c.size);
+                    }
+                }
+            }
+        }
+        (files, bytes)
+    }
+
+    pub fn select_green(&mut self, idx: usize) -> bool {
+        if idx >= self.green_groups.len() {
+            return false;
+        }
+        self.selected_green = Some(idx);
+        self.selected_member = 1;
+        self.active_crop = None;
+        self.zoom.reset();
+        true
+    }
+
+    pub fn select_yellow(&mut self, idx: usize) -> bool {
+        if idx >= self.yellow_alerts.len() {
+            return false;
+        }
+        self.selected_yellow = Some(idx);
+        self.active_crop = None;
+        self.zoom.reset();
+        true
+    }
+
+    pub fn step_green(&mut self, delta: isize) -> Option<usize> {
+        let len = self.green_groups.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.selected_green.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+        self.select_green(next);
+        Some(next)
+    }
+
+    pub fn step_yellow(&mut self, delta: isize) -> Option<usize> {
+        let len = self.yellow_alerts.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.selected_yellow.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+        self.select_yellow(next);
+        Some(next)
+    }
+
+    /// Sets `Keep` / `Discard` / `Undecided` on member `member_idx` of the active green group.
+    ///
+    /// Enforces both the disposed-file guard and the *"at least 1 live physical copy survives"*
+    /// invariant before persisting to SQLite.
+    ///
+    /// # Errors
+    /// Returns a localized message if the file was already disposed, if discarding it would leave
+    /// zero surviving physical copies, or on SQLite persistence failure.
+    pub fn set_member_decision(&mut self, member_idx: usize, dec: Decision) -> Result<(), String> {
+        let Some(gi) = self.selected_green else {
+            return Ok(());
+        };
+        let Some(g) = self.green_groups.get(gi) else {
+            return Ok(());
+        };
+        let flat = flatten_group_copies(g, self.lang, &self.mtime_cache);
+        let Some(target) = flat.get(member_idx) else {
+            return Ok(());
+        };
+        let gid = g.id;
+        let target_key = path_key(&target.path);
+        if self.disposed_keys.contains(&target_key) {
+            return Err(if self.lang == Lang::PtBr {
+                "Arquivo já foi movido/enviado à Lixeira em um lote anterior.".into()
+            } else {
+                "File was already moved or recycled in an earlier batch.".into()
+            });
+        }
+        if dec == Decision::Discard {
+            let would_survive = flat.iter().enumerate().any(|(idx, slot)| {
+                if idx == member_idx {
+                    false
+                } else {
+                    let sk = path_key(&slot.path);
+                    if self.disposed_keys.contains(&sk) {
+                        return false;
+                    }
+                    let cur = self
+                        .decisions
+                        .get(&(gid, sk))
+                        .copied()
+                        .unwrap_or(Decision::Undecided);
+                    cur != Decision::Discard
+                }
+            });
+            if !would_survive {
+                return Err(if self.lang == Lang::PtBr {
+                    "Bloqueado: ao menos 1 cópia física deve sobreviver no grupo.".into()
+                } else {
+                    "Blocked: at least 1 physical copy must survive in the group.".into()
+                });
+            }
+        }
+        let path = target.path.clone();
+        if let Some(sess) = &mut self.session {
+            sess.set_decision(gid, &path, dec)
+                .map_err(|e| e.to_string())?;
+        }
+        if dec == Decision::Undecided {
+            self.decisions.remove(&(gid, target_key));
+        } else {
+            self.decisions.insert((gid, target_key), dec);
+        }
+        Ok(())
+    }
+
+    pub fn toggle_active_green_reviewed(&mut self) -> bool {
+        if let Some(gi) = self.selected_green
+            && let Some(sg) = self.stored_greens.get_mut(gi)
+        {
+            sg.reviewed = !sg.reviewed;
+            let (gid, rev) = (sg.id, sg.reviewed);
+            if let Some(sess) = &mut self.session {
+                let _ = sess.set_group_reviewed(gid, rev);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_active_yellow_reviewed(&mut self) -> bool {
+        if let Some(ai) = self.selected_yellow
+            && let Some(al) = self.yellow_alerts.get_mut(ai)
+        {
+            al.reviewed = !al.reviewed;
+            let (aid, rev) = (al.id, al.reviewed);
+            if let Some(sess) = &mut self.session {
+                let _ = sess.set_alert_reviewed(aid, rev);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Marks the highest-quality live copy as `Keep` and remaining live copies as `Discard`
+    /// across all green groups.
+    pub fn auto_select_best(&mut self) -> usize {
+        let live = self.live_green_groups();
+        let rows = session::auto_select(&live, &AutoSelectRule::KeepBestQuality);
+        if let Some(sess) = &mut self.session {
+            let _ = sess.set_decisions_batch(&rows);
+        }
+        let mut discarded = 0usize;
+        for (gid, path, dec) in rows {
+            if dec == Decision::Discard {
+                discarded += 1;
+            }
+            self.decisions.insert((gid, path_key(&path)), dec);
+        }
+        discarded
+    }
+
+    pub fn select_folder_pair(&mut self, idx: usize) -> bool {
+        if idx >= self.folder_pairs.len() {
+            return false;
+        }
+        self.selected_folder_pair = Some(idx);
+        self.folder_downgrade_confirmed = false;
+        self.recompute_folder_preview();
+        true
+    }
+
+    pub fn set_folder_keep_a(&mut self, keep_a: bool) {
+        self.folder_keep_a = keep_a;
+        self.folder_downgrade_confirmed = false;
+        self.recompute_folder_preview();
+    }
+
+    pub fn recompute_folder_preview(&mut self) -> Option<&FolderRulePreview> {
+        let idx = self.selected_folder_pair?;
+        let fp = self.folder_pairs.get(idx)?.clone();
+        let (keep, disc) = if self.folder_keep_a {
+            (&fp.folder_a, &fp.folder_b)
+        } else {
+            (&fp.folder_b, &fp.folder_a)
+        };
+        let live = self.live_green_groups();
+        let prev = session::preview_folder_rule(&live, keep, disc);
+        self.folder_preview = Some(prev);
+        self.folder_preview.as_ref()
+    }
+
+    pub fn confirm_folder_downgrade(&mut self) {
+        self.folder_downgrade_confirmed = true;
+    }
+
+    /// Applies the active Folder A x Folder B rule into review decisions.
+    ///
+    /// # Errors
+    /// Returns an error if no preview is active or if quality downgrades were not confirmed.
+    pub fn apply_folder_rule(&mut self) -> Result<usize, String> {
+        let Some(prev) = self.folder_preview.clone() else {
+            return Err("No folder rule preview active.".into());
+        };
+        if !prev.downgrades.is_empty() && !self.folder_downgrade_confirmed {
+            return Err(if self.lang == Lang::PtBr {
+                "Confirme o rebaixamento de qualidade antes de aplicar.".into()
+            } else {
+                "Confirm quality downgrade before applying.".into()
+            });
+        }
+        let mut batch = Vec::new();
+        for item in &prev.items {
+            batch.push((item.group_id, item.kept_path.clone(), Decision::Keep));
+            for dp in &item.discard_paths {
+                batch.push((item.group_id, dp.clone(), Decision::Discard));
+            }
+        }
+        if let Some(sess) = &mut self.session {
+            sess.set_decisions_batch(&batch)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut n = 0usize;
+        for (gid, path, dec) in batch {
+            if dec == Decision::Discard {
+                n += 1;
+            }
+            self.decisions.insert((gid, path_key(&path)), dec);
+        }
+        Ok(n)
+    }
+
+    /// Plans and executes a safe green-only batch action through `backend`, updating `disposed_keys`,
+    /// clearing applied decisions, and recording the batch in SQLite.
+    ///
+    /// # Errors
+    /// Returns an error when no files are marked for disposal, planning violates safety invariants,
+    /// or pre-flight checks fail.
+    pub fn execute_action<B: ActionBackend>(
+        &mut self,
+        backend: &B,
+        action: ActionKind,
+        write_manifest: bool,
+    ) -> Result<ExecutionOutcome, String> {
+        let discards = self.discard_keys();
+        if discards.is_empty() {
+            return Err(if self.lang == Lang::PtBr {
+                "Nenhum arquivo marcado para descarte.".into()
+            } else {
+                "No files marked for disposal.".into()
+            });
+        }
+        let live_groups = self.live_green_groups();
+        let plan = actions::plan_actions(&live_groups, &discards, &self.roots, action)
+            .map_err(|e| format!("Refused: {e}"))?;
+        let manifest_dir = write_manifest.then(|| self.manifests_dir());
+        let outcome = actions::execute_plan(backend, &plan, manifest_dir.as_deref())
+            .map_err(|e| format!("Pre-flight failed: {e}"))?;
+
+        if let Some(sess) = &mut self.session {
+            let _ = sess.record_batch(&outcome);
+            if let Ok(bs) = sess.batches() {
+                self.batches = bs;
+            }
+        } else {
+            self.batches.insert(
+                0,
+                SessionBatch {
+                    batch_id: outcome.manifest.batch_id.clone(),
+                    created_at: outcome.manifest.created_unix_secs,
+                    action: outcome.manifest.action.clone(),
+                    manifest_path: outcome.manifest_path.clone(),
+                    applied_count: outcome.summary.applied,
+                    bytes_freed: outcome.summary.bytes_freed,
+                    undone: false,
+                },
+            );
+        }
+        for entry in &outcome.manifest.entries {
+            if matches!(entry.status, EntryStatus::Moved | EntryStatus::Recycled) {
+                let pk = path_key(&entry.src);
+                self.disposed_keys.insert(pk.clone());
+                self.decisions.remove(&(entry.group_id, pk));
+                if let Some(sess) = &mut self.session {
+                    let _ = sess.set_decision(entry.group_id, &entry.src, Decision::Undecided);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Undoes a previously applied batch from an already-loaded [`BatchManifest`], removing
+    /// restored paths from `disposed_keys` and marking the batch undone when `failed == 0`.
+    pub fn undo_batch_from_manifest<B: ActionBackend>(
+        &mut self,
+        backend: &B,
+        batch_id: &str,
+        manifest: &BatchManifest,
+    ) -> UndoOutcome {
+        let undo = actions::undo_manifest(backend, manifest);
+        if undo.restored > 0 {
+            for e in &manifest.entries {
+                if e.status == EntryStatus::Moved
+                    && backend.verify_file_hash(&e.src).ok().flatten().is_some()
+                {
+                    self.disposed_keys.remove(&path_key(&e.src));
+                }
+            }
+        }
+        if undo.failed == 0 {
+            if let Some(sess) = &mut self.session {
+                let _ = sess.mark_batch_undone(batch_id);
+                if let Ok(bs) = sess.batches() {
+                    self.batches = bs;
+                }
+            } else if let Some(b) = self.batches.iter_mut().find(|b| b.batch_id == batch_id) {
+                b.undone = true;
+            }
+        }
+        undo
+    }
+
+    /// Reads the manifest for `batch_id` from disk and runs [`Self::undo_batch_from_manifest`].
+    ///
+    /// # Errors
+    /// If the batch or its manifest cannot be found or parsed.
+    pub fn undo_batch<B: ActionBackend>(
+        &mut self,
+        backend: &B,
+        batch_id: &str,
+    ) -> Result<UndoOutcome, String> {
+        let batch = self
+            .batches
+            .iter()
+            .find(|b| b.batch_id == batch_id)
+            .cloned()
+            .ok_or_else(|| format!("batch {batch_id} not found"))?;
+        let mpath = batch
+            .manifest_path
+            .ok_or_else(|| format!("batch {batch_id} has no manifest path"))?;
+        let manifest = actions::read_manifest(&mpath).map_err(|e| e.to_string())?;
+        Ok(self.undo_batch_from_manifest(backend, batch_id, &manifest))
+    }
+
+    /// Runs on-demand FFT/NCC crop registration on the currently selected yellow alert.
+    ///
+    /// # Errors
+    /// If no yellow alert is selected or its preview images cannot be loaded.
+    pub fn check_crop_active_alert(&mut self) -> Result<Option<CropMatch>, String> {
+        let ai = self.selected_yellow.ok_or("no alert selected")?;
+        let al = self
+            .yellow_alerts
+            .get(ai)
+            .cloned()
+            .ok_or("invalid alert index")?;
+        let (Some(img_a), Some(img_b)) = (
+            self.lru.get_or_load(&al.rep_a),
+            self.lru.get_or_load(&al.rep_b),
+        ) else {
+            return Err("could not load alert images".into());
+        };
+        let b_rot = verify::orient_rgba(&img_b, al.orient);
+        let a_larger = u64::from(img_a.width) * u64::from(img_a.height)
+            >= u64::from(b_rot.width) * u64::from(b_rot.height);
+        let crop = verify::register_crop(&img_a, &b_rot, true, a_larger);
+        if let Some(c) = crop {
+            self.active_crop = Some(c);
+            if let Some(sess) = &mut self.session {
+                let _ = sess.update_alert_crop(al.id, &c);
+            }
+        }
+        Ok(crop)
+    }
+
+    /// Returns flattened copy slots for the currently selected green group.
+    #[must_use]
+    pub fn flatten_active_group_copies(&self) -> Vec<FlatCopySlot> {
+        let Some(gi) = self.selected_green else {
+            return Vec::new();
+        };
+        let Some(g) = self.green_groups.get(gi) else {
+            return Vec::new();
+        };
+        flatten_group_copies(g, self.lang, &self.mtime_cache)
+    }
+
+    /// Computes active pair metadata plus any paths whose `mtime` is not yet cached.
+    #[must_use]
+    pub fn active_pair_info(&self, is_green_tab: bool) -> Option<(ActivePairInfo, Vec<PathBuf>)> {
+        if is_green_tab {
+            let g = self.green_groups.get(self.selected_green?)?;
+            let flat = flatten_group_copies(g, self.lang, &self.mtime_cache);
+            let uncached_mtimes: Vec<PathBuf> = flat
+                .iter()
+                .filter(|slot| !self.mtime_cache.contains_key(&path_key(&slot.path)))
+                .map(|slot| slot.path.clone())
+                .collect();
+            let left = flat.first()?;
+            let ridx = self.selected_member.min(flat.len().saturating_sub(1));
+            let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);
+            Some((
+                ActivePairInfo {
+                    left_path: left.path.clone(),
+                    right_path: right.path.clone(),
+                    left_caption: format!("{} — {}", left.path.display(), left.meta),
+                    right_caption: format!("{} — {}", right.path.display(), right.meta),
+                    reason: right.reason.clone(),
+                    orient: 0,
+                },
+                uncached_mtimes,
+            ))
+        } else {
+            let a = self.yellow_alerts.get(self.selected_yellow?)?;
+            Some((
+                ActivePairInfo {
+                    left_path: a.rep_a.clone(),
+                    right_path: a.rep_b.clone(),
+                    left_caption: a.rep_a.to_string_lossy().into_owned(),
+                    right_caption: a.rep_b.to_string_lossy().into_owned(),
+                    reason: a.reasons.join(" • "),
+                    orient: a.orient,
+                },
+                Vec::new(),
+            ))
+        }
+    }
+
+    /// Collects neighbor preview paths (`+1`, `-1`) for silent background prefetching.
+    #[must_use]
+    pub fn collect_neighbor_prefetch(&self, is_green_tab: bool) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if is_green_tab {
+            if let Some(gi) = self.selected_green {
+                for offset in [1isize, -1] {
+                    let Some(ni) = gi.checked_add_signed(offset) else {
+                        continue;
+                    };
+                    if let Some(g) = self.green_groups.get(ni) {
+                        let mut paths = g
+                            .members
+                            .iter()
+                            .flat_map(|m| &m.copies)
+                            .filter_map(|c| c.paths.first());
+                        if let Some(p0) = paths.next() {
+                            out.push(p0.clone());
+                        }
+                        if let Some(p1) = paths.next() {
+                            out.push(p1.clone());
+                        }
+                    }
+                }
+            }
+        } else if let Some(ai) = self.selected_yellow {
+            for offset in [1isize, -1] {
+                let Some(ni) = ai.checked_add_signed(offset) else {
+                    continue;
+                };
+                if let Some(a) = self.yellow_alerts.get(ni) {
+                    out.push(a.rep_a.clone());
+                    out.push(a.rep_b.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Loads a [`ReviewSession`] snapshot off the UI thread, canonically sorting green groups
+/// (`Exact` -> `SamePixels` -> `Reencoded`) while preserving original `group_id`s so existing
+/// saved decisions stay intact even for pre-0.1.0 sessions.
+///
+/// # Errors
+/// Returns an error string on SQLite or JSON failure.
+pub fn load_session_snapshot(
+    path: &Path,
+    mut on_progress: impl FnMut(f32, &'static str, &'static str),
+) -> Result<LoadedSessionData, String> {
+    on_progress(
+        0.15,
+        "Abrindo banco SQLite da sessão...",
+        "Opening SQLite session database...",
+    );
+    let sess = ReviewSession::open(path).map_err(|e| e.to_string())?;
+    let roots = sess.roots().map_err(|e| e.to_string())?;
+
+    on_progress(
+        0.38,
+        "Carregando grupos verdes...",
+        "Loading green groups...",
+    );
+    let raw_stored = sess.green_groups().map_err(|e| e.to_string())?;
+    let mut green_groups: Vec<GreenGroup> = raw_stored
+        .iter()
+        .map(StoredGreenGroup::to_green_group)
+        .collect();
+    groups::sort_green_groups(&mut green_groups);
+    let mut stored_by_id: HashMap<u64, StoredGreenGroup> =
+        raw_stored.into_iter().map(|sg| (sg.id, sg)).collect();
+    let stored_greens: Vec<StoredGreenGroup> = green_groups
+        .iter()
+        .filter_map(|g| stored_by_id.remove(&g.id))
+        .collect();
+
+    on_progress(
+        0.62,
+        "Carregando alertas amarelos...",
+        "Loading yellow alerts...",
+    );
+    let yellow_alerts = sess.yellow_alerts().map_err(|e| e.to_string())?;
+
+    on_progress(
+        0.82,
+        "Carregando decisões e histórico de lotes...",
+        "Loading decisions and batch history...",
+    );
+    let decisions = sess.decisions().map_err(|e| e.to_string())?;
+    let batches = sess.batches().map_err(|e| e.to_string())?;
+    let disposed_keys = session::disposed_keys_from_batches(&batches);
+
+    on_progress(
+        0.94,
+        "Indexando visão Pasta A × Pasta B...",
+        "Indexing Folder A × Folder B overview...",
+    );
+    let folder_pairs = session::folder_pair_summaries(&green_groups);
+
+    Ok(LoadedSessionData {
+        path: path.to_path_buf(),
+        roots,
+        stored_greens,
+        green_groups,
+        yellow_alerts,
+        decisions,
+        disposed_keys,
+        folder_pairs,
+        batches,
+    })
+}
+
+/// Spawns a framework-agnostic background preview and metadata worker thread.
+pub fn spawn_preview_worker(
+    rx: Receiver<PreviewRequest>,
+    current_gen: Arc<AtomicU64>,
+    on_mid_progress: impl Fn(f32, &'static str) + Send + Sync + 'static,
+    on_event: impl Fn(WorkspaceEvent) + Send + Sync + 'static,
+) {
+    std::thread::spawn(move || {
+        while let Ok(mut req) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                req = newer;
+            }
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let mtimes: Vec<(String, Option<u64>)> = req
+                .mtime_paths
+                .iter()
+                .map(|p| (path_key(p), file_mtime_secs(p)))
+                .collect();
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let left_img = if let Some(img) = req.left_cached {
+                Some(img)
+            } else {
+                comparer::load_preview_from_disk(&req.left_path)
+            };
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            if req.right_cached.is_none() {
+                let txt = if req.lang == Lang::PtBr {
+                    "Carregando imagens (1/2)..."
+                } else {
+                    "Loading images (1/2)..."
+                };
+                on_mid_progress(0.55, txt);
+            }
+
+            let right_img = if let Some(img) = req.right_cached {
+                Some(img)
+            } else if path_key(&req.right_path) == path_key(&req.left_path) {
+                left_img.clone()
+            } else {
+                comparer::load_preview_from_disk(&req.right_path)
+            };
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let diff = if req.want_diff
+                && let (Some(a), Some(b)) = (&left_img, &right_img)
+            {
+                let dkey = (
+                    path_key(&req.left_path),
+                    path_key(&req.right_path),
+                    req.orient,
+                );
+                Some((dkey, Arc::new(comparer::diff_heatmap(a, b, req.orient))))
+            } else {
+                None
+            };
+
+            if req.req_id != current_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            on_event(WorkspaceEvent::PreviewReady {
+                req_id: req.req_id,
+                left: left_img.map(|img| (req.left_path.clone(), img)),
+                right: right_img.map(|img| (req.right_path.clone(), img)),
+                diff,
+                mtimes,
+            });
+
+            for p in req.prefetch {
+                if req.req_id != current_gen.load(Ordering::Relaxed) || !rx.is_empty() {
+                    break;
+                }
+                if let Some(img) = comparer::load_preview_from_disk(&p) {
+                    on_event(WorkspaceEvent::Prefetched { path: p, img });
+                }
+            }
+        }
+    });
+}
+
+/// Formats UTC `YYYY-MM-DD HH:MM` from a Unix timestamp using Howard Hinnant's civil-from-days.
+#[must_use]
+pub fn format_unix_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+/// Reads file modification time as Unix seconds (returns `None` on error).
+#[must_use]
+pub fn file_mtime_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Flattens a [`GreenGroup`]'s physical copies with localized size, exact bytes on tie, and
+/// oldest-date tags.
+#[must_use]
+pub fn flatten_group_copies(
+    g: &GreenGroup,
+    lang: Lang,
+    mtime_cache: &HashMap<String, Option<u64>>,
+) -> Vec<FlatCopySlot> {
+    struct RawSlot {
+        path: PathBuf,
+        kind_lbl: String,
+        width: u32,
+        height: u32,
+        size: u64,
+        mtime: Option<u64>,
+        relation: String,
+        is_reference: bool,
+        reason: String,
+    }
+    let mut raw = Vec::new();
+    for (mi, m) in g.members.iter().enumerate() {
+        let reason = match (m.frame, m.sscd_cosine) {
+            (Some(f), Some(c)) => format!(
+                "{} • cell_err={:.4}, bias={:.4}, sscd={:.3}",
+                m.relation.label(),
+                f.cell_err,
+                f.cell_bias,
+                c
+            ),
+            (Some(f), None) => format!(
+                "{} • cell_err={:.4}, bias={:.4}",
+                m.relation.label(),
+                f.cell_err,
+                f.cell_bias
+            ),
+            (None, _) => m.relation.label().to_owned(),
+        };
+        for (ci, c) in m.copies.iter().enumerate() {
+            if let Some(p) = c.paths.first() {
+                let is_ref = mi == 0 && ci == 0;
+                let mtime = mtime_cache.get(&path_key(p)).copied().flatten();
+                raw.push(RawSlot {
+                    path: p.clone(),
+                    kind_lbl: m.kind.label().to_ascii_uppercase(),
+                    width: m.width,
+                    height: m.height,
+                    size: c.size,
+                    mtime,
+                    relation: if is_ref {
+                        "ref".to_owned()
+                    } else {
+                        m.relation.label().to_owned()
+                    },
+                    is_reference: is_ref,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+    let min_mtime = raw.iter().filter_map(|r| r.mtime).min();
+    let max_mtime = raw.iter().filter_map(|r| r.mtime).max();
+    let mtimes_differ = matches!((min_mtime, max_mtime), (Some(a), Some(b)) if a < b);
+
+    let mut size_labels: HashMap<String, u64> = HashMap::new();
+    let mut need_exact_bytes = false;
+    for r in &raw {
+        let lbl = i18n::format_bytes(r.size);
+        if let Some(&prev) = size_labels.get(&lbl) {
+            if prev != r.size {
+                need_exact_bytes = true;
+            }
+        } else {
+            size_labels.insert(lbl, r.size);
+        }
+    }
+
+    let oldest_tag = if lang == Lang::PtBr {
+        " ★ mais antiga"
+    } else {
+        " ★ oldest"
+    };
+
+    raw.into_iter()
+        .map(|r| {
+            let size_str = if need_exact_bytes {
+                format!("{} ({} B)", i18n::format_bytes(r.size), r.size)
+            } else {
+                i18n::format_bytes(r.size)
+            };
+            let date_str = match r.mtime {
+                Some(t) => {
+                    let tag = if mtimes_differ && Some(t) == min_mtime {
+                        oldest_tag
+                    } else {
+                        ""
+                    };
+                    format!(" • {}{tag}", format_unix_date(t))
+                }
+                None => String::new(),
+            };
+            FlatCopySlot {
+                path: r.path,
+                meta: format!(
+                    "{} {}x{} • {size_str}{date_str}",
+                    r.kind_lbl, r.width, r.height
+                ),
+                relation: r.relation,
+                is_reference: r.is_reference,
+                reason: r.reason,
+            }
+        })
+        .collect()
+}
+
+/// Formats scan progress for the UI progress bar: `(label, fraction, indeterminate, pct_label)`.
+#[must_use]
+pub fn format_progress_bar(p: &Progress, lang: Lang) -> (String, f32, bool, String) {
+    let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    match p.phase() {
+        Phase::Listing => {
+            let msg = if lang == Lang::PtBr {
+                format!(
+                    "Listando arquivos: {} pastas, {} arquivos...",
+                    r(&p.scan.folders),
+                    r(&p.scan.files)
+                )
+            } else {
+                format!(
+                    "Listing files: {} folders, {} files...",
+                    r(&p.scan.folders),
+                    r(&p.scan.files)
+                )
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Cache => {
+            let msg = if lang == Lang::PtBr {
+                format!("Consultando cache para {} arquivos...", r(&p.scan.files))
+            } else {
+                format!("Checking cache for {} files...", r(&p.scan.files))
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Reading => {
+            let done = r(&p.read);
+            let total = r(&p.to_read);
+            let frac = if total > 0 {
+                (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let msg = if lang == Lang::PtBr {
+                format!(
+                    "Lendo/decodificando arquivos: {done}/{total} ({} decod., {} emb.)",
+                    r(&p.decoded),
+                    r(&p.embedded)
+                )
+            } else {
+                format!(
+                    "Reading/decoding files: {done}/{total} ({} dec, {} emb)",
+                    r(&p.decoded),
+                    r(&p.embedded)
+                )
+            };
+            let pct = if total > 0 {
+                format!("{:.0}%", frac * 100.0)
+            } else {
+                "...".to_owned()
+            };
+            (msg, frac, total == 0, pct)
+        }
+        Phase::Saving => {
+            let msg = if lang == Lang::PtBr {
+                "Salvando cache SQLite...".to_owned()
+            } else {
+                "Saving SQLite cache...".to_owned()
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Searching => {
+            let msg = if lang == Lang::PtBr {
+                "Buscando vizinhos SSCD + pHash8...".to_owned()
+            } else {
+                "Searching SSCD + pHash8 neighbors...".to_owned()
+            };
+            (msg, 0.0, true, "...".to_owned())
+        }
+        Phase::Verifying => {
+            let done = r(&p.verified);
+            let total = r(&p.to_verify);
+            let frac = if total > 0 {
+                (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let msg = if lang == Lang::PtBr {
+                format!("Verificando candidatos Oklab: {done}/{total}...")
+            } else {
+                format!("Verifying Oklab candidates: {done}/{total}...")
+            };
+            let pct = if total > 0 {
+                format!("{:.0}%", frac * 100.0)
+            } else {
+                "...".to_owned()
+            };
+            (msg, frac, total == 0, pct)
+        }
+        Phase::Done => {
+            let msg = if lang == Lang::PtBr {
+                "Concluído.".to_owned()
+            } else {
+                "Done.".to_owned()
+            };
+            (msg, 1.0, false, "100%".to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::VolumeQuota;
+    use crate::exact::Copy;
+    use crate::features::GreenAttrs;
+    use crate::format::Kind;
+    use crate::groups::{GreenGroupKind, GreenMember, GreenRelation};
+    use std::io;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct TestBackend {
+        files: Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    impl TestBackend {
+        fn put(&self, p: &str, data: &[u8]) -> [u8; 32] {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path_key(Path::new(p)), data.to_vec());
+            *blake3::hash(data).as_bytes()
+        }
+
+        fn has(&self, p: &str) -> bool {
+            self.files
+                .lock()
+                .unwrap()
+                .contains_key(&path_key(Path::new(p)))
+        }
+    }
+
+    impl ActionBackend for TestBackend {
+        fn recycle_bin_quota(&self, _path: &Path) -> io::Result<VolumeQuota> {
+            Ok(VolumeQuota {
+                supported: true,
+                available_bytes: u64::MAX,
+            })
+        }
+
+        fn verify_file_hash(&self, path: &Path) -> io::Result<Option<(u64, [u8; 32])>> {
+            let guard = self.files.lock().unwrap();
+            Ok(guard
+                .get(&path_key(path))
+                .map(|b| (b.len() as u64, *blake3::hash(b).as_bytes())))
+        }
+
+        fn send_to_recycle_bin(&self, path: &Path) -> io::Result<()> {
+            let mut guard = self.files.lock().unwrap();
+            guard
+                .remove(&path_key(path))
+                .map(|_| ())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))
+        }
+
+        fn move_safe(
+            &self,
+            src: &Path,
+            desired_dst: &Path,
+            expected_hash: &[u8; 32],
+        ) -> io::Result<PathBuf> {
+            let mut guard = self.files.lock().unwrap();
+            let sk = path_key(src);
+            let data = guard
+                .get(&sk)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))?
+                .clone();
+            if *blake3::hash(&data).as_bytes() != *expected_hash {
+                return Err(io::Error::other("hash mismatch"));
+            }
+            let dk = path_key(desired_dst);
+            guard.insert(dk, data);
+            guard.remove(&sk);
+            Ok(desired_dst.to_path_buf())
+        }
+
+        fn restore_exact(
+            &self,
+            dst: &Path,
+            src: &Path,
+            expected_hash: &[u8; 32],
+        ) -> io::Result<bool> {
+            let mut guard = self.files.lock().unwrap();
+            let sk = path_key(src);
+            if guard.contains_key(&sk) {
+                return Ok(false);
+            }
+            let dk = path_key(dst);
+            let data = guard
+                .get(&dk)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))?
+                .clone();
+            if *blake3::hash(&data).as_bytes() != *expected_hash {
+                return Err(io::Error::other("hash mismatch"));
+            }
+            guard.insert(sk, data);
+            guard.remove(&dk);
+            Ok(true)
+        }
+
+        fn remove_empty_parents(&self, _start_dir: &Path, _stop_at: &Path) {}
+    }
+
+    fn make_workspace_with_group() -> (ReviewWorkspace, TestBackend) {
+        let backend = TestBackend::default();
+        let h1 = backend.put(r"F:\lib\A\hero.png", b"png-master-4k");
+        let h2 = backend.put(r"F:\lib\B\hero.jpg", b"jpg-copy-1080p");
+        let h3 = backend.put(r"F:\lib\B\hero_small.jpg", b"jpg-copy-720p");
+
+        let g = GreenGroup {
+            id: 1,
+            kind: GreenGroupKind::Reencoded,
+            members: vec![
+                GreenMember {
+                    content_hash: h1,
+                    kind: Kind::Png,
+                    width: 3840,
+                    height: 2160,
+                    attrs: GreenAttrs::default(),
+                    relation: GreenRelation::Reference,
+                    copies: vec![Copy {
+                        paths: vec![PathBuf::from(r"F:\lib\A\hero.png")],
+                        size: 13,
+                        file_key: None,
+                    }],
+                    frame: None,
+                    sscd_cosine: None,
+                },
+                GreenMember {
+                    content_hash: h2,
+                    kind: Kind::Jpeg,
+                    width: 1920,
+                    height: 1080,
+                    attrs: GreenAttrs::default(),
+                    relation: GreenRelation::Reencoded,
+                    copies: vec![Copy {
+                        paths: vec![PathBuf::from(r"F:\lib\B\hero.jpg")],
+                        size: 14,
+                        file_key: None,
+                    }],
+                    frame: None,
+                    sscd_cosine: Some(0.98),
+                },
+                GreenMember {
+                    content_hash: h3,
+                    kind: Kind::Jpeg,
+                    width: 1280,
+                    height: 720,
+                    attrs: GreenAttrs::default(),
+                    relation: GreenRelation::Reencoded,
+                    copies: vec![Copy {
+                        paths: vec![PathBuf::from(r"F:\lib\B\hero_small.jpg")],
+                        size: 13,
+                        file_key: None,
+                    }],
+                    frame: None,
+                    sscd_cosine: Some(0.95),
+                },
+            ],
+        };
+
+        let mut ws = ReviewWorkspace::new(&WorkspaceConfig {
+            cache_path: PathBuf::from(r"D:\cache.sqlite"),
+            model_path: None,
+            session_path: None,
+            lang: Lang::En,
+        });
+        let folder_pairs = session::folder_pair_summaries(std::slice::from_ref(&g));
+        ws.apply_loaded_session_in_memory(LoadedSessionData {
+            path: PathBuf::from(r"D:\session.sqlite"),
+            roots: vec![PathBuf::from(r"F:\lib")],
+            stored_greens: vec![StoredGreenGroup {
+                id: 1,
+                kind: "reencoded".into(),
+                extra_copies: 2,
+                extra_bytes: 27,
+                reviewed: false,
+                members: Vec::new(),
+            }],
+            green_groups: vec![g],
+            yellow_alerts: Vec::new(),
+            decisions: HashMap::new(),
+            disposed_keys: HashSet::new(),
+            folder_pairs,
+            batches: Vec::new(),
+        });
+        (ws, backend)
+    }
+
+    #[test]
+    fn workspace_enforces_live_survivor_across_apply_and_undo() {
+        let (mut ws, backend) = make_workspace_with_group();
+
+        // Mark 2nd and 3rd copies for disposal; trying to also discard the 1st must be refused.
+        ws.set_member_decision(1, Decision::Discard).unwrap();
+        ws.set_member_decision(2, Decision::Discard).unwrap();
+        assert!(ws.set_member_decision(0, Decision::Discard).is_err());
+
+        // Execute MoveTo on copies 1 and 2.
+        let outcome = ws
+            .execute_action(
+                &backend,
+                ActionKind::MoveTo {
+                    dest_root: PathBuf::from(r"D:\moved"),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(outcome.summary.applied, 2);
+        assert!(!backend.has(r"F:\lib\B\hero.jpg"));
+        assert!(!backend.has(r"F:\lib\B\hero_small.jpg"));
+        assert!(backend.has(r"F:\lib\A\hero.png"));
+
+        // Now copy 0 is the ONLY live survivor: trying to mark it Discard must still be blocked
+        // even though copies 1 and 2 are no longer in `decisions`.
+        assert!(ws.set_member_decision(0, Decision::Discard).is_err());
+        // Already-disposed copy 1 cannot be toggled either.
+        assert!(ws.set_member_decision(1, Decision::Keep).is_err());
+
+        // Undo restores both copies and clears `disposed_keys`.
+        let undo =
+            ws.undo_batch_from_manifest(&backend, &outcome.manifest.batch_id, &outcome.manifest);
+        assert_eq!(undo.restored, 2);
+        assert!(backend.has(r"F:\lib\B\hero.jpg"));
+        assert!(ws.disposed_keys.is_empty());
+        // Now copy 0 can be marked Discard again because copies 1 and 2 are back alive.
+        ws.set_member_decision(0, Decision::Discard).unwrap();
+    }
+
+    #[test]
+    fn workspace_folder_rule_blocks_until_downgrade_confirmed() {
+        let (mut ws, _backend) = make_workspace_with_group();
+        assert!(ws.select_folder_pair(0));
+        // folder_a = F:\lib\A (4K PNG), folder_b = F:\lib\B (1080p/720p JPEG).
+        // Keeping B and discarding A triggers a quality downgrade.
+        ws.set_folder_keep_a(false);
+        assert!(!ws.folder_preview.as_ref().unwrap().downgrades.is_empty());
+        assert!(ws.apply_folder_rule().is_err());
+
+        ws.confirm_folder_downgrade();
+        let discarded = ws.apply_folder_rule().unwrap();
+        assert_eq!(discarded, 1);
+    }
+
+    #[test]
+    fn flatten_shows_oldest_tag_and_exact_bytes_on_rounded_tie() {
+        let (mut ws, _backend) = make_workspace_with_group();
+        ws.mtime_cache.insert(
+            path_key(Path::new(r"F:\lib\A\hero.png")),
+            Some(1_700_000_000),
+        );
+        ws.mtime_cache.insert(
+            path_key(Path::new(r"F:\lib\B\hero.jpg")),
+            Some(1_750_000_000),
+        );
+        // Put two distinct sizes that both round to "1.5 MiB".
+        ws.green_groups[0].members[0].copies[0].size = 1_572_864;
+        ws.green_groups[0].members[1].copies[0].size = 1_573_000;
+
+        let flat = ws.flatten_active_group_copies();
+        assert!(flat[0].meta.contains("★ oldest"));
+        assert!(flat[0].meta.contains("1572864 B"));
+        assert!(flat[1].meta.contains("1573000 B"));
+        assert!(!flat[1].meta.contains("★ oldest"));
+    }
+}
