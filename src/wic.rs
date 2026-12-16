@@ -66,7 +66,11 @@ impl std::fmt::Display for WicError {
 
 thread_local! {
     static FACTORY: Result<IWICImagingFactory, String> = {
-        // SAFETY: COM is initialized once per thread before creating the WIC factory.
+        // SAFETY: `CoInitializeEx` with `COINIT_MULTITHREADED` initializes COM once for this
+        // thread (kept active until thread exit, matching the thread-local lifetime of `FACTORY`).
+        // If COM was already initialized in STA (`RPC_E_CHANGED_MODE`), `IWICImagingFactory` is
+        // still creatable; if COM failed to initialize, `CoCreateInstance` returns an error that
+        // propagates safely as `Err(String)`.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -118,8 +122,12 @@ pub fn decode(
         let f = fac
             .as_ref()
             .map_err(|e| WicError::CodecUnavailable(e.clone()))?;
-        // SAFETY: `data` outlives `stream` and every WIC object created in this closure; all
-        // output pointers refer to live local variables or properly sized `Vec<u8>` buffers.
+        // SAFETY: `FACTORY` initialized COM on this thread before returning `f`. `data` is
+        // borrowed for the entire call and strictly outlives `stream`, `dec`, `frame`,
+        // `converted`, and `source` (all local COM objects drop before `decode` returns, so
+        // `InitializeFromMemory` never reads dangling memory). All output pointers (`&mut w`,
+        // `&mut h`, `&mut rgba`) point to live, properly sized local storage; `stride` and
+        // `total` are checked against overflow via `checked_mul`.
         unsafe {
             let stream = f
                 .CreateStream()

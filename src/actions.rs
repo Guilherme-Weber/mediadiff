@@ -897,8 +897,13 @@ fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Undoes all `Moved` entries recorded in `manifest`, verifying each file's BLAKE3 hash before
-/// restoring it to its exact original `src` path without overwriting any existing file.
+fn has_parent_dir(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Undoes all `Moved` entries recorded in `manifest`, verifying each file's paths stay within
+/// `dest_root` and `manifest.roots` (no path traversal) and checking BLAKE3 before restoring to
+/// the exact original `src` path without overwriting any existing file.
 pub fn undo_manifest<B: ActionBackend>(backend: &B, manifest: &BatchManifest) -> UndoOutcome {
     let mut out = UndoOutcome::default();
     let dest_root = match &manifest.action {
@@ -920,6 +925,39 @@ pub fn undo_manifest<B: ActionBackend>(backend: &B, manifest: &BatchManifest) ->
                     ));
                     continue;
                 };
+                if !dst.is_absolute()
+                    || !entry.src.is_absolute()
+                    || has_parent_dir(dst)
+                    || has_parent_dir(&entry.src)
+                {
+                    out.failed += 1;
+                    out.errors.push(format!(
+                        "refused unsafe manifest path: {} -> {}",
+                        dst.display(),
+                        entry.src.display()
+                    ));
+                    continue;
+                }
+                if let Some(root) = dest_root
+                    && !is_within(dst, root)
+                {
+                    out.failed += 1;
+                    out.errors.push(format!(
+                        "refused dst outside manifest dest_root: {}",
+                        dst.display()
+                    ));
+                    continue;
+                }
+                if !manifest.roots.is_empty()
+                    && !manifest.roots.iter().any(|r| is_within(&entry.src, r))
+                {
+                    out.failed += 1;
+                    out.errors.push(format!(
+                        "refused src outside manifest roots: {}",
+                        entry.src.display()
+                    ));
+                    continue;
+                }
                 let Some(expected_hash) = decode_hex_32(&entry.hash_hex) else {
                     out.failed += 1;
                     out.errors
@@ -1274,6 +1312,62 @@ pub mod tests {
             execute_plan(&backend, &plan, None),
             Err(ActionError::RecycleBinUnsupported { .. })
         ));
+    }
+
+    #[test]
+    fn undo_refuses_traversal_and_paths_outside_manifest_roots() {
+        let backend = MemActionBackend::default();
+        let data = b"payload-bytes";
+        let hash_hex = hex(&backend.put(Path::new(r"D:\moved\ok.png"), data));
+        backend.put(Path::new(r"D:\elsewhere\stolen.png"), data);
+
+        let manifest = BatchManifest {
+            version: MANIFEST_VERSION,
+            batch_id: "batch-tampered-1".into(),
+            created_unix_secs: 1,
+            action: ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"D:\moved"),
+            },
+            roots: vec![PathBuf::from(r"F:\lib")],
+            entries: vec![
+                // 1. Path traversal in src.
+                ManifestEntry {
+                    group_id: 1,
+                    src: PathBuf::from(r"F:\lib\..\outside\a.png"),
+                    dst: Some(PathBuf::from(r"D:\moved\ok.png")),
+                    hash_hex: hash_hex.clone(),
+                    size: data.len() as u64,
+                    status: EntryStatus::Moved,
+                    detail: None,
+                },
+                // 2. src outside manifest roots.
+                ManifestEntry {
+                    group_id: 1,
+                    src: PathBuf::from(r"C:\Windows\Temp\evil.png"),
+                    dst: Some(PathBuf::from(r"D:\moved\ok.png")),
+                    hash_hex: hash_hex.clone(),
+                    size: data.len() as u64,
+                    status: EntryStatus::Moved,
+                    detail: None,
+                },
+                // 3. dst outside manifest dest_root.
+                ManifestEntry {
+                    group_id: 1,
+                    src: PathBuf::from(r"F:\lib\b.png"),
+                    dst: Some(PathBuf::from(r"D:\elsewhere\stolen.png")),
+                    hash_hex,
+                    size: data.len() as u64,
+                    status: EntryStatus::Moved,
+                    detail: None,
+                },
+            ],
+        };
+
+        let out = undo_manifest(&backend, &manifest);
+        assert_eq!(out.restored, 0);
+        assert_eq!(out.failed, 3);
+        assert!(backend.has(Path::new(r"D:\moved\ok.png")));
+        assert!(backend.has(Path::new(r"D:\elsewhere\stolen.png")));
     }
 
     proptest! {

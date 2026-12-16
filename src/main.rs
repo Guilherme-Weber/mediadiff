@@ -234,6 +234,9 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         Some("scan") if a.threads == 0 || a.memory_mib == 0 => {
             Err("--threads and --memory-mib must be at least 1".into())
         }
+        Some("scan") if a.top_k == 0 || a.thumb_cache_mib == 0 => {
+            Err("--top-k and --thumb-cache-mib must be at least 1".into())
+        }
         Some("scan") if !(0.0..=1.0).contains(&a.min_cosine) => {
             Err("--min-cosine must be between 0.0 and 1.0".into())
         }

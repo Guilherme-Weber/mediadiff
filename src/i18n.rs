@@ -89,7 +89,7 @@ pub struct Labels {
 }
 
 const PT_BR: Labels = Labels {
-    app_title: "mediadiff — Revisão de imagens duplicadas",
+    app_title: "mediadiff: Revisão de imagens duplicadas",
     tab_green: "Duplicatas (Verde)",
     tab_yellow: "Alertas (Amarelo)",
     tab_folders: "Pasta A × Pasta B",
@@ -114,7 +114,7 @@ const PT_BR: Labels = Labels {
     zoom_in: "Zoom +",
     zoom_out: "Zoom −",
     zoom_reset: "100%",
-    status_ready: "Pronto — selecione uma pasta para varrer ou abra uma sessão salva.",
+    status_ready: "Pronto. Selecione uma pasta para varrer ou abra uma sessão salva.",
     status_scanning: "Varrendo biblioteca...",
     status_no_groups: "Nenhum grupo verde carregado.",
     status_no_alerts: "Nenhum alerta amarelo carregado.",
@@ -130,14 +130,14 @@ const PT_BR: Labels = Labels {
     badge_similar: "Parecida",
     safety_note: "Nada é apagado em definitivo. Ao menos 1 cópia física sempre sobrevive.",
     yellow_isolation_note: "Alertas amarelos nunca entram em ações em massa de grupos verdes.",
-    downgrade_warning_title: "Atenção: a cópia mantida tem qualidade inferior à descartada!",
+    downgrade_warning_title: "Atenção: a cópia mantida tem qualidade inferior à descartada.",
     keep_a_discard_b: "Manter Pasta A, descartar B",
     keep_b_discard_a: "Manter Pasta B, descartar A",
     shortcuts_hint: "Atalhos: ↑/↓ grupo  •  B piscar  •  D diff  •  +/− zoom  •  R revisado",
 };
 
 const EN: Labels = Labels {
-    app_title: "mediadiff — Duplicate Image Review",
+    app_title: "mediadiff: Duplicate Image Review",
     tab_green: "Duplicates (Green)",
     tab_yellow: "Alerts (Yellow)",
     tab_folders: "Folder A × Folder B",
@@ -162,7 +162,7 @@ const EN: Labels = Labels {
     zoom_in: "Zoom +",
     zoom_out: "Zoom −",
     zoom_reset: "100%",
-    status_ready: "Ready — pick a folder to scan or open a saved review session.",
+    status_ready: "Ready. Pick a folder to scan or open a saved review session.",
     status_scanning: "Scanning library...",
     status_no_groups: "No green groups loaded.",
     status_no_alerts: "No yellow alerts loaded.",
@@ -178,7 +178,7 @@ const EN: Labels = Labels {
     badge_similar: "Similar",
     safety_note: "Never permanently deletes. At least 1 physical copy always survives.",
     yellow_isolation_note: "Yellow alerts never enter bulk actions on green groups.",
-    downgrade_warning_title: "Warning: kept copy has lower quality than discarded copy!",
+    downgrade_warning_title: "Warning: kept copy has lower quality than discarded copy.",
     keep_a_discard_b: "Keep Folder A, discard B",
     keep_b_discard_a: "Keep Folder B, discard A",
     shortcuts_hint: "Shortcuts: ↑/↓ group  •  B blink  •  D diff  •  +/− zoom  •  R reviewed",

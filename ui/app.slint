@@ -1,4 +1,4 @@
-import { Button, ListView, HorizontalBox, VerticalBox, ScrollView } from "std-widgets.slint";
+import { Button, ListView } from "std-widgets.slint";
 
 export struct GroupRow {
     id: int,
@@ -303,8 +303,8 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding-left: 10px;
                     padding-right: 10px;
-                    padding-top: 5px;
-                    padding-bottom: 5px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
                     spacing: 4px;
 
                     HorizontalLayout {
@@ -336,7 +336,7 @@ export component MainWindow inherits Window {
                             y: 0px;
                             height: parent.height;
                             width: parent.width * max(0.0, min(1.0, busy-progress));
-                            background: @linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+                            background: #38BDF8;
                             border-radius: 3px;
                         }
 
@@ -345,7 +345,7 @@ export component MainWindow inherits Window {
                             y: 0px;
                             height: parent.height;
                             width: parent.width * 0.26;
-                            background: @linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+                            background: #38BDF8;
                             border-radius: 3px;
                         }
                     }
@@ -615,8 +615,8 @@ export component MainWindow inherits Window {
                             VerticalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
-                                padding-top: 3px;
-                                padding-bottom: 3px;
+                                padding-top: 2px;
+                                padding-bottom: 2px;
                                 spacing: 2px;
 
                                 Text {
@@ -636,7 +636,7 @@ export component MainWindow inherits Window {
                                         y: 0px;
                                         height: parent.height;
                                         width: parent.width * max(0.08, min(1.0, preview-progress));
-                                        background: @linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+                                        background: #38BDF8;
                                         border-radius: 2px;
                                     }
                                 }

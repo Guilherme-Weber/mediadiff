@@ -206,6 +206,7 @@ impl Cache {
         // WAL + NORMAL: a commit survives a crash of the process; a power loss may drop the
         // last commits but never corrupts the file. Right for a cache.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         let found: Option<i64> = conn
             .query_row("SELECT value FROM meta WHERE name = 'schema'", [], |r| {
@@ -478,6 +479,7 @@ impl Cache {
     /// # Errors
     /// On a database error.
     pub fn checkpoint(&self) -> Result<()> {
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())

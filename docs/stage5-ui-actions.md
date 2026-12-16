@@ -86,6 +86,20 @@ Before finalizing Stage 5, a full code review caught and fixed 7 root-cause issu
    orphaned discard rows.
 7. Localized dynamic UI status/summary/progress strings in `src/gui.rs` for both `pt-BR` and `en`.
 
+## Post-Stage 6 UI & safety updates (`0.1.0`)
+
+- **Default UI launch & console detach (`src/main.rs`, `src/win.rs`)**: running `mediadiff.exe`
+  with no arguments launches the desktop UI directly and detaches an Explorer-owned console via
+  `GetConsoleProcessList` + `FreeConsole`.
+- **Non-blocking background preview worker (`src/decode.rs`, `src/comparer.rs`, `src/gui.rs`)**:
+  added lightweight `decode::decode_preview` (skips hashes, decodes frame 0 only), persistent
+  background worker with generation cancellation (`req_id`) and neighbor prefetch, background
+  `diff_heatmap` + `mtime` resolution, and file/session/preview progress bars (`ui/app.slint`).
+- **Comparer & manifest hardening (`src/actions.rs`, `src/groups.rs`, `ui/app.slint`)**: click to
+  swap A/B in Blink mode, mouse wheel zoom, synchronized drag pan, fixed 50/50 split divider,
+  arrow-key list auto-scroll (`content-y`), `Exact -> SamePixels -> Reencoded` sorting, oldest-date
+  marker & exact byte display on ties, and `undo_manifest` path-traversal/bounds validation.
+
 ## Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,

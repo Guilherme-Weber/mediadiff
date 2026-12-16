@@ -58,8 +58,12 @@ The cache may not be inside a scanned folder.
 
 ## Consequences
 
-- The build compiles the bundled SQLite (C, through `cc`): fine with MSVC and `crt-static`.
+- The build compiles the bundled SQLite (C, through `cc`). Note (2026-12-15, Stage 3): the crate
+  later switched from `crt-static` to the dynamic MSVC CRT (`/MD`) to match prebuilt ONNX Runtime
+  binaries (`docs/stage3-embed-knn.md`); bundled SQLite compiles cleanly under `/MD` as well.
 - One cache file per user (default `%LOCALAPPDATA%\mediadiff\cache.sqlite`, `--cache` to choose).
+- `PRAGMA foreign_keys = ON` is enabled per connection and `PRAGMA optimize` runs before
+  `wal_checkpoint(TRUNCATE)`.
 
 ## Reopen when
 

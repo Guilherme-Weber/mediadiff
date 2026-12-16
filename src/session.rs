@@ -242,6 +242,7 @@ impl ReviewSession {
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SESSION_SCHEMA)?;
         let found: Option<i64> = conn
             .query_row("SELECT value FROM meta WHERE name = 'schema'", [], |r| {
@@ -320,6 +321,7 @@ impl ReviewSession {
             }
         }
         tx.commit()?;
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
         Ok(())
     }
 
