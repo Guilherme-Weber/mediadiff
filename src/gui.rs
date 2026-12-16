@@ -31,18 +31,15 @@ use crate::i18n::{self, Lang};
 use crate::paths::path_key;
 use crate::session::Decision;
 use crate::verify;
-use crate::workspace::{self, PreviewRequest, ReviewWorkspace, WorkspaceConfig, WorkspaceEvent};
+use crate::workspace::{
+    self, GITHUB_RELEASES_URL, GITHUB_REPO_URL, PreviewRequest, ReviewWorkspace, UiOptions,
+    WorkspaceConfig, WorkspaceEvent, open_external_url,
+};
 
 slint::include_modules!();
 
-/// Launch options for [`run_ui`].
-#[derive(Debug, Clone)]
-pub struct UiOptions {
-    pub initial_session: Option<PathBuf>,
-    pub cache_path: PathBuf,
-    pub model_path: Option<PathBuf>,
-    pub lang: Lang,
-}
+/// Re-exported for callers importing `mediadiff::gui::UiOptions`.
+pub use crate::workspace::UiOptions as SlintUiOptions;
 
 /// Slint-side wrapper holding the UI-agnostic [`ReviewWorkspace`] plus event-loop bridge handles.
 struct SlintAdapter {
@@ -93,33 +90,6 @@ fn with_state_mut<R>(st: &Rc<RefCell<SlintAdapter>>, f: impl FnOnce(&mut SlintAd
     )]
     let mut guard = st.borrow_mut();
     f(&mut guard)
-}
-
-/// Repository and Releases URLs opened from the Settings / About page.
-const GITHUB_REPO_URL: &str = "https://github.com/Guilherme-Weber/mediadiff";
-const GITHUB_RELEASES_URL: &str = "https://github.com/Guilherme-Weber/mediadiff/releases";
-
-/// Opens an allowlisted HTTPS URL in the user's default browser via Windows `explorer.exe`
-/// resolved by its absolute `%SystemRoot%` path.
-fn open_external_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://github.com/Guilherme-Weber/mediadiff") {
-        return Err("refused non-allowlisted URL".into());
-    }
-    #[cfg(windows)]
-    {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let explorer = PathBuf::from(root).join("explorer.exe");
-        std::process::Command::new(explorer)
-            .arg(url)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = url;
-        Err("opening URLs is only supported on Windows".into())
-    }
 }
 
 /// Wires all Slint window strings and callbacks onto `ui` (shared by [`run_ui`] and headless UI

@@ -31,6 +31,48 @@ use crate::session::{
 };
 use crate::verify::{self, CropMatch, CropMode, VerifyOptions};
 
+/// Launch options shared by desktop UI front ends (`src/gui.rs` and `src/gpui_ui/`).
+#[derive(Debug, Clone)]
+pub struct UiOptions {
+    pub initial_session: Option<PathBuf>,
+    pub cache_path: PathBuf,
+    pub model_path: Option<PathBuf>,
+    pub lang: Lang,
+}
+
+/// Repository URL opened from the Settings / About page.
+pub const GITHUB_REPO_URL: &str = "https://github.com/Guilherme-Weber/mediadiff";
+
+/// Releases page URL opened from the Settings / Updates card.
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/Guilherme-Weber/mediadiff/releases";
+
+/// Opens an allowlisted HTTPS URL in the user's default browser via Windows `explorer.exe`
+/// resolved by its absolute `%SystemRoot%` path.
+///
+/// # Errors
+/// Returns an error if the URL is not allowlisted, if launching `explorer.exe` fails, or on
+/// non-Windows platforms.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !url.starts_with(GITHUB_REPO_URL) {
+        return Err("refused non-allowlisted URL".into());
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let explorer = PathBuf::from(root).join("explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("opening URLs is only supported on Windows".into())
+    }
+}
+
 /// Initial configuration for a [`ReviewWorkspace`].
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
