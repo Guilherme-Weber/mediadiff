@@ -3,7 +3,7 @@ name: ci
 # Formatting, lint, tests, coverage and dependency audit.
 on:
   push:
-    branches: ['**']
+    branches: ['main']
   pull_request:
   workflow_call:
   # Daily: new RustSec advisories show up even without a push to the repository.
@@ -38,8 +38,8 @@ jobs:
       - name: Install cargo-llvm-cov
         shell: pwsh
         env:
-          CARGO_LLVM_COV_VERSION: '0.9.3'
-          CARGO_LLVM_COV_SHA256: '78eba0fce4fcd5cbca24c8cd902dc2a72eab86a16967fa119fffbd9d86d82379'
+          CARGO_LLVM_COV_VERSION: '0.9.4'
+          CARGO_LLVM_COV_SHA256: 'dd6d75f0819ff6249a023d01d346fd82abe945ecee5157081ac6b326de6449e2'
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'cargo-llvm-cov.zip'
           $url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$env:CARGO_LLVM_COV_VERSION/cargo-llvm-cov-x86_64-pc-windows-msvc.zip"

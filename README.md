@@ -17,7 +17,7 @@
 
 `mediadiff` is a Windows desktop and CLI tool in Rust for finding duplicate images across large libraries without merging edited, cropped, or visually similar photos into bulk deletion groups. It combines exact byte hashing (`BLAKE3`), native pixel hashing, GPU embeddings (`SSCD` on DirectML or CUDA), 8-orientation perceptual hashes, and layered Oklab verification into two strictly separated queues: confirmed duplicates (**Green**) and visual alerts (**Yellow**).
 
-**Status:** `v0.1.0` initial release, actively developed for Windows 10 and 11 x64. The desktop interface defaults to Brazilian Portuguese and switches to English at runtime (`--lang en` or the toolbar toggle).
+**Status:** `v0.1.1` (active development, Windows 10 and 11 x64). The desktop interface defaults to Brazilian Portuguese and switches to English at runtime (`--lang en` or the toolbar toggle).
 
 ## Why mediadiff
 

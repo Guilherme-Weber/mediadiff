@@ -5,6 +5,13 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-15
+
+### Changed
+
+- **Dependencies updated within the 7-day supply-chain cooldown.** Updated `windows-sys` (`0.61.2` to `0.101.0`, matching `windows 0.101.0`), `moxcms` (`0.8.1` to `0.9.2`), `serde` (`1.0.228` to `1.0.230`), and transitive crates (`getrandom 0.4.4`, `r-efi 7.2.0`, `schannel 0.1.31`, `unicode-segmentation 1.14.0`).
+- **CI and release pipeline hardened.** Upgraded `actions/attest-build-provenance` to `v4.2.2`, upgraded `cargo-llvm-cov` in CI to `0.9.4` (SHA-256 verified), and scoped CI push triggers to `main` so pull requests do not trigger duplicate runs.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
