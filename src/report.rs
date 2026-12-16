@@ -21,6 +21,22 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Decodes a fixed-size hex string into `[u8; N]`.
+#[must_use]
+pub fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let bytes = s.as_bytes();
+    for i in 0..N {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 #[derive(Serialize)]
 struct Json<'a> {
     tool: &'static str,

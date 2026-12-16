@@ -30,9 +30,12 @@ use crate::features::{
 use crate::format::Kind;
 use crate::groups::{self, GreenGroup, GroupStats, YellowAlert};
 use crate::knn::{self, CandidatePair, KnnError, KnnOptions, KnnStats, SearchItem};
-use crate::paths::{path_key, volume_prefix};
+use crate::paths::{is_drive_root, is_within, path_key, same_path, volume_prefix};
 use crate::read::{self, Bytes, Opener, ReadError, ReadFile, ReadOptions};
-use crate::scan::{self, FileKey, FoundFile, FsView, ScanOptions, ScanOutcome, ScanProgress};
+use crate::scan::{
+    self, FileKey, FoundFile, FsView, RealFs, ScanOptions, ScanOutcome, ScanProgress,
+};
+use crate::session::{ReviewSession, SessionError};
 use crate::verify::{self, VerifyOptions, VerifyRep, VerifyStats};
 
 /// Errors returned by [`run`].
@@ -1102,116 +1105,435 @@ pub fn run<F: FsView + Opener>(
             report.same_pixels = features::group_same_pixels(&items);
 
             if let Some(s3) = stage3 {
-                progress.set_phase(Phase::Searching);
-                let t = Instant::now();
-                // Collapse `same_pixels` equivalence classes to their canonical representative
-                // (`members[0]`) before kNN so identical-pixel copies in different formats never
-                // fill up `top_k` slots and crowd out true re-encoded or edited neighbors.
-                let mut same_px_non_canon: HashSet<[u8; 32]> = HashSet::new();
-                let mut same_px_emb_fallback: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
-                for group in &report.same_pixels {
-                    let Some(canon) = group.members.first() else {
-                        continue;
-                    };
-                    for m in group.members.iter().skip(1) {
-                        same_px_non_canon.insert(m.content_hash);
-                    }
-                    if !embeddings_map.contains_key(&canon.content_hash)
-                        && let Some(donor) = group
-                            .members
-                            .iter()
-                            .skip(1)
-                            .find(|m| embeddings_map.contains_key(&m.content_hash))
-                    {
-                        same_px_emb_fallback.insert(canon.content_hash, donor.content_hash);
-                    }
-                }
-                let search_items: Vec<SearchItem<'_>> = items
-                    .iter()
-                    .filter(|(_, hash, _)| !same_px_non_canon.contains(hash))
-                    .map(|(path, hash, feat)| {
-                        let emb_key = same_px_emb_fallback.get(hash).unwrap_or(hash);
-                        SearchItem {
-                            hash: *hash,
-                            representative: path.as_path(),
-                            features: feat,
-                            embedding: embeddings_map.get(emb_key),
-                        }
-                    })
-                    .collect();
-                let knn_out = knn::find_candidates(&search_items, &s3.knn, opts.cancel)?;
-                report.stats.searching = t.elapsed();
-                report.stats.knn = knn_out.stats;
-                report.knn_fallback = knn_out.fallback_reason;
-                if knn_out.cancelled {
-                    report.cancelled = true;
-                } else {
-                    report.candidates = knn_out.candidates;
-                }
+                run_stage3_search(
+                    &items,
+                    &embeddings_map,
+                    &s3.knn,
+                    progress,
+                    opts.cancel,
+                    &mut report,
+                )?;
             }
 
             if !report.cancelled
                 && let Some(s4) = opts.stage4
             {
-                progress.set_phase(Phase::Verifying);
-                progress
-                    .to_verify
-                    .store(report.candidates.len() as u64, Ordering::Relaxed);
-                let t = Instant::now();
-                let reps: HashMap<[u8; 32], VerifyRep<'_>> = items
-                    .iter()
-                    .map(|(path, hash, feat)| {
-                        let kind = kinds_by_hash.get(hash).map_or(Kind::Unknown, |&(k, _)| k);
-                        (
-                            *hash,
-                            VerifyRep {
-                                path: path.as_path(),
-                                kind,
-                                features: feat,
-                            },
-                        )
-                    })
-                    .collect();
-                let v_out = verify::verify_candidates(
+                run_stage4_verify_and_group(
                     fs,
-                    &report.candidates,
-                    &reps,
-                    &verify::VerifyContext {
-                        opts: &s4.verify,
-                        read_opts: &opts.read,
-                        decode_threads: opts.decode_threads,
-                        cancel: opts.cancel,
-                        progress: Some(&progress.verified),
-                    },
+                    &items,
+                    &kinds_by_hash,
+                    &s4,
+                    opts,
+                    progress,
+                    &mut report,
                 );
-                report.stats.verify = v_out.stats;
-                if v_out.cancelled {
-                    report.cancelled = true;
-                } else {
-                    let features_ref: HashMap<[u8; 32], &ImageFeatures> =
-                        items.iter().map(|(_, hash, feat)| (*hash, *feat)).collect();
-                    let kind_only: HashMap<[u8; 32], Kind> =
-                        kinds_by_hash.iter().map(|(&h, &(k, _))| (h, k)).collect();
-                    let size_only: HashMap<[u8; 32], u64> =
-                        kinds_by_hash.iter().map(|(&h, &(_, sz))| (h, sz)).collect();
-                    let contents = groups::collect_content_meta(
-                        &report.grouping,
-                        &features_ref,
-                        &kind_only,
-                        &size_only,
-                    );
-                    let grouped =
-                        groups::build_groups(&contents, &report.same_pixels, &v_out.verdicts);
-                    report.stats.groups = grouped.stats;
-                    report.green_groups = grouped.green_groups;
-                    report.yellow_alerts = grouped.yellow_alerts;
-                }
-                report.stats.verifying = t.elapsed();
             }
         }
     }
     progress.set_phase(Phase::Done);
     Ok(report)
+}
+
+fn run_stage3_search(
+    items: &[(PathBuf, [u8; 32], &ImageFeatures)],
+    embeddings_map: &HashMap<[u8; 32], Embedding>,
+    knn_opts: &KnnOptions,
+    progress: &Progress,
+    cancel: &AtomicBool,
+    report: &mut ScanReport,
+) -> Result<(), EngineError> {
+    progress.set_phase(Phase::Searching);
+    let t = Instant::now();
+    // Collapse `same_pixels` equivalence classes to their canonical representative (`members[0]`)
+    // before kNN so identical-pixel copies in different formats never crowd out true re-encoded or
+    // edited neighbors.
+    let mut same_px_non_canon: HashSet<[u8; 32]> = HashSet::new();
+    let mut same_px_emb_fallback: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+    for group in &report.same_pixels {
+        let Some(canon) = group.members.first() else {
+            continue;
+        };
+        for m in group.members.iter().skip(1) {
+            same_px_non_canon.insert(m.content_hash);
+        }
+        if !embeddings_map.contains_key(&canon.content_hash)
+            && let Some(donor) = group
+                .members
+                .iter()
+                .skip(1)
+                .find(|m| embeddings_map.contains_key(&m.content_hash))
+        {
+            same_px_emb_fallback.insert(canon.content_hash, donor.content_hash);
+        }
+    }
+    let search_items: Vec<SearchItem<'_>> = items
+        .iter()
+        .filter(|(_, hash, _)| !same_px_non_canon.contains(hash))
+        .map(|(path, hash, feat)| {
+            let emb_key = same_px_emb_fallback.get(hash).unwrap_or(hash);
+            SearchItem {
+                hash: *hash,
+                representative: path.as_path(),
+                features: feat,
+                embedding: embeddings_map.get(emb_key),
+            }
+        })
+        .collect();
+    let knn_out = knn::find_candidates(&search_items, knn_opts, cancel)?;
+    report.stats.searching = t.elapsed();
+    report.stats.knn = knn_out.stats;
+    report.knn_fallback = knn_out.fallback_reason;
+    if knn_out.cancelled {
+        report.cancelled = true;
+    } else {
+        report.candidates = knn_out.candidates;
+    }
+    Ok(())
+}
+
+fn run_stage4_verify_and_group<F: FsView + Opener>(
+    fs: &F,
+    items: &[(PathBuf, [u8; 32], &ImageFeatures)],
+    kinds_by_hash: &HashMap<[u8; 32], (Kind, u64)>,
+    s4: &Stage4Options,
+    opts: &EngineOptions<'_>,
+    progress: &Progress,
+    report: &mut ScanReport,
+) {
+    progress.set_phase(Phase::Verifying);
+    progress
+        .to_verify
+        .store(report.candidates.len() as u64, Ordering::Relaxed);
+    let t = Instant::now();
+    let reps: HashMap<[u8; 32], VerifyRep<'_>> = items
+        .iter()
+        .map(|(path, hash, feat)| {
+            let kind = kinds_by_hash.get(hash).map_or(Kind::Unknown, |&(k, _)| k);
+            (
+                *hash,
+                VerifyRep {
+                    path: path.as_path(),
+                    kind,
+                    features: feat,
+                },
+            )
+        })
+        .collect();
+    let v_out = verify::verify_candidates(
+        fs,
+        &report.candidates,
+        &reps,
+        &verify::VerifyContext {
+            opts: &s4.verify,
+            read_opts: &opts.read,
+            decode_threads: opts.decode_threads,
+            cancel: opts.cancel,
+            progress: Some(&progress.verified),
+        },
+    );
+    report.stats.verify = v_out.stats;
+    if v_out.cancelled {
+        report.cancelled = true;
+    } else {
+        let features_ref: HashMap<[u8; 32], &ImageFeatures> =
+            items.iter().map(|(_, hash, feat)| (*hash, *feat)).collect();
+        let kind_only: HashMap<[u8; 32], Kind> =
+            kinds_by_hash.iter().map(|(&h, &(k, _))| (h, k)).collect();
+        let size_only: HashMap<[u8; 32], u64> =
+            kinds_by_hash.iter().map(|(&h, &(_, sz))| (h, sz)).collect();
+        let contents =
+            groups::collect_content_meta(&report.grouping, &features_ref, &kind_only, &size_only);
+        let grouped = groups::build_groups(&contents, &report.same_pixels, &v_out.verdicts);
+        report.stats.groups = grouped.stats;
+        report.green_groups = grouped.green_groups;
+        report.yellow_alerts = grouped.yellow_alerts;
+    }
+    report.stats.verifying = t.elapsed();
+}
+
+// ---- Unified ScanJob seam shared by CLI (`main.rs`) and UI (`workspace.rs`) ----------------
+
+/// High-level scan job configuration shared by both the CLI and desktop UI so safety checks
+/// (`is_drive_root`, output paths outside scanned roots, model discovery, cache & session saving)
+/// stay in one single source of truth.
+#[derive(Debug, Clone)]
+pub struct ScanJobConfig {
+    pub roots: Vec<PathBuf>,
+    pub exclude: Vec<PathBuf>,
+    pub cache_path: PathBuf,
+    pub session_path: Option<PathBuf>,
+    /// Extra output files (e.g. JSON/CSV reports) checked for non-existence and root isolation.
+    pub report_outputs: Vec<(&'static str, PathBuf)>,
+    pub read: ReadOptions,
+    pub decode: bool,
+    pub decode_threads: usize,
+    pub run_stage3: bool,
+    pub run_stage4: bool,
+    pub model_path: Option<PathBuf>,
+    pub embed_ep: EpPreference,
+    pub embed_min_side: u32,
+    pub knn: KnnOptions,
+    pub verify: VerifyOptions,
+    pub allow_drive_root: bool,
+}
+
+/// Validated absolute paths ready for [`run_scan_job`].
+#[derive(Debug, Clone)]
+pub struct ValidatedScanJob {
+    pub roots: Vec<PathBuf>,
+    pub exclude: Vec<PathBuf>,
+    pub cache_path: PathBuf,
+    pub session_path: Option<PathBuf>,
+    pub report_outputs: Vec<(&'static str, PathBuf)>,
+    pub model_path: Option<PathBuf>,
+}
+
+/// Result of [`run_scan_job`].
+#[derive(Debug)]
+pub struct ScanJobOutcome {
+    pub validated: ValidatedScanJob,
+    pub report: ScanReport,
+    pub warnings: Vec<String>,
+}
+
+/// Errors returned while validating or executing a [`ScanJobConfig`].
+#[derive(Debug)]
+pub enum ScanJobError {
+    EmptyRoots,
+    NotAFolder(PathBuf),
+    DriveRootNotAllowed(PathBuf),
+    OutputExists(PathBuf),
+    OutputParentMissing {
+        what: &'static str,
+        path: PathBuf,
+    },
+    OutputInsideRoot {
+        what: &'static str,
+        path: PathBuf,
+        root: PathBuf,
+    },
+    DuplicateOutput(PathBuf),
+    Io(std::io::Error),
+    Engine(EngineError),
+    Session(SessionError),
+}
+
+impl std::fmt::Display for ScanJobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyRoots => f.write_str("scan needs at least one folder"),
+            Self::NotAFolder(p) => write!(f, "not a folder: {}", p.display()),
+            Self::DriveRootNotAllowed(p) => write!(
+                f,
+                "{} is a whole drive: pass --allow-drive-root to scan it",
+                p.display()
+            ),
+            Self::OutputExists(p) => {
+                write!(
+                    f,
+                    "{} already exists (reports never overwrite)",
+                    p.display()
+                )
+            }
+            Self::OutputParentMissing { what, path } => {
+                write!(
+                    f,
+                    "the folder of the {what} does not exist: {}",
+                    path.display()
+                )
+            }
+            Self::OutputInsideRoot { what, path, root } => write!(
+                f,
+                "the {what} {} is inside the scanned folder {}: put it elsewhere",
+                path.display(),
+                root.display()
+            ),
+            Self::DuplicateOutput(p) => write!(f, "{} is given twice", p.display()),
+            Self::Io(e) => write!(f, "scan I/O error: {e}"),
+            Self::Engine(e) => write!(f, "{e}"),
+            Self::Session(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScanJobError {}
+
+impl From<std::io::Error> for ScanJobError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<EngineError> for ScanJobError {
+    fn from(e: EngineError) -> Self {
+        Self::Engine(e)
+    }
+}
+
+impl From<CacheError> for ScanJobError {
+    fn from(e: CacheError) -> Self {
+        Self::Engine(EngineError::Cache(e))
+    }
+}
+
+impl From<EmbedError> for ScanJobError {
+    fn from(e: EmbedError) -> Self {
+        Self::Engine(EngineError::Embed(e))
+    }
+}
+
+impl From<SessionError> for ScanJobError {
+    fn from(e: SessionError) -> Self {
+        Self::Session(e)
+    }
+}
+
+/// Validates every root, exclusion, cache, session, and report path for a [`ScanJobConfig`]
+/// before opening any file or database.
+///
+/// # Errors
+/// Returns [`ScanJobError`] if any root is invalid/whole-drive, if any output lies inside a
+/// scanned root, if two outputs collide, or if an explicit SSCD model path is missing.
+pub fn validate_scan_job(cfg: &ScanJobConfig) -> Result<ValidatedScanJob, ScanJobError> {
+    if cfg.roots.is_empty() {
+        return Err(ScanJobError::EmptyRoots);
+    }
+    let mut roots = Vec::with_capacity(cfg.roots.len());
+    for r in &cfg.roots {
+        let abs = std::path::absolute(r)?;
+        if !std::fs::metadata(&abs).is_ok_and(|m| m.is_dir()) {
+            return Err(ScanJobError::NotAFolder(abs));
+        }
+        if is_drive_root(&abs) && !cfg.allow_drive_root {
+            return Err(ScanJobError::DriveRootNotAllowed(abs));
+        }
+        roots.push(abs);
+    }
+    let exclude: Vec<PathBuf> = cfg
+        .exclude
+        .iter()
+        .map(std::path::absolute)
+        .collect::<Result<_, _>>()?;
+    let cache_path = std::path::absolute(&cfg.cache_path)?;
+    let mut outputs: Vec<(&'static str, PathBuf)> = vec![("cache", cache_path.clone())];
+    let session_path = match &cfg.session_path {
+        Some(p) => {
+            let abs = std::path::absolute(p)?;
+            outputs.push(("session", abs.clone()));
+            Some(abs)
+        }
+        None => None,
+    };
+    let mut report_outputs = Vec::with_capacity(cfg.report_outputs.len());
+    for &(what, ref out) in &cfg.report_outputs {
+        let abs = std::path::absolute(out)?;
+        if abs.try_exists()? {
+            return Err(ScanJobError::OutputExists(abs));
+        }
+        if !abs.parent().is_some_and(Path::is_dir) {
+            return Err(ScanJobError::OutputParentMissing { what, path: abs });
+        }
+        outputs.push((what, abs.clone()));
+        report_outputs.push((what, abs));
+    }
+    for (i, &(what, ref out)) in outputs.iter().enumerate() {
+        if let Some(root) = roots.iter().find(|r| is_within(out, r)) {
+            return Err(ScanJobError::OutputInsideRoot {
+                what,
+                path: out.clone(),
+                root: root.clone(),
+            });
+        }
+        if outputs[..i].iter().any(|(_, o)| same_path(o, out)) {
+            return Err(ScanJobError::DuplicateOutput(out.clone()));
+        }
+    }
+    let model_path = if cfg.decode && cfg.run_stage3 {
+        embed::discover_model(cfg.model_path.as_deref())?
+    } else {
+        None
+    };
+    Ok(ValidatedScanJob {
+        roots,
+        exclude,
+        cache_path,
+        session_path,
+        report_outputs,
+        model_path,
+    })
+}
+
+/// Validates and runs a complete Stage 1–4 scan job on `RealFs`, opening the cache, checkpointing
+/// on completion, and persisting the SQLite [`ReviewSession`] when `session_path` is set.
+///
+/// # Errors
+/// Returns [`ScanJobError`] on validation, cache, engine, or session save failure.
+pub fn run_scan_job(
+    cfg: &ScanJobConfig,
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> Result<ScanJobOutcome, ScanJobError> {
+    let validated = validate_scan_job(cfg)?;
+    if let Some(dir) = validated
+        .cache_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut cache = Cache::open(&validated.cache_path)?;
+
+    let stage3 = if cfg.decode && cfg.run_stage3 {
+        Some(Stage3Options {
+            model_path: validated.model_path.as_deref(),
+            embed_ep: cfg.embed_ep,
+            batch_size: DEFAULT_BATCH_SIZE,
+            min_side: cfg.embed_min_side,
+            knn: cfg.knn,
+        })
+    } else {
+        None
+    };
+    let stage4 = if stage3.is_some() && cfg.run_stage4 {
+        Some(Stage4Options { verify: cfg.verify })
+    } else {
+        None
+    };
+
+    let opts = EngineOptions {
+        roots: &validated.roots,
+        exclude: &validated.exclude,
+        read: cfg.read,
+        decode: cfg.decode,
+        decode_threads: cfg.decode_threads,
+        stage3,
+        stage4,
+        batch: 5000,
+        cancel,
+        progress,
+    };
+    let report = run(&RealFs, &mut cache, &opts, |_, _| {})?;
+    let mut warnings = Vec::new();
+    if let Some(msg) = &report.embed_fallback {
+        warnings.push(msg.clone());
+    }
+    if let Some(msg) = &report.knn_fallback {
+        warnings.push(msg.clone());
+    }
+    if !report.cancelled
+        && let Some(sess_path) = &validated.session_path
+    {
+        if let Some(dir) = sess_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut sess = ReviewSession::open(sess_path)?;
+        sess.save_scan(&validated.roots, &report)?;
+    }
+    Ok(ScanJobOutcome {
+        validated,
+        report,
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -1785,5 +2107,86 @@ mod tests {
             prop_assert!(opened_first + resumed.opens >= n);
             prop_assert_eq!(resumed.report.grouping, expected);
         }
+    }
+
+    #[test]
+    fn validate_scan_job_enforces_root_isolation_and_drive_root_guard() {
+        let dir =
+            std::env::temp_dir().join(format!("mediadiff-scanjob-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_cfg =
+            |roots: Vec<PathBuf>, cache: PathBuf, session: Option<PathBuf>| ScanJobConfig {
+                roots,
+                exclude: Vec::new(),
+                cache_path: cache,
+                session_path: session,
+                report_outputs: Vec::new(),
+                read: ReadOptions::default(),
+                decode: true,
+                decode_threads: 0,
+                run_stage3: false,
+                run_stage4: false,
+                model_path: None,
+                embed_ep: EpPreference::Auto,
+                embed_min_side: EMBED_MIN_SIDE,
+                knn: KnnOptions::default(),
+                verify: VerifyOptions::default(),
+                allow_drive_root: false,
+            };
+
+        // 1. Empty roots rejected.
+        let c_empty = make_cfg(Vec::new(), dir.join("cache.sqlite"), None);
+        assert!(matches!(
+            validate_scan_job(&c_empty),
+            Err(ScanJobError::EmptyRoots)
+        ));
+
+        // 2. Cache inside scanned folder rejected.
+        let c_inside = make_cfg(vec![dir.clone()], dir.join("cache.sqlite"), None);
+        assert!(matches!(
+            validate_scan_job(&c_inside),
+            Err(ScanJobError::OutputInsideRoot { what: "cache", .. })
+        ));
+
+        // 3. Session colliding with cache rejected.
+        let ext_cache = std::env::temp_dir().join(format!(
+            "mediadiff-scanjob-cache-{}.sqlite",
+            std::process::id()
+        ));
+        let c_dup = make_cfg(
+            vec![dir.clone()],
+            ext_cache.clone(),
+            Some(ext_cache.clone()),
+        );
+        assert!(matches!(
+            validate_scan_job(&c_dup),
+            Err(ScanJobError::DuplicateOutput(_))
+        ));
+
+        // 4. Whole drive root rejected unless allow_drive_root is true.
+        #[cfg(windows)]
+        {
+            let drive = dir.components().take(2).collect::<PathBuf>();
+            let c_drive = make_cfg(vec![drive], ext_cache.clone(), None);
+            assert!(matches!(
+                validate_scan_job(&c_drive),
+                Err(ScanJobError::DriveRootNotAllowed(_))
+            ));
+        }
+
+        // 5. Valid configuration succeeds.
+        let ext_sess = std::env::temp_dir().join(format!(
+            "mediadiff-scanjob-sess-{}.sqlite",
+            std::process::id()
+        ));
+        let c_ok = make_cfg(vec![dir.clone()], ext_cache, Some(ext_sess));
+        let v = validate_scan_job(&c_ok).unwrap();
+        assert_eq!(v.roots.len(), 1);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test cleanup of its own temporary folder"
+        )]
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

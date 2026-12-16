@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::groups::GreenGroup;
 use crate::paths::{is_within, path_key, volume_prefix};
-use crate::report::hex;
+use crate::report::{hex, parse_hex};
 use crate::scan::FileKey;
 
 /// Manifest format version.
@@ -882,21 +882,6 @@ pub fn read_manifest(path: &Path) -> Result<BatchManifest, ActionError> {
     parse_manifest_bytes(&data)
 }
 
-/// Decodes a 64-character lowercase hex BLAKE3 hash.
-fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = s.as_bytes();
-    for i in 0..32 {
-        let hi = (bytes[i * 2] as char).to_digit(16)?;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Some(out)
-}
-
 fn has_parent_dir(p: &Path) -> bool {
     p.components().any(|c| matches!(c, Component::ParentDir))
 }
@@ -958,7 +943,7 @@ pub fn undo_manifest<B: ActionBackend>(backend: &B, manifest: &BatchManifest) ->
                     ));
                     continue;
                 }
-                let Some(expected_hash) = decode_hex_32(&entry.hash_hex) else {
+                let Some(expected_hash) = parse_hex::<32>(&entry.hash_hex) else {
                     out.failed += 1;
                     out.errors
                         .push(format!("invalid hash in manifest for {}", dst.display()));

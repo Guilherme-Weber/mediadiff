@@ -479,13 +479,7 @@ pub fn build_groups(
 
     // Sort green groups with highest-certainty tiers first (`Exact` -> `SamePixels` ->
     // `Reencoded`), then descending reclaimable bytes, extra copies, and anchor hash.
-    green_groups.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| b.extra_bytes().cmp(&a.extra_bytes()))
-            .then_with(|| b.extra_copies().cmp(&a.extra_copies()))
-            .then_with(|| a.members[0].content_hash.cmp(&b.members[0].content_hash))
-    });
+    sort_green_groups(&mut green_groups);
     for (i, g) in green_groups.iter_mut().enumerate() {
         g.id = (i + 1) as u64;
     }
@@ -608,6 +602,23 @@ pub fn build_groups(
         yellow_alerts,
         stats,
     }
+}
+
+/// Sorts green groups in canonical review order: highest-certainty tier first
+/// (`Exact` -> `SamePixels` -> `Reencoded`), then descending reclaimable bytes, extra copies,
+/// and anchor hash. Preserves each group's existing `id`.
+pub fn sort_green_groups(groups: &mut [GreenGroup]) {
+    groups.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| b.extra_bytes().cmp(&a.extra_bytes()))
+            .then_with(|| b.extra_copies().cmp(&a.extra_copies()))
+            .then_with(|| {
+                let ha = a.members.first().map(|m| m.content_hash);
+                let hb = b.members.first().map(|m| m.content_hash);
+                ha.cmp(&hb)
+            })
+    });
 }
 
 /// Deterministic total-order comparison for choosing the best direct green edge between two

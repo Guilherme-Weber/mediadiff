@@ -32,3 +32,4 @@ pub mod verify;
 pub mod wic;
 #[cfg(windows)]
 pub mod win;
+pub mod workspace;
