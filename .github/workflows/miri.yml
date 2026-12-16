@@ -1,0 +1,48 @@
+name: miri
+
+# Pure-Rust parsers and Win32 record decoders under Miri (pinned nightly): checks every read for
+# out-of-bounds access, misalignment, uninitialized bytes, and aliasing (Stacked Borrows). Win32
+# FFI calls cannot run under Miri and are covered by the regular Windows test suite.
+on:
+  schedule:
+    - cron: '43 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MIRI_TOOLCHAIN: nightly-2026-12-10
+
+jobs:
+  miri:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:MIRI_TOOLCHAIN --profile minimal --component miri,rust-src
+          if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
+          cargo "+$env:MIRI_TOOLCHAIN" miri setup
+          if ($LASTEXITCODE -ne 0) { throw 'miri setup failed' }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af35729047b0fab8f12e0 # v2.9.3
+        with:
+          key: miri-${{ env.MIRI_TOOLCHAIN }}
+      - name: Pure parsers under Miri
+        shell: pwsh
+        run: |
+          cargo "+$env:MIRI_TOOLCHAIN" miri test --locked --lib -- `
+            format::tests:: `
+            header::tests:: `
+            features::tests:: `
+            paths::tests:: `
+            win::tests::a_cut_record_ends_the_parse `
+            win::tests::offsets_match_the_windows_struct `
+            win::tests::only_name_surrogates_are_links `
+            win::tests::parses_a_chain_of_records `
+            actions::tests::undo_refuses_traversal_and_paths_outside_manifest_roots
+          if ($LASTEXITCODE -ne 0) { throw 'miri found a problem' }

@@ -1,0 +1,42 @@
+name: fuzz
+
+# Weekly cargo-fuzz run (fuzz/, libFuzzer + AddressSanitizer) across all 6 parser targets.
+# A crash uploads the failing input as `fuzz-artifacts` so it can become a regression test.
+on:
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain nightly (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af35729047b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - name: cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Fuzz (5 min per target)
+        shell: pwsh
+        run: ./scripts/fuzz.ps1 -Seconds 300
+      - name: Failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

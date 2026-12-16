@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     Packages a portable Windows x64 release archive of mediadiff with app-local runtime DLLs and SHA-256 checksums.
@@ -41,9 +42,9 @@ try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'models') | Out-Null
 
-    # Copy executable and top-level docs.
+    # Copy executable and top-level docs (English and Brazilian Portuguese).
     Copy-Item $exe (Join-Path $stageDir 'mediadiff.exe')
-    foreach ($doc in @('README.md', 'CHANGELOG.md', 'LICENSE')) {
+    foreach ($doc in @('README.md', 'README.pt-BR.md', 'CHANGELOG.md', 'CHANGELOG.pt-BR.md', 'SECURITY.md', 'LICENSE')) {
         $src = Join-Path $repoRoot $doc
         if (Test-Path $src) {
             Copy-Item $src (Join-Path $stageDir $doc)
