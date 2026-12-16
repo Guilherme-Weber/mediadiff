@@ -7,6 +7,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [0.1.1] - 2026-12-15
 
+### Corrigido
+
+- **Crash `RefCell already mutably borrowed` na interface desktop ao abrir sessão, concluir varredura, navegar com setas ou alternar revisado.** Empréstimos diretos `RefCell::borrow_mut()` dentro de expressões `match` e cadeias `if let` em `src/gui.rs` permaneciam ativos durante chamadas `refresh_*`. Todo acesso de estado no adaptador agora passa pelos helpers com escopo fechado `with_state` / `with_state_mut` (impostos pelo `clippy.toml`) e é validado por testes headless dos callbacks Slint.
+
 ### Alterado
 
 - **Dependências atualizadas respeitando o cooldown de 7 dias.** Atualizadas `windows-sys` (`0.61.2` para `0.101.0`, alinhada ao `windows 0.101.0`), `moxcms` (`0.8.1` para `0.9.2`), `serde` (`1.0.228` para `1.0.230`) e crates transitivas (`getrandom 0.4.4`, `r-efi 7.2.0`, `schannel 0.1.31`, `unicode-segmentation 1.14.0`).
