@@ -29,13 +29,13 @@ Folders (read-only)
      SQLite WAL ReviewSession ("mdss") + UI-agnostic ReviewWorkspace
      Green-only ActionPlan -> survivor guard -> TOCTOU BLAKE3 -> Recycle Bin / Move + Undo
   │
-  ▼  Thin UI adapters: gui.rs + ui/app.slint (Slint 1.19.1 now; GPUI planned in docs/gpui-migration-plan.md)
+  ▼  Thin GPUI Kit 1.0.0 adapter: src/gpui_ui/{mod.rs, theme.rs, lists.rs, comparer.rs, settings.rs} (ADR 0002)
 ```
 
 ## Key seams
 
-- **`ScanJob` (`src/engine.rs`):** `validate_scan_job` and `run_scan_job` form the single entry point shared by CLI (`src/main.rs`) and desktop UI (`src/gui.rs`). Both enforce the whole-drive guard (`is_drive_root`), keep caches/sessions/reports outside scanned roots, discover `sscd_disc_mixup.onnx`, checkpoint the SQLite cache, and surface GPU/CPU fallback warnings.
-- **`ReviewWorkspace` (`src/workspace.rs`):** Owns all interactive review state, `disposed_keys` hydration from non-undone manifests, live survivor checks, Folder A x Folder B `QualityDowngrade` confirmation, action execution/undo generic over `ActionBackend`, and the background preview/metadata worker. This lets tests exercise the full multi-batch lifecycle headlessly without launching Slint.
+- **`ScanJob` (`src/engine.rs`):** `validate_scan_job` and `run_scan_job` form the single entry point shared by CLI (`src/main.rs`) and desktop UI (`src/gpui_ui/`). Both enforce the whole-drive guard (`is_drive_root`), keep caches/sessions/reports outside scanned roots, discover `sscd_disc_mixup.onnx`, checkpoint the SQLite cache, and surface GPU/CPU fallback warnings.
+- **`ReviewWorkspace` (`src/workspace.rs`):** Owns all interactive review state, `disposed_keys` hydration from non-undone manifests, live survivor checks, Folder A x Folder B `QualityDowngrade` confirmation, action execution/undo generic over `ActionBackend`, and cached file `mtime` / `CopyMetadata` (`EXIF`/`ICC`/`XMP`) for comparer display. This lets tests exercise the full multi-batch lifecycle headlessly without launching a window.
 - **`FsView` + `Opener` (`src/scan.rs`, `src/read.rs`) and `ActionBackend` (`src/actions.rs`):** Platform filesystem and Recycle Bin calls sit behind traits with in-memory fakes (`MemFs`, `MemActionBackend`) so `proptest` and unit tests run deterministically in milliseconds.
 
 ## SQLite stores
@@ -55,6 +55,5 @@ Rules in [clippy.toml](../clippy.toml) and [Cargo.toml](../Cargo.toml) reject vi
 - `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, and `rename` are disallowed; only `src/actions.rs` carries audited `#[expect]` sites (post-verification source removal on cross-volume move and empty-folder tidy-up during undo).
 - `std::fs::File::create` and `std::fs::write` are disallowed to prevent accidental truncation; outputs use `OpenOptions::new().write(true).create_new(true)`.
 - `Path::exists` and `std::process::exit` are disallowed; code uses `Path::try_exists` and returns `ExitCode`.
-- `RefCell::borrow` and `RefCell::borrow_mut` are disallowed outside `src/gui.rs`'s scoped `with_state` / `with_state_mut` helpers so borrows never stay alive across `match`, `if let`, or UI callbacks.
 
-Stage-by-stage design notes and benchmarks live in `docs/stage1-scan.md` through `docs/stage6-hardening.md`.
+Stage-by-stage design notes and benchmarks live in `docs/stage1-scan.md` through `docs/stage6-hardening.md`, and architectural decisions live in `docs/adr/` (`ADR 0001` SQLite WAL cache, `ADR 0002` GPUI Kit migration).

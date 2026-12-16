@@ -32,6 +32,9 @@ fuzz_target!(|data: &[u8]| {
         center_y: cy,
     };
     let _ = z.slice_viewport(&img);
+    // Malformed/truncated buffers must never panic in compare_frame or register_crop.
+    let _ = verify::compare_frame(&img, &img, alpha, tiny);
+    let _ = verify::register_crop(&img, &img, alpha, true);
 
     let full_len = (w as usize) * (h as usize) * 4;
     if w > 0 && h > 0 && img.rgba.len() >= full_len {
@@ -41,6 +44,7 @@ fuzz_target!(|data: &[u8]| {
             rgba: img.rgba[..full_len].to_vec(),
         };
         let _ = verify::compare_frame(&valid, &valid, alpha, tiny);
+        let _ = verify::register_crop(&valid, &valid, alpha, true);
         let _ = comparer::diff_heatmap(&valid, &valid, orient);
     }
 });

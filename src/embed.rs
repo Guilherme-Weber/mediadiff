@@ -471,7 +471,14 @@ impl SscdEmbedder {
             return Ok(Vec::new());
         }
         let side = EMBED_SIZE as usize;
-        let expected_in = count * 3 * side * side;
+        let expected_in = count
+            .checked_mul(3)
+            .and_then(|v| v.checked_mul(side))
+            .and_then(|v| v.checked_mul(side))
+            .ok_or(EmbedError::InvalidInput {
+                expected: usize::MAX,
+                got: chw_batch.len(),
+            })?;
         if chw_batch.len() != expected_in {
             return Err(EmbedError::InvalidInput {
                 expected: expected_in,
@@ -480,8 +487,19 @@ impl SscdEmbedder {
         }
         let input = Tensor::from_array(([count, 3, side, side], chw_batch.into_boxed_slice()))?;
         let outputs = self.session.run(ort::inputs![input])?;
+        if outputs.len() < 1 {
+            return Err(EmbedError::InvalidOutputShape {
+                expected: count.saturating_mul(EMBED_DIM),
+                got: 0,
+            });
+        }
         let (_, raw) = outputs[0].try_extract_tensor::<f32>()?;
-        let expected_out = count * EMBED_DIM;
+        let expected_out = count
+            .checked_mul(EMBED_DIM)
+            .ok_or(EmbedError::InvalidOutputShape {
+                expected: usize::MAX,
+                got: raw.len(),
+            })?;
         if raw.len() != expected_out {
             return Err(EmbedError::InvalidOutputShape {
                 expected: expected_out,

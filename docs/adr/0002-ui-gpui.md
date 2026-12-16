@@ -86,3 +86,8 @@ when Slint is removed for `v0.2.0`):
   toolchain upgrade without a timely upstream fix, or
 - an unmitigated security vulnerability (`RUSTSEC` CVE or unsoundness) appears in the `gpui-kit`
   dependency tree.
+
+## Erratum (2026-12-16)
+
+- **Audit ignore count after Slint removal:** Removing Slint eliminated 7 Slint ignores, while `gpui-kit 1.0.0` retains **5** non-security `unmaintained` advisories in root `Cargo.lock` (`RUSTSEC-2024-0436` `paste 1.0.15`, `RUSTSEC-2026-0192` `ttf-parser 0.25.1`, and Linux-only `RUSTSEC-2026-0370`/`0371`/`0372` `zvariant`/`zbus_names`/`zvariant_derive`; `0` CVEs, `0` unsoundness). Gating GPUI behind `default = ["ui"]` drops all 5 from `fuzz/Cargo.lock` and keeps Miri independent of GPUI.
+- **Zoom/pan path in `v0.2.0`:** Zoom and pan currently re-slice the cached 512 px preview via `ZoomState::slice_viewport` before uploading a GPUI `RenderImage`; GPU-native UV crop remains an optional post-`v0.2.0` refinement if higher-resolution previews need it.

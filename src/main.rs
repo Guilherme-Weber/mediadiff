@@ -1,7 +1,7 @@
 //! mediadiff command line & desktop UI (Stage 5):
 //! - `mediadiff scan <folder>...` runs Stages 1–4 read-only and optionally saves a SQLite review
 //!   session (`--session <file>`) or JSON/CSV report.
-//! - `mediadiff ui [--session <file>]` opens the Slint desktop review interface (pt-BR / English).
+//! - `mediadiff ui [--session <file>]` opens the GPUI desktop review interface (English / pt-BR).
 //! - `mediadiff undo <manifest.json>` safely restores a moved action batch from its manifest.
 
 use std::io::{IsTerminal, Write};
@@ -22,6 +22,7 @@ use mediadiff::read::ReadOptions;
 use mediadiff::report;
 use mediadiff::session::ReviewSession;
 use mediadiff::verify::{CropMode, VerifyOptions};
+#[cfg(feature = "ui")]
 use mediadiff::workspace::UiOptions;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -87,6 +88,13 @@ struct Args {
     allow_drive_root: bool,
 }
 
+#[cfg_attr(
+    not(feature = "ui"),
+    expect(
+        dead_code,
+        reason = "UI flags stay parsed for CLI compatibility when built without the ui feature"
+    )
+)]
 struct UiArgs {
     session: Option<PathBuf>,
     cache: Option<PathBuf>,
@@ -279,9 +287,8 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "ui")]
 fn run_ui_cmd(args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(windows)]
-    mediadiff::win::detach_owned_console();
     let cache_path = std::path::absolute(match &args.cache {
         Some(p) => p.clone(),
         None => default_cache()?,
@@ -294,28 +301,19 @@ fn run_ui_cmd(args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(p) => Some(std::path::absolute(p)?),
         None => None,
     };
-    let opts = UiOptions {
+    #[cfg(windows)]
+    mediadiff::win::detach_owned_console();
+    mediadiff::gpui_ui::run_ui(&UiOptions {
         initial_session,
         cache_path,
         model_path,
         lang: args.lang,
-    };
-    #[cfg(feature = "ui-gpui")]
-    {
-        mediadiff::gpui_ui::run_ui(&opts)
-    }
-    #[cfg(all(not(feature = "ui-gpui"), feature = "ui-slint"))]
-    {
-        mediadiff::gui::run_ui(&opts)
-    }
-    #[cfg(all(not(feature = "ui-gpui"), not(feature = "ui-slint")))]
-    {
-        let _ = opts;
-        Err(
-            "mediadiff was built without a desktop UI backend (enable `ui-gpui` or `ui-slint`)"
-                .into(),
-        )
-    }
+    })
+}
+
+#[cfg(not(feature = "ui"))]
+fn run_ui_cmd(_args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
+    Err("this binary was built without the desktop UI (`--features ui`)".into())
 }
 
 fn run_undo_cmd(args: &UndoArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {

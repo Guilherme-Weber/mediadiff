@@ -156,6 +156,21 @@ impl ImageLru {
         self.used_bytes
     }
 
+    /// Returns true if `path` is currently cached without updating recency order.
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        self.map.contains_key(&path_key(path))
+    }
+
+    /// Removes `path` from the LRU cache if present (e.g. after moving or recycling the file).
+    pub fn remove(&mut self, path: &Path) {
+        let key = path_key(path);
+        if let Some((_, old_sz)) = self.map.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_sz);
+            self.order.retain(|k| k != &key);
+        }
+    }
+
     /// Inserts an already-decoded image into the LRU cache (primarily for tests or preloads).
     pub fn insert(&mut self, path: &Path, img: Arc<RgbaImage>) {
         let key = path_key(path);

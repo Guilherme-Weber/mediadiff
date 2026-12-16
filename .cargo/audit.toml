@@ -5,18 +5,12 @@ deny = ["warnings"]
 quiet = false
 
 [advisories]
-# Non-security `unmaintained` warnings pulled in transitively by `slint 1.19.1`
-# (zero CVEs / zero unsoundness; no fixed upstream upgrade available yet).
-# Remove once Slint drops them or when migrating the UI off Slint.
+# Non-security `unmaintained` advisories pulled transitively by `gpui-kit 1.0.0` (ADR 0002).
+# Zero CVEs / zero unsoundness; no fixed upstream upgrades available yet.
 ignore = [
-    "RUSTSEC-2025-0141", # bincode 2.0.1 <- typed-index-collections <- i-slint-compiler (build-time)
-    "RUSTSEC-2026-0192", # ttf-parser 0.24.1 <- sctk-adwaita <- winit (Linux-only Wayland dep)
-    "RUSTSEC-2026-0370", # zvariant 5.15.1 <- zbus <- i-slint-backend-winit (Linux-only D-Bus dep)
-    "RUSTSEC-2026-0371", # zbus_names 4.3.5 <- zbus <- i-slint-backend-winit (Linux-only D-Bus dep)
-    "RUSTSEC-2026-0372", # zvariant_derive 5.15.1 <- zbus <- i-slint-backend-winit (Linux-only D-Bus dep)
-    "RUSTSEC-2026-0441", # pin-utils 0.1.1 <- spin_on <- slint-build / slint-macros
-    "RUSTSEC-2026-0543", # chrono 0.4.45 <- i-slint-core
-    # Non-security `unmaintained` compile-time proc-macro pulled by `gpui-component 1.0.0` (ADR 0002).
-    # Replaces the 7 Slint advisories above once Slint is removed in Phase D.
     "RUSTSEC-2024-0436", # paste 1.0.15 <- gpui-component 1.0.0 / rav1e
+    "RUSTSEC-2026-0192", # ttf-parser 0.25.1 <- gpui 0.3.0 / fontdb
+    "RUSTSEC-2026-0370", # zvariant 5.15.1 <- gpui_platform_linux / accesskit_unix (Linux-only)
+    "RUSTSEC-2026-0371", # zbus_names 4.3.5 <- gpui_platform_linux / accesskit_unix (Linux-only)
+    "RUSTSEC-2026-0372", # zvariant_derive 5.15.1 <- gpui_platform_linux / accesskit_unix (Linux-only)
 ]

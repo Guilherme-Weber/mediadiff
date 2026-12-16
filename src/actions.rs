@@ -233,8 +233,19 @@ pub fn plan_actions(
     action: ActionKind,
 ) -> Result<ActionPlan, ActionError> {
     if let ActionKind::MoveTo { dest_root } = &action {
+        if has_parent_dir(dest_root) {
+            return Err(ActionError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "move destination must not contain '..': {}",
+                    dest_root.display()
+                ),
+            )));
+        }
+        let norm_dest = std::path::absolute(dest_root).unwrap_or_else(|_| dest_root.clone());
         for r in roots {
-            if is_within(dest_root, r) {
+            let norm_root = std::path::absolute(r).unwrap_or_else(|_| r.clone());
+            if is_within(dest_root, r) || is_within(&norm_dest, &norm_root) {
                 return Err(ActionError::DestInsideRoot {
                     dest: dest_root.clone(),
                     root: r.clone(),
@@ -251,49 +262,50 @@ pub fn plan_actions(
         struct PhysSlot<'a> {
             hash: [u8; 32],
             paths: &'a [PathBuf],
+            marked_paths: Vec<PathBuf>,
             size: u64,
             file_key: Option<FileKey>,
-            discarded: bool,
         }
         let mut slots: Vec<PhysSlot<'_>> = Vec::new();
         for m in &g.members {
             for copy in &m.copies {
-                // A physical copy is considered discarded if ANY of its paths (hard links) is
-                // marked for disposal; for safety, if all paths of the copy are not discarded,
-                // only treat it as surviving when ALL its paths remain untouched.
-                let any_discarded = copy
+                // Only count a physical copy as surviving when ALL its hard-link paths remain
+                // untouched, while only acting on the specific paths explicitly marked for disposal.
+                let marked_paths: Vec<PathBuf> = copy
                     .paths
                     .iter()
-                    .any(|p| discard_path_keys.contains(&path_key(p)));
+                    .filter(|p| discard_path_keys.contains(&path_key(p)))
+                    .cloned()
+                    .collect();
                 slots.push(PhysSlot {
                     hash: m.content_hash,
                     paths: &copy.paths,
+                    marked_paths,
                     size: copy.size,
                     file_key: copy.file_key,
-                    discarded: any_discarded,
                 });
             }
         }
 
-        let discarded_count = slots.iter().filter(|s| s.discarded).count();
+        let discarded_count = slots.iter().filter(|s| !s.marked_paths.is_empty()).count();
         if discarded_count == 0 {
             continue;
         }
         let survivors: Vec<([u8; 32], Vec<PathBuf>)> = slots
             .iter()
-            .filter(|s| !s.discarded)
+            .filter(|s| s.marked_paths.is_empty())
             .map(|s| (s.hash, s.paths.to_vec()))
             .collect();
         if survivors.is_empty() {
             return Err(ActionError::NoSurvivor { group_id: g.id });
         }
 
-        for s in slots.into_iter().filter(|s| s.discarded) {
+        for s in slots.into_iter().filter(|s| !s.marked_paths.is_empty()) {
             total_bytes = total_bytes.saturating_add(s.size);
             items.push(PlannedItem {
                 group_id: g.id,
                 content_hash: s.hash,
-                paths: s.paths.to_vec(),
+                paths: s.marked_paths,
                 size: s.size,
                 file_key: s.file_key,
                 survivors: survivors.clone(),
@@ -316,13 +328,18 @@ pub fn relative_dest_path(src: &Path, roots: &[PathBuf], dest_root: &Path) -> Pa
     let mut best_rel: Option<PathBuf> = None;
     let mut best_root_len = 0usize;
     for r in roots {
-        if is_within(src, r)
-            && let Ok(rel) = src.strip_prefix(r)
-        {
+        if is_within(src, r) {
+            let rel = src.strip_prefix(r).map_or_else(
+                |_| {
+                    let r_count = r.components().count();
+                    src.components().skip(r_count).collect()
+                },
+                Path::to_path_buf,
+            );
             let rlen = path_key(r).len();
             if rlen >= best_root_len {
                 best_root_len = rlen;
-                best_rel = Some(rel.to_path_buf());
+                best_rel = Some(rel);
             }
         }
     }
@@ -384,8 +401,18 @@ pub trait ActionBackend {
     /// Reads file size and computes its current BLAKE3 content hash (`Ok(None)` if missing).
     ///
     /// # Errors
-    /// On an I/O read error other than `NotFound`.
+    /// On an I/O read error other than `NotFound` (including refusing symlinks/reparse points).
     fn verify_file_hash(&self, path: &Path) -> io::Result<Option<(u64, [u8; 32])>>;
+
+    /// Returns the physical file identity `(volume_prefix, file_key)` without following symlinks,
+    /// when supported by the OS. Used to guarantee a survivor is physically distinct from the
+    /// target being discarded (blocking symlink/hard-link TOCTOU swaps).
+    ///
+    /// # Errors
+    /// If `path` is a symlink/reparse point or cannot be opened.
+    fn verify_physical_id(&self, _path: &Path) -> io::Result<Option<(String, FileKey)>> {
+        Ok(None)
+    }
 
     /// Sends `path` to the OS Recycle Bin (must never permanently delete).
     ///
@@ -430,7 +457,30 @@ pub struct VolumeQuota {
 pub struct RealActionBackend;
 
 impl RealActionBackend {
+    fn reject_reparse_point(path: &Path) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refused symlink/reparse point: {}", path.display()),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refused reparse point: {}", path.display()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
+        Self::reject_reparse_point(path)?;
         let mut f = std::fs::File::open(path)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
@@ -451,6 +501,7 @@ impl RealActionBackend {
         dst: &Path,
         expected_hash: &[u8; 32],
     ) -> io::Result<()> {
+        Self::reject_reparse_point(src)?;
         let mut in_f = std::fs::File::open(src)?;
         let mut out_f = std::fs::OpenOptions::new()
             .write(true)
@@ -483,7 +534,17 @@ impl RealActionBackend {
         }
 
         // Re-read the destination from disk to prove integrity before removing `src`.
-        let (_, written_hash) = Self::hash_file(dst)?;
+        let (_, written_hash) = match Self::hash_file(dst) {
+            Ok(v) => v,
+            Err(e) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "authorized action executor: removes unverified destination copy after read-back failure; source stays untouched"
+                )]
+                let _ = std::fs::remove_file(dst);
+                return Err(e);
+            }
+        };
         if written_hash != *expected_hash || *hasher.finalize().as_bytes() != *expected_hash {
             #[expect(
                 clippy::disallowed_methods,
@@ -557,6 +618,23 @@ impl ActionBackend for RealActionBackend {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    fn verify_physical_id(&self, path: &Path) -> io::Result<Option<(String, FileKey)>> {
+        Self::reject_reparse_point(path)?;
+        #[cfg(windows)]
+        {
+            match std::fs::File::open(path) {
+                Ok(f) => Ok(crate::win::file_key(&f).map(|k| (volume_prefix(path), k))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Ok(None)
         }
     }
 
@@ -675,14 +753,47 @@ pub fn execute_plan<B: ActionBackend>(
     let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let batch_id = format!("batch-{now}-{}-{seq}", std::process::id());
 
-    let mut entries: Vec<ManifestEntry> = Vec::new();
+    let mut manifest = BatchManifest {
+        version: MANIFEST_VERSION,
+        batch_id,
+        created_unix_secs: now,
+        action: plan.action.clone(),
+        roots: plan.roots.clone(),
+        entries: Vec::new(),
+    };
+    let manifest_path = if let Some(dir) = manifest_dir {
+        Some(write_manifest_new(dir, &manifest)?)
+    } else {
+        None
+    };
+
     let mut summary = ExecutionSummary::default();
+    let mut since_flush = 0u64;
 
     for item in &plan.items {
-        // 1. Pre-flight survivor check: at least one physical survivor in this group MUST still
-        //    exist on disk with its exact expected BLAKE3 content hash.
+        let target_keys: HashSet<String> = item.paths.iter().map(|p| path_key(p)).collect();
+        let mut target_ids: Vec<(String, FileKey)> = Vec::new();
+        for p in &item.paths {
+            if let Ok(Some(id)) = backend.verify_physical_id(p) {
+                target_ids.push(id);
+            }
+        }
+
+        // 1. Pre-flight survivor check: at least one physically distinct non-symlink survivor in
+        //    this group MUST still exist on disk with its exact expected BLAKE3 content hash.
         let survivor_ok = item.survivors.iter().any(|(exp_hash, paths)| {
             paths.iter().any(|p| {
+                if target_keys.contains(&path_key(p)) {
+                    return false;
+                }
+                let Ok(surv_id) = backend.verify_physical_id(p) else {
+                    return false;
+                };
+                if let Some(sid) = surv_id
+                    && target_ids.contains(&sid)
+                {
+                    return false;
+                }
                 backend
                     .verify_file_hash(p)
                     .ok()
@@ -694,7 +805,7 @@ pub fn execute_plan<B: ActionBackend>(
         if !survivor_ok {
             for p in &item.paths {
                 summary.aborted_survivor += 1;
-                entries.push(ManifestEntry {
+                manifest.entries.push(ManifestEntry {
                     group_id: item.group_id,
                     src: p.clone(),
                     dst: None,
@@ -707,14 +818,14 @@ pub fn execute_plan<B: ActionBackend>(
             continue;
         }
 
-        // 2. Act on each path of this discarded physical file (usually 1; >1 for hard links).
+        // 2. Act on each marked path of this discarded physical file.
         for p in &item.paths {
             let target_ok = match backend.verify_file_hash(p) {
                 Ok(Some((sz, h))) => sz == item.size && h == item.content_hash,
                 Ok(None) => false,
                 Err(e) => {
                     summary.failed += 1;
-                    entries.push(ManifestEntry {
+                    manifest.entries.push(ManifestEntry {
                         group_id: item.group_id,
                         src: p.clone(),
                         dst: None,
@@ -728,7 +839,7 @@ pub fn execute_plan<B: ActionBackend>(
             };
             if !target_ok {
                 summary.skipped_changed += 1;
-                entries.push(ManifestEntry {
+                manifest.entries.push(ManifestEntry {
                     group_id: item.group_id,
                     src: p.clone(),
                     dst: None,
@@ -744,8 +855,9 @@ pub fn execute_plan<B: ActionBackend>(
                 ActionKind::RecycleBin => match backend.send_to_recycle_bin(p) {
                     Ok(()) => {
                         summary.applied += 1;
+                        since_flush += 1;
                         summary.bytes_freed = summary.bytes_freed.saturating_add(item.size);
-                        entries.push(ManifestEntry {
+                        manifest.entries.push(ManifestEntry {
                             group_id: item.group_id,
                             src: p.clone(),
                             dst: None,
@@ -757,7 +869,7 @@ pub fn execute_plan<B: ActionBackend>(
                     }
                     Err(e) => {
                         summary.failed += 1;
-                        entries.push(ManifestEntry {
+                        manifest.entries.push(ManifestEntry {
                             group_id: item.group_id,
                             src: p.clone(),
                             dst: None,
@@ -773,8 +885,9 @@ pub fn execute_plan<B: ActionBackend>(
                     match backend.move_safe(p, &desired, &item.content_hash) {
                         Ok(actual_dst) => {
                             summary.applied += 1;
+                            since_flush += 1;
                             summary.bytes_freed = summary.bytes_freed.saturating_add(item.size);
-                            entries.push(ManifestEntry {
+                            manifest.entries.push(ManifestEntry {
                                 group_id: item.group_id,
                                 src: p.clone(),
                                 dst: Some(actual_dst),
@@ -786,7 +899,7 @@ pub fn execute_plan<B: ActionBackend>(
                         }
                         Err(e) => {
                             summary.failed += 1;
-                            entries.push(ManifestEntry {
+                            manifest.entries.push(ManifestEntry {
                                 group_id: item.group_id,
                                 src: p.clone(),
                                 dst: None,
@@ -799,29 +912,39 @@ pub fn execute_plan<B: ActionBackend>(
                     }
                 }
             }
+            if since_flush >= 64
+                && let Some(ref mp) = manifest_path
+            {
+                let _ = flush_manifest_reserved(mp, &manifest);
+                since_flush = 0;
+            }
         }
     }
 
-    let manifest = BatchManifest {
-        version: MANIFEST_VERSION,
-        batch_id,
-        created_unix_secs: now,
-        action: plan.action.clone(),
-        roots: plan.roots.clone(),
-        entries,
-    };
-
-    let manifest_path = if let Some(dir) = manifest_dir {
-        Some(write_manifest_new(dir, &manifest)?)
-    } else {
-        None
-    };
+    if let Some(ref mp) = manifest_path
+        && let Err(e) = flush_manifest_reserved(mp, &manifest)
+        && summary.applied == 0
+    {
+        return Err(e);
+    }
 
     Ok(ExecutionOutcome {
         manifest,
         manifest_path,
         summary,
     })
+}
+
+fn flush_manifest_reserved(path: &Path, manifest: &BatchManifest) -> Result<(), ActionError> {
+    let bytes = serde_json::to_vec_pretty(manifest)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(&bytes)?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    Ok(())
 }
 
 /// Writes `manifest` into `dir` using `create_new` (never overwrites an existing manifest).
@@ -896,12 +1019,40 @@ pub fn undo_manifest<B: ActionBackend>(backend: &B, manifest: &BatchManifest) ->
         ActionKind::RecycleBin => None,
     };
 
+    let roots_valid = !manifest.roots.is_empty()
+        && manifest
+            .roots
+            .iter()
+            .all(|r| r.is_absolute() && !has_parent_dir(r));
+
     for entry in manifest.entries.iter().rev() {
         match entry.status {
             EntryStatus::Recycled => {
                 out.recycled_manual_restore += 1;
             }
             EntryStatus::Moved => {
+                let Some(root) = dest_root else {
+                    out.failed += 1;
+                    out.errors.push(format!(
+                        "refused moved entry in non-move manifest: {}",
+                        entry.src.display()
+                    ));
+                    continue;
+                };
+                if !root.is_absolute() || has_parent_dir(root) {
+                    out.failed += 1;
+                    out.errors.push(format!(
+                        "refused unsafe manifest dest_root: {}",
+                        root.display()
+                    ));
+                    continue;
+                }
+                if !roots_valid {
+                    out.failed += 1;
+                    out.errors
+                        .push("refused manifest with missing or unsafe roots".into());
+                    continue;
+                }
                 let Some(dst) = &entry.dst else {
                     out.failed += 1;
                     out.errors.push(format!(
@@ -923,9 +1074,7 @@ pub fn undo_manifest<B: ActionBackend>(backend: &B, manifest: &BatchManifest) ->
                     ));
                     continue;
                 }
-                if let Some(root) = dest_root
-                    && !is_within(dst, root)
-                {
+                if !is_within(dst, root) {
                     out.failed += 1;
                     out.errors.push(format!(
                         "refused dst outside manifest dest_root: {}",
@@ -933,9 +1082,7 @@ pub fn undo_manifest<B: ActionBackend>(backend: &B, manifest: &BatchManifest) ->
                     ));
                     continue;
                 }
-                if !manifest.roots.is_empty()
-                    && !manifest.roots.iter().any(|r| is_within(&entry.src, r))
-                {
+                if !manifest.roots.iter().any(|r| is_within(&entry.src, r)) {
                     out.failed += 1;
                     out.errors.push(format!(
                         "refused src outside manifest roots: {}",
@@ -1353,6 +1500,147 @@ pub mod tests {
         assert_eq!(out.failed, 3);
         assert!(backend.has(Path::new(r"D:\moved\ok.png")));
         assert!(backend.has(Path::new(r"D:\elsewhere\stolen.png")));
+    }
+
+    #[test]
+    fn undo_refuses_empty_roots_and_recycle_bin_moved_entries() {
+        let backend = MemActionBackend::default();
+        let data = b"payload";
+        let hash_hex = hex(&backend.put(Path::new(r"D:\moved\a.png"), data));
+
+        // 1. Empty roots must never bypass containment check.
+        let empty_roots = BatchManifest {
+            version: MANIFEST_VERSION,
+            batch_id: "batch-empty-roots".into(),
+            created_unix_secs: 1,
+            action: ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"D:\moved"),
+            },
+            roots: Vec::new(),
+            entries: vec![ManifestEntry {
+                group_id: 1,
+                src: PathBuf::from(r"C:\Windows\System32\evil.png"),
+                dst: Some(PathBuf::from(r"D:\moved\a.png")),
+                hash_hex: hash_hex.clone(),
+                size: data.len() as u64,
+                status: EntryStatus::Moved,
+                detail: None,
+            }],
+        };
+        let out1 = undo_manifest(&backend, &empty_roots);
+        assert_eq!(out1.restored, 0);
+        assert_eq!(out1.failed, 1);
+
+        // 2. ActionKind::RecycleBin manifest with forged Moved entry must be refused.
+        let forged_recycle = BatchManifest {
+            version: MANIFEST_VERSION,
+            batch_id: "batch-forged-rb".into(),
+            created_unix_secs: 1,
+            action: ActionKind::RecycleBin,
+            roots: vec![PathBuf::from(r"F:\lib")],
+            entries: vec![ManifestEntry {
+                group_id: 1,
+                src: PathBuf::from(r"F:\lib\a.png"),
+                dst: Some(PathBuf::from(r"D:\moved\a.png")),
+                hash_hex,
+                size: data.len() as u64,
+                status: EntryStatus::Moved,
+                detail: None,
+            }],
+        };
+        let out2 = undo_manifest(&backend, &forged_recycle);
+        assert_eq!(out2.restored, 0);
+        assert_eq!(out2.failed, 1);
+        assert!(backend.has(Path::new(r"D:\moved\a.png")));
+    }
+
+    #[test]
+    fn plan_refuses_parent_dir_dest_and_only_plans_marked_hard_links() {
+        let (mut g, _) = make_group(1, &[(r"F:\lib\a.png", b"aaa"), (r"F:\lib\b.png", b"bbb")]);
+        // Add an unmarked sibling hard link on copy 1.
+        g.members[1].copies[0]
+            .paths
+            .push(PathBuf::from(r"F:\lib\b_sibling_link.png"));
+
+        let discard: HashSet<String> = [path_key(Path::new(r"F:\lib\b.png"))].into();
+        let bad_dest = plan_actions(
+            std::slice::from_ref(&g),
+            &discard,
+            &[PathBuf::from(r"F:\lib")],
+            ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"D:\out\..\lib"),
+            },
+        );
+        assert!(bad_dest.is_err());
+
+        let plan = plan_actions(
+            &[g],
+            &discard,
+            &[PathBuf::from(r"F:\lib")],
+            ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"D:\moved"),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].paths, vec![PathBuf::from(r"F:\lib\b.png")]);
+    }
+
+    #[test]
+    fn toctou_aborts_when_survivor_aliases_target_physical_id() {
+        struct AliasBackend {
+            inner: MemActionBackend,
+        }
+        impl ActionBackend for AliasBackend {
+            fn recycle_bin_quota(&self, p: &Path) -> io::Result<VolumeQuota> {
+                self.inner.recycle_bin_quota(p)
+            }
+            fn verify_file_hash(&self, p: &Path) -> io::Result<Option<(u64, [u8; 32])>> {
+                self.inner.verify_file_hash(p)
+            }
+            fn verify_physical_id(&self, _p: &Path) -> io::Result<Option<(String, FileKey)>> {
+                // Simulate survivor and target resolving to the exact same physical inode/file_key.
+                Ok(Some(("f:".to_owned(), FileKey { volume: 1, id: 42 })))
+            }
+            fn send_to_recycle_bin(&self, p: &Path) -> io::Result<()> {
+                self.inner.send_to_recycle_bin(p)
+            }
+            fn move_safe(&self, s: &Path, d: &Path, h: &[u8; 32]) -> io::Result<PathBuf> {
+                self.inner.move_safe(s, d, h)
+            }
+            fn restore_exact(&self, d: &Path, s: &Path, h: &[u8; 32]) -> io::Result<bool> {
+                self.inner.restore_exact(d, s, h)
+            }
+            fn remove_empty_parents(&self, a: &Path, b: &Path) {
+                self.inner.remove_empty_parents(a, b);
+            }
+        }
+
+        let (g, inner) = make_group(1, &[(r"F:\lib\a.png", b"same"), (r"F:\lib\b.png", b"same")]);
+        let backend = AliasBackend { inner };
+        let discard: HashSet<String> = [path_key(Path::new(r"F:\lib\b.png"))].into();
+        let plan = plan_actions(
+            &[g],
+            &discard,
+            &[PathBuf::from(r"F:\lib")],
+            ActionKind::RecycleBin,
+        )
+        .unwrap();
+        let out = execute_plan(&backend, &plan, None).unwrap();
+        assert_eq!(out.summary.applied, 0);
+        assert_eq!(out.summary.aborted_survivor, 1);
+        assert!(backend.inner.has(Path::new(r"F:\lib\b.png")));
+    }
+
+    #[test]
+    fn relative_dest_path_handles_case_mismatch_and_verbatim_volume_prefix() {
+        let dst = relative_dest_path(
+            Path::new(r"f:\lib\sub\img.png"),
+            &[PathBuf::from(r"F:\LIB")],
+            Path::new(r"D:\moved"),
+        );
+        assert_eq!(dst, PathBuf::from(r"D:\moved\sub\img.png"));
+        assert_eq!(volume_prefix(Path::new(r"\\?\D:\photos\a.jpg")), "d:");
     }
 
     proptest! {

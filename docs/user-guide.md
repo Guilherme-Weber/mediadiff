@@ -5,7 +5,7 @@ This guide covers the desktop interface, CLI commands, safe file actions, and op
 ## Launching mediadiff
 
 - **Desktop UI:** double-click `mediadiff.exe`, or run `mediadiff` with no arguments. Running from Windows Explorer detaches the console window automatically.
-- **Open a saved session:** `mediadiff ui --session "D:\work\session.sqlite" [--lang en|pt-BR]`.
+- **Open a saved session:** `mediadiff ui [--session "D:\work\session.sqlite"] [--cache <file>] [--model <file>] [--lang en|pt-BR]`.
 - **Switch language:** click the active language button (`EN` / `PT-BR`) in the top-right corner or use the **Settings** tab in the left sidebar footer.
 - **Clear cache and program info:** open **Settings** in the bottom-left navigation pane to inspect cache size and row counts, clear and vacuum the SQLite scan cache (`Clear cache`), check update status, or open the GitHub repository and Releases page.
 
@@ -28,7 +28,7 @@ In both **Duplicates (Green)** and **Alerts (Yellow)**:
 - **Blink (A/B):** click directly on the image (or press `B`) to alternate between `[A]` and `[B]`.
 - **Diff map:** press `D` to view a high-contrast difference map (`#1E1B4B` dark indigo = identical, cyan -> amber -> magenta = stronger local difference).
 - **Zoom and pan:** use the mouse wheel or `+` / `-` / `0` (`100%` to `800%`). Click and drag to pan both panes together while zoomed.
-- **Decision helpers:** each copy displays format, dimensions, size (plus exact byte count when rounded sizes tie), and modification date, tagging the oldest copy with `★ oldest`.
+- **Decision helpers:** each copy displays format, dimensions, size (plus exact byte count when rounded sizes tie), filesystem modification date (`★ oldest` on the earliest file), EXIF `DateTimeOriginal` capture date when present, metadata presence indicators (`[EXIF·ICC·XMP]`), and a `native-only diff` note when a `Re-encoded` copy has `cell_err == 0.0000` at 512 px while native pixels differ.
 - **Crop check (Yellow tab):** click **Check crop** to run 2D FFT/NCC crop registration on demand and draw a cyan bounding box around the matched region on the larger image.
 - **Mark reviewed:** press `R` or click **Reviewed** to track progress across multi-day review sessions.
 

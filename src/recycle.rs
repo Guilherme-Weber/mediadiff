@@ -25,7 +25,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
     FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, SHQUERYRBINFO,
@@ -46,7 +48,7 @@ pub struct RecycleBinStatus {
     pub used_bytes: u64,
     /// Configured or Windows-default maximum capacity of this volume's Recycle Bin in bytes.
     pub max_bytes: u64,
-    /// Remaining capacity (`max_bytes.saturating_sub(used_bytes)`), capped by volume free space.
+    /// Remaining Recycle Bin quota (`max_bytes.saturating_sub(used_bytes)`).
     pub available_bytes: u64,
 }
 
@@ -138,9 +140,17 @@ pub fn recycle_bin_status(path: &Path) -> io::Result<RecycleBinStatus> {
     }
     .map_err(|e| io::Error::other(format!("GetDiskFreeSpaceExW({root_str}): {e}")))?;
 
+    // Check Group Policy `NoRecycleFiles` (disables Recycle Bin globally across volumes).
+    let policy_subkey = wide_str(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer");
+    let no_recycle_val = wide_str("NoRecycleFiles");
+    let policy_disabled = read_reg_dword(HKEY_CURRENT_USER, &policy_subkey, &no_recycle_val)
+        .is_some_and(|v| v != 0)
+        || read_reg_dword(HKEY_LOCAL_MACHINE, &policy_subkey, &no_recycle_val)
+            .is_some_and(|v| v != 0);
+
     // Check Explorer's per-volume Recycle Bin registry settings (`NukeOnDelete`, `MaxCapacity`).
     let (nuke_on_delete, reg_max_mib) = query_bitbucket_registry(&root_w);
-    if nuke_on_delete {
+    if policy_disabled || nuke_on_delete {
         return Ok(RecycleBinStatus {
             supported: false,
             used_bytes,
@@ -153,8 +163,9 @@ pub fn recycle_bin_status(path: &Path) -> io::Result<RecycleBinStatus> {
         Some(mib) => u64::from(mib).saturating_mul(1024 * 1024),
         None => default_windows_recycle_quota(total_bytes),
     };
-    let quota_left = max_bytes.saturating_sub(used_bytes);
-    let available_bytes = quota_left.min(free_avail);
+    // Same-volume recycling is a metadata rename into `$Recycle.Bin`, so volume free space does
+    // not bound the batch size beyond the configured Recycle Bin quota.
+    let available_bytes = max_bytes.saturating_sub(used_bytes);
 
     Ok(RecycleBinStatus {
         supported: true,
@@ -200,18 +211,19 @@ fn query_bitbucket_registry(root_w: &[u16]) -> (bool, Option<u32>) {
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
     ));
 
-    let nuke = read_hkcu_dword(&subkey, &wide_str("NukeOnDelete")).is_some_and(|v| v != 0);
-    let max_mib = read_hkcu_dword(&subkey, &wide_str("MaxCapacity"));
+    let nuke = read_reg_dword(HKEY_CURRENT_USER, &subkey, &wide_str("NukeOnDelete"))
+        .is_some_and(|v| v != 0);
+    let max_mib = read_reg_dword(HKEY_CURRENT_USER, &subkey, &wide_str("MaxCapacity"));
     (nuke, max_mib)
 }
 
-fn read_hkcu_dword(subkey: &[u16], value: &[u16]) -> Option<u32> {
+fn read_reg_dword(hive: HKEY, subkey: &[u16], value: &[u16]) -> Option<u32> {
     let mut data: u32 = 0;
     let mut size: u32 = u32::try_from(size_of::<u32>()).ok()?;
     // SAFETY: `subkey` and `value` are NUL-terminated UTF-16; `data` is a 4-byte aligned DWORD.
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            hive,
             PCWSTR(subkey.as_ptr()),
             PCWSTR(value.as_ptr()),
             RRF_RT_REG_DWORD,
@@ -232,33 +244,67 @@ fn read_hkcu_dword(subkey: &[u16], value: &[u16]) -> Option<u32> {
 /// Returns `io::Error` if COM initialization, item creation, or the Recycle Bin operation fails.
 pub fn send_to_recycle_bin(path: &Path) -> io::Result<()> {
     let abs = std::path::absolute(path)?;
-    let wide = to_wide_null(&abs);
+    // `SHCreateItemFromParsingName` rejects verbatim `\\?\` paths on some Windows builds when
+    // the stripped path fits within `MAX_PATH - 1` (259 UTF-16 code units).
+    let mut wide = to_wide_null(&abs);
+    let prefix: [u16; 4] = [
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ];
+    if wide.starts_with(&prefix) && wide.len() - 4 <= 260 {
+        wide.drain(..4);
+    }
 
     // SAFETY: `CoInitializeEx` initializes COM STA for this thread; balanced with `CoUninitialize`
-    // only when `CoInitializeEx` succeeded (not when `RPC_E_CHANGED_MODE`).
+    // only when `CoInitializeEx` succeeded. If this thread is already MTA (`RPC_E_CHANGED_MODE`),
+    // run `IFileOperation` on a dedicated STA thread so Shell COM never runs on an MTA thread.
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let need_uninit = if hr.is_ok() {
-        true
-    } else if hr == RPC_E_CHANGED_MODE {
-        false
-    } else {
+    if hr == RPC_E_CHANGED_MODE {
+        return std::thread::spawn(move || send_to_recycle_bin_sta(&wide))
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("Recycle Bin STA helper thread panicked")));
+    }
+    if hr.is_err() {
         return Err(io::Error::other(format!("CoInitializeEx failed: {hr:?}")));
-    };
+    }
 
-    struct ComGuard(bool);
+    struct ComGuard;
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: `_guard` is declared before `op` and `item`; Rust drops locals in
-                // reverse declaration order, so all COM interfaces created below are released
-                // before this balanced `CoUninitialize` executes on the same thread.
-                unsafe { CoUninitialize() };
-            }
+            // SAFETY: `_guard` is declared before `op` and `item`; Rust drops locals in reverse
+            // declaration order, so all COM interfaces are released before `CoUninitialize`.
+            unsafe { CoUninitialize() };
         }
     }
-    let _guard = ComGuard(need_uninit);
+    let _guard = ComGuard;
+    perform_recycle_bin_op(&wide)
+}
 
-    // SAFETY: COM is initialized; `FileOperation` is the standard Windows Shell CLSID.
+fn send_to_recycle_bin_sta(wide: &[u16]) -> io::Result<()> {
+    // SAFETY: Fresh helper thread has no COM apartment yet; `CoInitializeEx` initializes STA and
+    // `ComGuard` balances it after all COM interfaces drop.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() {
+        return Err(io::Error::other(format!(
+            "CoInitializeEx (STA helper) failed: {hr:?}"
+        )));
+    }
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balanced with `CoInitializeEx` above after COM objects drop.
+            unsafe { CoUninitialize() };
+        }
+    }
+    let _guard = ComGuard;
+    perform_recycle_bin_op(wide)
+}
+
+fn perform_recycle_bin_op(wide: &[u16]) -> io::Result<()> {
+    // SAFETY: Caller initialized an STA COM apartment on this thread; `FileOperation` is the
+    // standard Windows Shell CLSID.
     let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
         .map_err(|e| io::Error::other(format!("CoCreateInstance(FileOperation): {e}")))?;
 
@@ -305,17 +351,17 @@ pub fn move_no_overwrite(src: &Path, dst: &Path) -> io::Result<AtomicMoveOutcome
     // SAFETY: both `src_w` and `dst_w` are valid NUL-terminated UTF-16 strings; `MoveFileW`
     // never replaces an existing destination file.
     let res = unsafe { MoveFileW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr())) };
-    if res.is_ok() {
-        Ok(AtomicMoveOutcome::Moved)
-    } else {
-        let err = io::Error::last_os_error();
-        let code = err.raw_os_error().and_then(|c| u32::try_from(c).ok());
-        if code == Some(ERROR_ALREADY_EXISTS.0) || code == Some(ERROR_FILE_EXISTS.0) {
-            Ok(AtomicMoveOutcome::AlreadyExists)
-        } else if code == Some(ERROR_NOT_SAME_DEVICE.0) {
-            Ok(AtomicMoveOutcome::CrossDevice)
-        } else {
-            Err(err)
+    match res {
+        Ok(()) => Ok(AtomicMoveOutcome::Moved),
+        Err(e) => {
+            let hr = e.code();
+            if hr == ERROR_ALREADY_EXISTS.to_hresult() || hr == ERROR_FILE_EXISTS.to_hresult() {
+                Ok(AtomicMoveOutcome::AlreadyExists)
+            } else if hr == ERROR_NOT_SAME_DEVICE.to_hresult() {
+                Ok(AtomicMoveOutcome::CrossDevice)
+            } else {
+                Err(io::Error::from(e))
+            }
         }
     }
 }

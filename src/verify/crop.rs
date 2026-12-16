@@ -195,6 +195,15 @@ pub fn register_crop(
     if big_img.width < 8 || big_img.height < 8 || small_img.width < 4 || small_img.height < 4 {
         return None;
     }
+    let big_need = (big_img.width as usize)
+        .checked_mul(big_img.height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    let small_need = (small_img.width as usize)
+        .checked_mul(small_img.height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if big_img.rgba.len() < big_need || small_img.rgba.len() < small_need {
+        return None;
+    }
     let g_big_full = phash::rgba_to_luma_on_mid_gray(&big_img.rgba, big_img.width, big_img.height);
     let g_small =
         phash::rgba_to_luma_on_mid_gray(&small_img.rgba, small_img.width, small_img.height);
@@ -243,7 +252,10 @@ pub fn register_crop(
             bbox: (x0, y0, x1, y1),
         });
     }
-    let mut reg_rgba = Vec::with_capacity((rw * rh * 4) as usize);
+    let cap = (rw as usize)
+        .checked_mul(rh as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    let mut reg_rgba = Vec::with_capacity(cap);
     let big_stride = big_img.width as usize * 4;
     for row in y0..y1 {
         let start = row as usize * big_stride + x0 as usize * 4;

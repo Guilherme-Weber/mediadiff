@@ -5,6 +5,7 @@
 use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, h_flex,
     v_flex,
@@ -46,111 +47,134 @@ pub fn render_green_list(
             .child(labels.status_no_groups)
             .into_any_element()
     } else {
-        uniform_list(
-            "gpui-green-groups",
-            count,
-            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                let l = i18n::labels(this.ws.lang);
-                let theme = cx.theme();
-                let active_bg = theme.list_active;
-                let active_border = theme.list_active_border;
-                let item_bg = theme.colors.list;
-                let border_c = theme.border;
-                let accent = theme.primary;
-                let warn = theme.warning;
-                let fg = theme.foreground;
-                let muted = theme.muted_foreground;
-                let sel = this.ws.selected_green;
+        div()
+            .relative()
+            .size_full()
+            .child(
+                uniform_list(
+                    "gpui-green-groups",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _window, cx| {
+                        let l = i18n::labels(this.ws.lang);
+                        let theme = cx.theme();
+                        let active_bg = theme.list_active;
+                        let active_border = theme.list_active_border;
+                        let item_bg = theme.colors.list;
+                        let border_c = theme.border;
+                        let accent = theme.primary;
+                        let warn = theme.warning;
+                        let fg = theme.foreground;
+                        let muted = theme.muted_foreground;
+                        let sel = this.ws.selected_green;
 
-                let mut out = Vec::with_capacity(range.len());
-                for ix in range {
-                    let g = &this.ws.green_groups[ix];
-                    let reviewed = this.ws.stored_greens.get(ix).is_some_and(|sg| sg.reviewed);
-                    let title = g
-                        .members
-                        .first()
-                        .and_then(|m| m.copies.first())
-                        .and_then(|c| c.paths.first())
-                        .and_then(|p| p.file_name())
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    let mut disc = 0usize;
-                    for m in &g.members {
-                        for c in &m.copies {
-                            if let Some(p) = c.paths.first()
-                                && this.ws.decisions.get(&(g.id, path_key(p)))
-                                    == Some(&Decision::Discard)
-                            {
-                                disc += 1;
+                        let mut out = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(g) = this.ws.green_groups.get(ix) else {
+                                continue;
+                            };
+                            let reviewed =
+                                this.ws.stored_greens.get(ix).is_some_and(|sg| sg.reviewed);
+                            let title = g
+                                .members
+                                .first()
+                                .and_then(|m| m.copies.first())
+                                .and_then(|c| c.paths.first())
+                                .and_then(|p| p.file_name())
+                                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                            let mut disc = 0usize;
+                            for m in &g.members {
+                                for c in &m.copies {
+                                    if let Some(p) = c.paths.first()
+                                        && this.ws.decisions.get(&(g.id, path_key(p)))
+                                            == Some(&Decision::Discard)
+                                    {
+                                        disc += 1;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    let kind_lbl = match g.kind {
-                        GreenGroupKind::Exact => l.badge_exact,
-                        GreenGroupKind::SamePixels => l.badge_same_pixels,
-                        GreenGroupKind::Reencoded => l.badge_reencoded,
-                    };
-                    let subtitle = if this.ws.lang == Lang::PtBr {
-                        format!("{} cópias físicas", g.physical_copies())
-                    } else {
-                        format!("{} physical copies", g.physical_copies())
-                    };
-                    let is_sel = sel == Some(ix);
-                    let extra = format!(
-                        "{}{}",
-                        i18n::format_bytes(g.extra_bytes()),
-                        if reviewed { "  ✓" } else { "" }
-                    );
+                            let kind_lbl = match g.kind {
+                                GreenGroupKind::Exact => l.badge_exact,
+                                GreenGroupKind::SamePixels => l.badge_same_pixels,
+                                GreenGroupKind::Reencoded => l.badge_reencoded,
+                            };
+                            let subtitle = if this.ws.lang == Lang::PtBr {
+                                format!("{} cópias físicas", g.physical_copies())
+                            } else {
+                                format!("{} physical copies", g.physical_copies())
+                            };
+                            let is_sel = sel == Some(ix);
+                            let extra = format!(
+                                "{}{}",
+                                i18n::format_bytes(g.extra_bytes()),
+                                if reviewed { "  ✓" } else { "" }
+                            );
 
-                    out.push(
-                        div()
-                            .id(("green-group", g.id))
-                            .h(px(58.0))
-                            .px_2()
-                            .py_1()
-                            .mb_1()
-                            .rounded_sm()
-                            .bg(if is_sel { active_bg } else { item_bg })
-                            .border_1()
-                            .border_color(if is_sel { active_border } else { border_c })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_green_group(ix, cx);
-                            }))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
+                            out.push(
+                                div()
+                                    .id(("green-group", g.id))
+                                    .h(px(58.0))
+                                    .px_2()
+                                    .py_1()
+                                    .mb_1()
+                                    .rounded_sm()
+                                    .bg(if is_sel { active_bg } else { item_bg })
+                                    .border_1()
+                                    .border_color(if is_sel { active_border } else { border_c })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_green_group(ix, cx);
+                                    }))
                                     .child(
-                                        h_flex()
-                                            .justify_between()
+                                        v_flex()
+                                            .gap_0p5()
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(accent)
-                                                    .child(format!("#{}  [{kind_lbl}]", g.id)),
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(accent)
+                                                            .child(format!(
+                                                                "#{}  [{kind_lbl}]",
+                                                                g.id
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if disc > 0 {
+                                                                warn
+                                                            } else {
+                                                                muted
+                                                            })
+                                                            .child(extra),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(if disc > 0 { warn } else { muted })
-                                                    .child(extra),
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(subtitle),
                                             ),
-                                    )
-                                    .child(div().text_xs().text_color(fg).truncate().child(title))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .truncate()
-                                            .child(subtitle),
                                     ),
-                            ),
-                    );
-                }
-                out
-            }),
-        )
-        .size_full()
-        .into_any_element()
+                            );
+                        }
+                        out
+                    }),
+                )
+                .track_scroll(&view.green_scroll)
+                .size_full(),
+            )
+            .vertical_scrollbar(&view.green_scroll)
+            .into_any_element()
     };
 
     v_flex()
@@ -190,96 +214,104 @@ pub fn render_yellow_list(
             .child(labels.status_no_alerts)
             .into_any_element()
     } else {
-        uniform_list(
-            "gpui-yellow-alerts",
-            count,
-            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                let l = i18n::labels(this.ws.lang);
-                let theme = cx.theme();
-                let active_bg = theme.list_active;
-                let active_border = theme.warning;
-                let item_bg = theme.colors.list;
-                let border_c = theme.border;
-                let warn_c = theme.warning;
-                let accent = theme.primary;
-                let fg = theme.foreground;
-                let muted = theme.muted_foreground;
-                let sel = this.ws.selected_yellow;
+        div()
+            .relative()
+            .size_full()
+            .child(
+                uniform_list(
+                    "gpui-yellow-alerts",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _window, cx| {
+                        let l = i18n::labels(this.ws.lang);
+                        let theme = cx.theme();
+                        let active_bg = theme.list_active;
+                        let active_border = theme.warning;
+                        let item_bg = theme.colors.list;
+                        let border_c = theme.border;
+                        let warn_c = theme.warning;
+                        let accent = theme.primary;
+                        let fg = theme.foreground;
+                        let muted = theme.muted_foreground;
+                        let sel = this.ws.selected_yellow;
 
-                let mut out = Vec::with_capacity(range.len());
-                for ix in range {
-                    let al = &this.ws.yellow_alerts[ix];
-                    let na = al
-                        .rep_a
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    let nb = al
-                        .rep_b
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    let cls = if al.class == "edited" {
-                        l.badge_edited
-                    } else {
-                        l.badge_similar
-                    };
-                    let is_sel = sel == Some(ix);
+                        let mut out = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(al) = this.ws.yellow_alerts.get(ix) else {
+                                continue;
+                            };
+                            let na = al
+                                .rep_a
+                                .file_name()
+                                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                            let nb = al
+                                .rep_b
+                                .file_name()
+                                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                            let cls = if al.class == "edited" {
+                                l.badge_edited
+                            } else {
+                                l.badge_similar
+                            };
+                            let is_sel = sel == Some(ix);
 
-                    out.push(
-                        div()
-                            .id(("yellow-alert", al.id))
-                            .h(px(58.0))
-                            .px_2()
-                            .py_1()
-                            .mb_1()
-                            .rounded_sm()
-                            .bg(if is_sel { active_bg } else { item_bg })
-                            .border_1()
-                            .border_color(if is_sel { active_border } else { border_c })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_yellow_alert(ix, cx);
-                            }))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
+                            out.push(
+                                div()
+                                    .id(("yellow-alert", al.id))
+                                    .h(px(58.0))
+                                    .px_2()
+                                    .py_1()
+                                    .mb_1()
+                                    .rounded_sm()
+                                    .bg(if is_sel { active_bg } else { item_bg })
+                                    .border_1()
+                                    .border_color(if is_sel { active_border } else { border_c })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_yellow_alert(ix, cx);
+                                    }))
                                     .child(
-                                        h_flex()
-                                            .justify_between()
+                                        v_flex()
+                                            .gap_0p5()
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(warn_c)
-                                                    .child(format!("#{}  [{cls}]", al.id)),
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(warn_c)
+                                                            .child(format!("#{}  [{cls}]", al.id)),
+                                                    )
+                                                    .child(
+                                                        div().text_xs().text_color(accent).child(
+                                                            if al.reviewed { "✓" } else { "" },
+                                                        ),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(accent)
-                                                    .child(if al.reviewed { "✓" } else { "" }),
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(format!("{na}  ↔  {nb}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(al.reasons.join(", ")),
                                             ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .truncate()
-                                            .child(format!("{na}  ↔  {nb}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .truncate()
-                                            .child(al.reasons.join(", ")),
                                     ),
-                            ),
-                    );
-                }
-                out
-            }),
-        )
-        .size_full()
-        .into_any_element()
+                            );
+                        }
+                        out
+                    }),
+                )
+                .track_scroll(&view.yellow_scroll)
+                .size_full(),
+            )
+            .vertical_scrollbar(&view.yellow_scroll)
+            .into_any_element()
     };
 
     v_flex()
@@ -334,81 +366,95 @@ pub fn render_folders_page(
             .child(labels.status_no_folder_pairs)
             .into_any_element()
     } else {
-        uniform_list(
-            "gpui-folder-pairs",
-            count,
-            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                let theme = cx.theme();
-                let active_bg = theme.list_active;
-                let active_border = theme.list_active_border;
-                let item_bg = theme.colors.list;
-                let border_c = theme.border;
-                let fg_c = theme.foreground;
-                let muted = theme.muted_foreground;
-                let accent = theme.primary;
-                let sel = this.ws.selected_folder_pair;
-                let grp_lbl = if this.ws.lang == Lang::PtBr {
-                    "grupos"
-                } else {
-                    "groups"
-                };
+        div()
+            .relative()
+            .size_full()
+            .child(
+                uniform_list(
+                    "gpui-folder-pairs",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _window, cx| {
+                        let theme = cx.theme();
+                        let active_bg = theme.list_active;
+                        let active_border = theme.list_active_border;
+                        let item_bg = theme.colors.list;
+                        let border_c = theme.border;
+                        let fg_c = theme.foreground;
+                        let muted = theme.muted_foreground;
+                        let accent = theme.primary;
+                        let sel = this.ws.selected_folder_pair;
+                        let grp_lbl = if this.ws.lang == Lang::PtBr {
+                            "grupos"
+                        } else {
+                            "groups"
+                        };
 
-                let mut out = Vec::with_capacity(range.len());
-                for ix in range {
-                    let fp = &this.ws.folder_pairs[ix];
-                    let is_sel = sel == Some(ix);
-                    let summary = format!(
-                        "{} {grp_lbl}  •  A→{}  |  B→{}",
-                        fp.shared_green_groups,
-                        i18n::format_bytes(fp.reclaimable_bytes_if_keep_a),
-                        i18n::format_bytes(fp.reclaimable_bytes_if_keep_b)
-                    );
-                    out.push(
-                        div()
-                            .id(("folder-pair", ix))
-                            .h(px(64.0))
-                            .px_2()
-                            .py_1()
-                            .mb_1()
-                            .rounded_sm()
-                            .bg(if is_sel { active_bg } else { item_bg })
-                            .border_1()
-                            .border_color(if is_sel { active_border } else { border_c })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_folder_pair(ix, cx);
-                            }))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
+                        let mut out = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(fp) = this.ws.folder_pairs.get(ix) else {
+                                continue;
+                            };
+                            let is_sel = sel == Some(ix);
+                            let summary = format!(
+                                "{} {grp_lbl}  •  A→{}  |  B→{}",
+                                fp.shared_green_groups,
+                                i18n::format_bytes(fp.reclaimable_bytes_if_keep_a),
+                                i18n::format_bytes(fp.reclaimable_bytes_if_keep_b)
+                            );
+                            let pair_id = SharedString::from(format!(
+                                "folder-pair-{}|{}",
+                                fp.folder_a.display(),
+                                fp.folder_b.display()
+                            ));
+                            out.push(
+                                div()
+                                    .id(pair_id)
+                                    .h(px(64.0))
+                                    .px_2()
+                                    .py_1()
+                                    .mb_1()
+                                    .rounded_sm()
+                                    .bg(if is_sel { active_bg } else { item_bg })
+                                    .border_1()
+                                    .border_color(if is_sel { active_border } else { border_c })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_folder_pair(ix, cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(fg_c)
-                                            .truncate()
-                                            .child(format!("A: {}", fp.folder_a.display())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .truncate()
-                                            .child(format!("B: {}", fp.folder_b.display())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(accent)
-                                            .truncate()
-                                            .child(summary),
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg_c)
+                                                    .truncate()
+                                                    .child(format!("A: {}", fp.folder_a.display())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(format!("B: {}", fp.folder_b.display())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(accent)
+                                                    .truncate()
+                                                    .child(summary),
+                                            ),
                                     ),
-                            ),
-                    );
-                }
-                out
-            }),
-        )
-        .size_full()
-        .into_any_element()
+                            );
+                        }
+                        out
+                    }),
+                )
+                .track_scroll(&view.folder_scroll)
+                .size_full(),
+            )
+            .vertical_scrollbar(&view.folder_scroll)
+            .into_any_element()
     };
 
     let (preview_text, downgrade_warning, has_downgrade) = build_folder_preview_strings(view, lang);
@@ -416,6 +462,7 @@ pub fn render_folders_page(
         && (!has_downgrade || view.ws.folder_downgrade_confirmed);
 
     h_flex()
+        .items_stretch()
         .flex_1()
         .min_h_0()
         .gap_2()
@@ -432,14 +479,17 @@ pub fn render_folders_page(
         )
         .child(
             v_flex()
+                .id("folders-detail-scroll")
                 .flex_1()
                 .h_full()
+                .min_h_0()
                 .p_4()
                 .gap_3()
                 .rounded_md()
                 .bg(card_bg)
                 .border_1()
                 .border_color(border)
+                .overflow_y_scrollbar()
                 .child(
                     h_flex()
                         .gap_2()
@@ -559,6 +609,14 @@ fn build_folder_preview_strings(view: &WorkspaceView, lang: Lang) -> (String, St
             rs.join(", ")
         ));
     }
+    if prev.downgrades.len() > 5 {
+        let extra = prev.downgrades.len() - 5;
+        lines.push(if lang == Lang::PtBr {
+            format!("... +{extra} mais")
+        } else {
+            format!("... +{extra} more")
+        });
+    }
     (text, lines.join("\n"), true)
 }
 
@@ -577,6 +635,7 @@ pub fn render_history_page(
     let muted_fg = theme.muted_foreground;
 
     let mut body = v_flex()
+        .id("history-page-scroll")
         .flex_1()
         .min_h_0()
         .p_4()
@@ -585,6 +644,7 @@ pub fn render_history_page(
         .bg(card_bg)
         .border_1()
         .border_color(border)
+        .overflow_y_scrollbar()
         .child(
             div()
                 .text_lg()
@@ -613,7 +673,7 @@ pub fn render_history_page(
                     false,
                 ),
                 ActionKind::MoveTo { dest_root } => (
-                    format!("Move -> {}", dest_root.display()),
+                    format!("{} {}", labels.action_move_prefix, dest_root.display()),
                     b.manifest_path.is_some(),
                 ),
             };

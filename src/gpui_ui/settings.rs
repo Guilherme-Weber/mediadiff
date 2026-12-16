@@ -1,11 +1,14 @@
 //! Settings page for the GPUI Kit front end (Language, SQLite cache clear, Updates, About).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, h_flex, v_flex,
 };
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, div};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
+};
 
 use crate::i18n::{self, Lang};
 use crate::workspace::GITHUB_REPO_URL;
@@ -81,10 +84,12 @@ pub fn render_settings_page(
     };
 
     v_flex()
+        .id("settings-page-scroll")
         .flex_1()
         .min_h_0()
         .p_2()
         .gap_3()
+        .overflow_y_scrollbar()
         .child(
             div()
                 .text_lg()
@@ -115,20 +120,18 @@ pub fn render_settings_page(
                             Button::new("settings-lang-en")
                                 .small()
                                 .label("English (EN)")
-                                .primary()
-                                .disabled(lang == Lang::En)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_language(Lang::En, cx);
+                                .selected(lang == Lang::En)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_language_in_window(Lang::En, Some(window), cx);
                                 })),
                         )
                         .child(
                             Button::new("settings-lang-pt")
                                 .small()
                                 .label("Português (PT-BR)")
-                                .primary()
-                                .disabled(lang == Lang::PtBr)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_language(Lang::PtBr, cx);
+                                .selected(lang == Lang::PtBr)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_language_in_window(Lang::PtBr, Some(window), cx);
                                 })),
                         ),
                 ),
