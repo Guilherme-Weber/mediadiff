@@ -14,7 +14,6 @@ use mediadiff::actions::{self, RealActionBackend};
 use mediadiff::embed::{EMBED_MIN_SIDE, EpPreference};
 use mediadiff::engine::{self, Phase, Progress, ScanJobConfig, ScanReport, SetOnDrop};
 use mediadiff::groups::GreenGroup;
-use mediadiff::gui::{self, UiOptions};
 use mediadiff::i18n::Lang;
 use mediadiff::knn::{
     DEFAULT_MAX_PHASH, DEFAULT_MIN_COSINE, DEFAULT_TOP_K, KnnEpPreference, KnnOptions,
@@ -23,6 +22,7 @@ use mediadiff::read::ReadOptions;
 use mediadiff::report;
 use mediadiff::session::ReviewSession;
 use mediadiff::verify::{CropMode, VerifyOptions};
+use mediadiff::workspace::UiOptions;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
@@ -294,12 +294,28 @@ fn run_ui_cmd(args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(p) => Some(std::path::absolute(p)?),
         None => None,
     };
-    gui::run_ui(&UiOptions {
+    let opts = UiOptions {
         initial_session,
         cache_path,
         model_path,
         lang: args.lang,
-    })
+    };
+    #[cfg(feature = "ui-gpui")]
+    {
+        mediadiff::gpui_ui::run_ui(&opts)
+    }
+    #[cfg(all(not(feature = "ui-gpui"), feature = "ui-slint"))]
+    {
+        mediadiff::gui::run_ui(&opts)
+    }
+    #[cfg(all(not(feature = "ui-gpui"), not(feature = "ui-slint")))]
+    {
+        let _ = opts;
+        Err(
+            "mediadiff was built without a desktop UI backend (enable `ui-gpui` or `ui-slint`)"
+                .into(),
+        )
+    }
 }
 
 fn run_undo_cmd(args: &UndoArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
