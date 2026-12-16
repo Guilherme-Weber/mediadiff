@@ -22,4 +22,5 @@ fuzz_target!(|data: &[u8]| {
     let payload = &data[1..];
     let _ = decode::decode_image(kind, payload);
     let _ = decode::decode_for_verify(kind, payload, true);
+    let _ = decode::decode_preview(kind, payload);
 });

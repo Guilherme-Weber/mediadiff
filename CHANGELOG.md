@@ -4,17 +4,24 @@ All notable changes to `mediadiff` are documented in this file.
 
 ## [0.1.0] - 2026-12-15
 
-Initial release covering Stages 0 through 6:
+### Added
 
-- **Stage 1 — Scan engine & cache (`scan`, `read`, `cache`, `exact`, `win`)**:
-  - Windows directory listing with NTFS `FileId`, reparse-point safety (never follows junctions/symlinks), cloud placeholder skipping, hard-link collapsing, streaming 8-reader BLAKE3 hashing with bounded memory permits, and resumable SQLite WAL cache (`ADR 0001`).
-- **Stage 2 — Bounded decoding & perceptual hashes (`format`, `header`, `features`, `decode`, `phash`, `wic`)**:
-  - Bounds-checked header parser, decompression bomb limits (300 MP hard ceiling, streaming PNG > 64 MP), `mozjpeg` DCT + CMYK, Windows WIC HEIF/AVIF with `auxC` alpha preservation, `moxcms` sRGB conversion, green-blocking attributes, native premultiplied RGBA `pixel_hash`, and 8-orientation 256-bit `pHash`/`dHash`.
-- **Stage 3 — GPU embeddings & exact f16 neighbor search (`embed`, `knn`)**:
-  - SSCD `disc_mixup` (`288x288` letterbox, DirectML/CUDA-fp32/CPU), pure-Rust in-memory ONNX graph builder for exact `f16` top-k (CUDA plain + DirectML 2-stage blocked TopK + exact CPU `f32`), exact `f32` multi-chunk re-scoring, CSLS, `same_pixels` pre-collapse, and `pHash8` candidate union.
-- **Stage 4 — Layered verification & deterministic groups (`verify`, `groups`)**:
-  - Full `8/8` JPEG candidate decode (`decode_for_verify`), `±1 px` micro-aligned Oklab worst-cell error (`<= 0.0206`) & bias (`<= 0.00276`) over black/white alpha layers, native `< 64 px` branch, lazy `native_pixel_hash`, pure-Rust 2D FFT/NCC crop registration, connected-component 512 MiB batching, non-chaining quality-ranked green groups (`Exact` -> `SamePixels` -> `Reencoded`), and separate yellow alerts (`0.021%` false green on the 9,315-pair corpus).
-- **Stage 5 — Safe actions, saved sessions & Slint desktop UI (`recycle`, `actions`, `session`, `i18n`, `comparer`, `gui`, `ui/app.slint`)**:
-  - Green-only action planner enforcing *"at least one physical copy survives"*, pre-flight BLAKE3 TOCTOU verification, per-volume Recycle Bin quota check with `FOFX_RECYCLEONDELETE`, atomic `MoveFileW` + verified cross-volume copy, durable JSON manifests + `mediadiff undo`, SQLite WAL review sessions, Folder A x Folder B preview with `QualityDowngrade` confirmation, pt-BR (default) / English UI, click-to-swap Blink A/B comparer, mouse wheel zoom, synchronized drag pan, 50/50 split divider, oldest-date & exact-byte display, and keyboard navigation with list auto-scroll.
-- **Stage 6 — Hardening (`tests/stage6_hardening.rs`, `fuzz/`)**:
-  - 122 unit, integration, and `proptest` tests (real-disk NTFS hard links, collision move/undo, multi-group survivor invariants), 6 standalone `cargo-fuzz` targets, and end-to-end corpus regression verification.
+- **Read-only Windows scan engine and SQLite WAL cache.** Enumerates directories with NTFS `FileId` via `GetFileInformationByHandleEx`, skips reparse points and cloud placeholders, collapses hard links, hashes files with 8 streaming readers (`BLAKE3`) under a bounded memory budget, and resumes interrupted scans from `%LOCALAPPDATA%\mediadiff\cache.sqlite` (`ADR 0001`).
+- **Bounded image decoding and perceptual hashing.** Parses headers before allocating memory (300 MP ceiling, streaming PNG above 64 MP), decodes JPEG (`mozjpeg`), PNG, GIF, WebP, BMP, TIFF, ICO, and Windows WIC HEIF/AVIF (with `auxC` alpha fallback), converts non-sRGB profiles with `moxcms`, checks green-blocking attributes, and computes native premultiplied RGBA `pixel_hash` plus 8-orientation 256-bit `pHash`/`dHash`.
+- **GPU candidate search.** Generates `288x288` letterbox SSCD embeddings (`DirectML`, `CUDA` fp32, or `CPU`) and runs exact `f16` top-k neighbor search (`CUDA`, 2-stage blocked `DirectML`, or `CPU` `f32`) with exact `f32` re-scoring, CSLS de-hubbing, `same_pixels` pre-collapse, and `pHash8` union.
+- **Layered Oklab verification and non-chaining groups.** Decodes candidate JPEGs at full `8/8` scale (up to 64 MP), checks `+-1 px` micro-alignment over black and white alpha layers (`cell_err <= 0.0206`, `cell_bias <= 0.00276`), runs a dedicated `< 64 px` branch, supports on-demand 2D FFT/NCC crop registration, and builds deterministic star groups ordered `Exact`, `SamePixels`, `Reencoded` (`0.021%` false green on the 9,315-pair corpus) with yellow alerts strictly separated.
+- **Safe reversible actions and Undo.** Plans actions only on green groups, enforces *"at least one physical copy survives"* per group, re-hashes both survivor and target with BLAKE3 before acting (TOCTOU guard), checks per-volume Recycle Bin quota (`FOFX_RECYCLEONDELETE`), moves without overwriting (`MoveFileW` plus verified cross-volume `create_new` copy), writes durable JSON manifests per batch, and validates manifest paths on `mediadiff undo`.
+- **Desktop review UI (Slint 1.19.1, pt-BR default and English).** Launches directly when double-clicked (detaching an Explorer-owned console), loads SQLite WAL review sessions and previews asynchronously on background threads with progress bars, provides side-by-side (50/50 split), click-to-swap Blink A/B, and high-contrast diff-map modes with mouse wheel zoom and synchronized drag pan, highlights the oldest file and exact byte sizes on ties, and previews Folder A x Folder B rules with separate confirmation for quality downgrades.
+- **Hardening suite and portable Windows x64 packaging.** Includes 124 unit, real-disk integration, and `proptest` tests (NTFS hard links, collision move/undo, multi-group survivor invariants), 6 standalone `cargo-fuzz` targets under `fuzz/`, `scripts/package-release.ps1` with app-local DirectML/CUDA/CRT DLLs, and `.github/workflows/release.yml`.
+
+### Known limitations
+
+- Windows x64 only. Reparse points, offline cloud placeholders, and images above 300 MP are skipped and recorded in reports.
+- Two trailing-`meta` Android HEIF test files fail inside Windows WIC with `E_INVALIDARG` and are recorded as skipped images.
+- Opening a legacy SQLite session saved before `0.1.0` keeps its original group ordering until a new scan is saved.
+
+### Deliberate omissions
+
+- Permanent file deletion is omitted by design. Files only leave scanned folders via the Windows Recycle Bin or a verified move with a manifest.
+- RAW camera formats and video deduplication are out of scope for `0.1.0`.
+- Thumbnail previews are cached in memory (128 MiB LRU) rather than persisted on disk in `0.1.0`.

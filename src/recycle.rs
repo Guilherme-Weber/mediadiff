@@ -249,7 +249,9 @@ pub fn send_to_recycle_bin(path: &Path) -> io::Result<()> {
     impl Drop for ComGuard {
         fn drop(&mut self) {
             if self.0 {
-                // SAFETY: matches the successful `CoInitializeEx` call above on this thread.
+                // SAFETY: `_guard` is declared before `op` and `item`; Rust drops locals in
+                // reverse declaration order, so all COM interfaces created below are released
+                // before this balanced `CoUninitialize` executes on the same thread.
                 unsafe { CoUninitialize() };
             }
         }
