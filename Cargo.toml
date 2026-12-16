@@ -1,6 +1,6 @@
 [package]
 name = "mediadiff"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -33,11 +33,10 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 png = "0.18.1"
 rayon = "1.12.0"
 redb = { version = "5.0.1", optional = true }
-rfd = { version = "0.18.0", default-features = false }
+rfd = { version = "0.18.0", default-features = false, optional = true }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
-slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"], optional = true }
 usearch = { version = "2.26.6", optional = true }
 winapi-util = { version = "0.1.11", optional = true }
 zune-jpeg = { version = "0.5.15", optional = true }
@@ -47,10 +46,8 @@ windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_Sy
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [features]
-default = ["ui-slint"]
-ui-slint = ["dep:slint", "dep:slint-build"]
-# Post-0.1.1 GPUI migration backend (ADR 0002, docs/gpui-migration-plan.md).
-ui-gpui = ["dep:gpui-kit"]
+default = ["ui"]
+ui = ["dep:gpui-kit", "dep:rfd"]
 spikes = ["dep:imagesize", "dep:winapi-util"]
 # Native code (usearch, matrixmultiply, zune-jpeg): not built in CI.
 spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:zune-jpeg"]
@@ -89,15 +86,9 @@ required-features = ["spikes-native"]
 name = "cache_bench"
 required-features = ["bench-cache"]
 
-[[example]]
-name = "gpui_spike"
-required-features = ["ui-gpui"]
-
 [dev-dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-
-[build-dependencies]
-slint-build = { version = "1.19.1", optional = true }
 
 # Lint policy (cargo clippy --all-targets --locked -- -D warnings).
 [lints.rust]

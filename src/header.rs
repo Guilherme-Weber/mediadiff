@@ -5,7 +5,13 @@
 //! bounds checks, no allocation sized by an untrusted field (ICC profiles are capped at
 //! [`MAX_ICC_BYTES`]), and malformed inputs return partial or default info rather than panicking.
 
+use std::io::Read as _;
+use std::path::Path;
+
 use crate::format::{self, Kind};
+
+/// Maximum header prefix read when inspecting copy metadata on disk (256 KiB).
+const MAX_METADATA_READ_BYTES: u64 = 256 * 1024;
 
 /// Maximum ICC profile size extracted from headers (4 MiB). Larger payloads are ignored.
 pub const MAX_ICC_BYTES: usize = 4 * 1024 * 1024;
@@ -167,6 +173,13 @@ pub struct ParsedHeader {
     /// True if an ISO-BMFF container (AVIF/HEIF) declares an auxiliary alpha plane (`auxC`).
     /// Windows WIC's AVIF codec drops auxiliary alpha, so this preserves the green-blocking flag.
     pub has_alpha_aux: bool,
+    /// EXIF original capture date (`DateTimeOriginal` tag `0x9003`, fallback `DateTime` `0x0132`),
+    /// normalized to `"YYYY-MM-DD"`.
+    pub exif_date_original: Option<String>,
+    /// True when the container carries an EXIF block.
+    pub has_exif: bool,
+    /// True when the container carries an XMP packet.
+    pub has_xmp: bool,
 }
 
 impl ParsedHeader {
@@ -185,7 +198,16 @@ impl ParsedHeader {
             cicp: None,
             has_compressed_icc: false,
             has_alpha_aux: false,
+            exif_date_original: None,
+            has_exif: false,
+            has_xmp: false,
         }
+    }
+
+    /// True when the container embeds an ICC color profile (raw or PNG `iCCP`).
+    #[must_use]
+    pub fn has_icc(&self) -> bool {
+        self.icc_profile.is_some() || self.has_compressed_icc
     }
 
     /// Raw coded pixel count (`width * height`), using `u64` to avoid overflow.
@@ -199,6 +221,55 @@ impl ParsedHeader {
     pub const fn oriented_dims(&self) -> (u32, u32) {
         self.orientation.apply_dims(self.width, self.height)
     }
+}
+
+/// Lightweight per-copy metadata displayed in the comparer to aid tie-breaking between duplicate
+/// copies (EXIF capture date plus EXIF / ICC / XMP presence indicators).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyMetadata {
+    /// EXIF `DateTimeOriginal` (`0x9003`, fallback `DateTime` `0x0132`) formatted as `"YYYY-MM-DD"`.
+    pub exif_date: Option<String>,
+    pub has_exif: bool,
+    pub has_icc: bool,
+    pub has_xmp: bool,
+}
+
+impl CopyMetadata {
+    /// Builds a compact presence summary such as `"EXIF · ICC"` (empty if no metadata markers).
+    #[must_use]
+    pub fn tags_label(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if self.has_exif {
+            parts.push("EXIF");
+        }
+        if self.has_icc {
+            parts.push("ICC");
+        }
+        if self.has_xmp {
+            parts.push("XMP");
+        }
+        parts.join("·")
+    }
+}
+
+/// Reads at most 256 KiB from `path` and parses lightweight metadata flags and EXIF capture date.
+/// Never panics and returns `None` if the file cannot be read.
+#[must_use]
+pub fn inspect_file_metadata(path: &Path) -> Option<CopyMetadata> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_METADATA_READ_BYTES).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let kind = format::sniff(&buf[..buf.len().min(format::SNIFF_LEN)], path);
+    let h = parse(kind, &buf);
+    Some(CopyMetadata {
+        exif_date: h.exif_date_original.clone(),
+        has_exif: h.has_exif,
+        has_icc: h.has_icc(),
+        has_xmp: h.has_xmp,
+    })
 }
 
 /// Parses header metadata for `data` of format `kind`. Never panics on any input.
@@ -384,29 +455,124 @@ fn icc_description(icc: &[u8]) -> Option<String> {
     None
 }
 
-// ---- EXIF / TIFF IFD0 orientation helper ---------------------------------------------------
+// ---- EXIF / TIFF IFD0 orientation & capture date helper ------------------------------------
 
-/// Reads EXIF orientation (tag `0x0112`) from a raw TIFF block (starting with `II` or `MM`).
-fn parse_exif_orientation(tiff: &[u8]) -> Option<Orientation> {
-    let le = match tiff.get(0..2)? {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-    let magic = tiff_u16(tiff, 2, le)?;
-    if magic != 42 {
+/// Validates an EXIF ASCII date (`"YYYY:MM:DD..."` or `"YYYY-MM-DD..."`) and normalizes it to
+/// `"YYYY-MM-DD"`.
+fn parse_exif_date_ascii(raw: &[u8]) -> Option<String> {
+    if raw.len() < 10 {
         return None;
     }
-    let ifd = tiff_u32(tiff, 4, le)? as usize;
-    let n = tiff_u16(tiff, ifd, le)? as usize;
+    let y = &raw[0..4];
+    let sep1 = raw[4];
+    let m = &raw[5..7];
+    let sep2 = raw[7];
+    let d = &raw[8..10];
+    if !matches!(sep1, b':' | b'-') || sep1 != sep2 {
+        return None;
+    }
+    if !(y.iter().all(u8::is_ascii_digit)
+        && m.iter().all(u8::is_ascii_digit)
+        && d.iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    let year: u16 = std::str::from_utf8(y).ok()?.parse().ok()?;
+    let month: u8 = std::str::from_utf8(m).ok()?.parse().ok()?;
+    let day: u8 = std::str::from_utf8(d).ok()?.parse().ok()?;
+    if !(1900..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Reads an EXIF ASCII date tag entry at offset `e` in `tiff`.
+fn read_tiff_date_entry(tiff: &[u8], e: usize, le: bool) -> Option<String> {
+    let ty = tiff_u16(tiff, e + 2, le)?;
+    let count = tiff_u32(tiff, e + 4, le)? as usize;
+    if ty != 2 || !(10..=64).contains(&count) {
+        return None;
+    }
+    let off = tiff_u32(tiff, e + 8, le)? as usize;
+    let end = off.checked_add(count)?;
+    parse_exif_date_ascii(tiff.get(off..end)?)
+}
+
+/// Walks an Exif sub-IFD (pointed to by IFD0 tag `0x8769`) looking for `DateTimeOriginal` (`0x9003`)
+/// or `DateTimeDigitized` (`0x9004`).
+fn parse_exif_subifd_date(tiff: &[u8], exif_ifd: usize, le: bool) -> Option<String> {
+    let n = tiff_u16(tiff, exif_ifd, le)? as usize;
+    let mut digitized: Option<String> = None;
     for i in 0..n.min(512) {
-        let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
-        if tiff_u16(tiff, e, le)? == 0x0112 {
-            let val = tiff_u16(tiff, e + 8, le)?;
-            return Some(Orientation::from_exif(val));
+        let e = exif_ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        match tiff_u16(tiff, e, le)? {
+            0x9003 => {
+                if let Some(d) = read_tiff_date_entry(tiff, e, le) {
+                    return Some(d);
+                }
+            }
+            0x9004 if digitized.is_none() => {
+                digitized = read_tiff_date_entry(tiff, e, le);
+            }
+            _ => {}
         }
     }
-    None
+    digitized
+}
+
+/// Reads EXIF orientation (`0x0112`) and original capture date (`0x9003` / `0x0132`) from a raw
+/// TIFF block (starting with `II` or `MM`).
+fn parse_exif_block(tiff: &[u8], h: &mut ParsedHeader) {
+    h.has_exif = true;
+    let Some(le) = tiff.get(0..2).and_then(|sig| match sig {
+        b"II" => Some(true),
+        b"MM" => Some(false),
+        _ => None,
+    }) else {
+        return;
+    };
+    if tiff_u16(tiff, 2, le) != Some(42) {
+        return;
+    }
+    let Some(ifd) = tiff_u32(tiff, 4, le).map(|v| v as usize) else {
+        return;
+    };
+    let Some(n) = tiff_u16(tiff, ifd, le).map(usize::from) else {
+        return;
+    };
+    let mut fallback_datetime: Option<String> = None;
+    let mut exif_subifd: Option<usize> = None;
+    for i in 0..n.min(512) {
+        let Some(e) = ifd
+            .checked_add(2)
+            .and_then(|o| o.checked_add(i.checked_mul(12)?))
+        else {
+            break;
+        };
+        let Some(tag) = tiff_u16(tiff, e, le) else {
+            break;
+        };
+        match tag {
+            0x0112 => {
+                if let Some(val) = tiff_u16(tiff, e + 8, le) {
+                    h.orientation = Orientation::from_exif(val);
+                }
+            }
+            0x0132 if fallback_datetime.is_none() => {
+                fallback_datetime = read_tiff_date_entry(tiff, e, le);
+            }
+            0x8769 => {
+                if let Some(off) = tiff_u32(tiff, e + 8, le) {
+                    exif_subifd = Some(off as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+    if h.exif_date_original.is_none() {
+        let sub_date = exif_subifd.and_then(|off| parse_exif_subifd_date(tiff, off, le));
+        h.exif_date_original = sub_date.or(fallback_datetime);
+    }
 }
 
 fn tiff_u16(b: &[u8], at: usize, le: bool) -> Option<u16> {
@@ -484,13 +650,12 @@ fn parse_jpeg(data: &[u8], h: &mut ParsedHeader) {
             0xE1 => {
                 // APP1: EXIF or XMP.
                 if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
-                    if let Some(o) = parse_exif_orientation(tiff) {
-                        h.orientation = o;
+                    parse_exif_block(tiff, h);
+                } else if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+                    h.has_xmp = true;
+                    if has_hdr_gainmap_text(payload) {
+                        h.hdr = true;
                     }
-                } else if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
-                    && has_hdr_gainmap_text(payload)
-                {
-                    h.hdr = true;
                 }
             }
             0xE2 => {
@@ -607,11 +772,14 @@ fn parse_png(data: &[u8], h: &mut ParsedHeader) {
                 }
             }
             b"eXIf" => {
-                if let Some(o) = parse_exif_orientation(payload) {
-                    h.orientation = o;
-                }
+                parse_exif_block(payload, h);
             }
             b"iTXt" | b"tEXt" => {
+                if payload.starts_with(b"XML:com.adobe.xmp")
+                    || contains_bytes(payload, b"<x:xmpmeta")
+                {
+                    h.has_xmp = true;
+                }
                 if has_hdr_gainmap_text(payload) {
                     h.hdr = true;
                 }
@@ -697,17 +865,18 @@ fn parse_webp(data: &[u8], h: &mut ParsedHeader) {
             }
             b"EXIF" => {
                 let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
-                if let Some(o) = parse_exif_orientation(tiff) {
-                    h.orientation = o;
-                }
+                parse_exif_block(tiff, h);
             }
             b"ICCP" => {
                 if !payload.is_empty() && payload.len() <= MAX_ICC_BYTES {
                     h.icc_profile = Some(payload.to_vec());
                 }
             }
-            b"XMP " if has_hdr_gainmap_text(payload) => {
-                h.hdr = true;
+            b"XMP " => {
+                h.has_xmp = true;
+                if has_hdr_gainmap_text(payload) {
+                    h.hdr = true;
+                }
             }
             _ => {}
         }
@@ -819,7 +988,7 @@ fn parse_tiff_ifd0(data: &[u8], ifd: usize, n: usize, le: bool, h: &mut ParsedHe
         };
         let scalar = || match ty {
             3 => tiff_u16(data, e + 8, le).map(u32::from),
-            4 => tiff_u32(data, e + 8, le),
+            4 | 13 => tiff_u32(data, e + 8, le),
             _ => None,
         };
         match tag {
@@ -862,6 +1031,25 @@ fn parse_tiff_ifd0(data: &[u8], ifd: usize, n: usize, le: bool, h: &mut ParsedHe
             0x0112 => {
                 if let Some(v) = scalar().and_then(|v| u16::try_from(v).ok()) {
                     h.orientation = Orientation::from_exif(v);
+                }
+            }
+            0x0132 => {
+                h.has_exif = true;
+                if h.exif_date_original.is_none() {
+                    h.exif_date_original = read_tiff_date_entry(data, e, le);
+                }
+            }
+            0x02BC => {
+                // Tag 700: XMP packet.
+                h.has_xmp = true;
+            }
+            0x8769 => {
+                // ExifIFD pointer.
+                h.has_exif = true;
+                if let Some(off) = scalar().map(|v| v as usize)
+                    && let Some(d) = parse_exif_subifd_date(data, off, le)
+                {
+                    h.exif_date_original = Some(d);
                 }
             }
             0x8773 => {
@@ -961,8 +1149,17 @@ fn parse_isobmff(data: &[u8], h: &mut ParsedHeader) {
             parse_isobmff_meta(&payload[4..], h);
         }
     }
-    if has_hdr_gainmap_text(data.get(..data.len().min(256 * 1024)).unwrap_or(data)) {
+    let prefix = data.get(..data.len().min(256 * 1024)).unwrap_or(data);
+    if has_hdr_gainmap_text(prefix) {
         h.hdr = true;
+    }
+    if contains_bytes(prefix, b"Exif\0\0") {
+        h.has_exif = true;
+    }
+    if contains_bytes(prefix, b"http://ns.adobe.com/xap/1.0/")
+        || contains_bytes(prefix, b"<x:xmpmeta")
+    {
+        h.has_xmp = true;
     }
 }
 
@@ -1323,6 +1520,66 @@ mod tests {
             ColorProfile::from_icc(&fake_icc(b"CMYK", "sRGB fake")),
             ColorProfile::Srgb
         );
+    }
+
+    #[test]
+    fn parses_exif_datetime_original_and_metadata_flags() {
+        // Build a minimal JPEG with APP1 EXIF (LE TIFF with Orientation=6, ExifIFD->DateTimeOriginal)
+        // and APP1 XMP packet.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        // IFD0: 2 entries -> offset 8..38 (2 + 24 + 4 = 30 -> ends at 38)
+        let exif_ifd_off = 38u32;
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Entry 1: Orientation (0x0112) = 6
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        // Entry 2: ExifIFDPointer (0x8769) = exif_ifd_off
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&exif_ifd_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        assert_eq!(tiff.len(), exif_ifd_off as usize);
+
+        // ExifIFD: 1 entry -> 2 + 12 + 4 = 18 bytes -> date string at offset 56
+        let date_off = (tiff.len() + 18) as u32;
+        let date_bytes = b"2024:08:13 14:30:00\0";
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes()); // DateTimeOriginal
+        tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        tiff.extend_from_slice(&(date_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&date_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), date_off as usize);
+        tiff.extend_from_slice(date_bytes);
+
+        let mut jpg = vec![0xFF, 0xD8];
+        // APP1 EXIF
+        let mut app1_exif = b"Exif\0\0".to_vec();
+        app1_exif.extend_from_slice(&tiff);
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&((app1_exif.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&app1_exif);
+        // APP1 XMP
+        let app1_xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&((app1_xmp.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(app1_xmp);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let h = parse(Kind::Jpeg, &jpg);
+        assert!(h.has_exif);
+        assert!(h.has_xmp);
+        assert!(!h.has_icc());
+        assert_eq!(h.orientation, Orientation::Rot90);
+        assert_eq!(h.exif_date_original.as_deref(), Some("2024-08-13"));
+        assert_eq!(parse_exif_date_ascii(b"bad"), None);
     }
 
     proptest! {

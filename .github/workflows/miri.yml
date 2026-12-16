@@ -35,7 +35,7 @@ jobs:
       - name: Pure parsers under Miri
         shell: pwsh
         run: |
-          cargo "+$env:MIRI_TOOLCHAIN" miri test --locked --lib -- `
+          cargo "+$env:MIRI_TOOLCHAIN" miri test --locked --no-default-features --lib -- `
             format::tests:: `
             header::tests:: `
             features::tests:: `

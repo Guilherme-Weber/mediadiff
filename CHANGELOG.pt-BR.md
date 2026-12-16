@@ -5,6 +5,22 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [0.2.0] - 2026-12-16
+
+### Alterado
+
+- **Interface desktop migrada do Slint 1.19.1 para GPUI Kit 1.0.0 (`ADR 0002`).** Substituídos `src/gui.rs`, `ui/app.slint` e `build.rs` por um frontend nativo GPUI Direct3D 11 (`src/gpui_ui/`) diretamente sobre o `ReviewWorkspace`. Na sessão de 61.668 alertas do corpus, o executável caiu de `44,42 MiB` para `21,72 MiB` (`-51,1%`) e o pico de Working Set caiu de `174,2 MiB` para `122,8 MiB` (`-29,5%`), lendo as listas direto via `uniform_list` sem clonar linhas.
+- **Stack permissiva MIT/Apache-2.0 e auditoria mais enxuta.** Removidos `slint` (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) e `slint-build`, reduzindo as exceções `unmaintained` sem CVE em `.cargo/audit.toml` de 7 para 5 (`RUSTSEC-2024-0436` `paste`, `RUSTSEC-2026-0192` `ttf-parser` e Linux-only `RUSTSEC-2026-0370`/`0371`/`0372` `zvariant`/`zbus_names`; 0 CVEs, 0 unsoundness). A UI GPUI passou a ficar sob a feature padrão `ui`, deixando `fuzz/Cargo.lock` e Miri com núcleo headless e 0 avisos de GPUI.
+- **Atalhos GPUI nativos, listas virtualizadas com barras de rolagem e ações assíncronas.** Adicionados atalhos via `actions!` (`Seta para cima`/`Seta para baixo` com `scroll_to_item`, `B`, `D`, `+`/`-`/`0`, `R` e recuperação de foco), barras de rolagem em todas as listas e painéis, zoom pela rodinha do mouse e arrasto sincronizado, execução em segundo plano para ações em lote/desfazer/limpar cache/**Verificar recorte** 2D FFT/NCC, lista virtualizada de cópias dos grupos verdes e testes headless `#[gpui_kit::test]` sobre `WorkspaceView`.
+
+### Corrigido
+
+- **Endurecimento do núcleo de verificação, KNN, ações seguras (TOCTOU) e COM no Windows.** Bloqueada promoção de animações multi-frame a `Certainty::Green` (`Reencoded`) sem verificação de todos os quadros; protegidos `compare_frame`, `register_crop` e `embed_batch_owned` contra buffers/dimensões malformados; tornado simétrico o `phash_candidates` para evitar privação de pares por hubs densos; aceito tipo TIFF `13` (`IFD`) em `src/header.rs`; endurecido `actions` contra troca de sobrevivente por symlink/reparse-point/hard-link, bypass de `undo` com `roots` vazios ou `RecycleBin`+`Moved`, destino com `..` e movimentação indevida de hard links não marcados; pré-alocado manifesto antes da primeira mutação em disco; isolado `IFileOperation` em thread STA quando chamado de MTA e checado `Policies\Explorer\NoRecycleFiles`; escopado ciclo COM do WIC fora do TLS; incluído `THIRD_PARTY_NOTICES.txt` e validação estrita de DLLs no empacotamento.
+
+### Adicionado
+
+- **Metadados de apoio à decisão no comparador (1ª leva).** Adicionadas extração limitada da data de captura EXIF `DateTimeOriginal` (`0x9003`, fallback `0x0132`) e marcações de presença `EXIF` / `ICC` / `XMP` em `src/header.rs` (carregadas em segundo plano no `ReviewWorkspace`), além do aviso `diff só na resolução nativa` quando uma cópia `Reencoded` tem `cell_err == 0,0000` em 512 px mas difere nos pixels nativos.
+
 ## [0.1.1] - 2026-12-15
 
 ### Corrigido

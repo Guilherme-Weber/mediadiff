@@ -741,8 +741,27 @@ fn percentile(vals: &[f32], q: f64) -> f32 {
 /// `scripts/corpus-eval.py::compare_frame`).
 #[must_use]
 pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> FrameMetrics {
-    let (wa, ha) = (a.width.max(1), a.height.max(1));
-    let (wb, hb) = (b.width.max(1), b.height.max(1));
+    let valid = |img: &RgbaImage| -> bool {
+        img.width > 0
+            && img.height > 0
+            && (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .is_some_and(|need| img.rgba.len() >= need)
+    };
+    if !valid(a) || !valid(b) {
+        return FrameMetrics {
+            mean: 9.0,
+            p99: 9.0,
+            max: 9.0,
+            cell_err: 9.0,
+            cell_bias: 9.0,
+            glob_bias: 9.0,
+            shift: (0, 0),
+        };
+    }
+    let (wa, ha) = (a.width, a.height);
+    let (wb, hb) = (b.width, b.height);
     let mut w = wa.min(wb);
     let mut h = ha.min(hb);
     if !tiny && (wa, ha) != (wb, hb) && w.min(h) >= 128 {
@@ -984,14 +1003,22 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
         }
         frame_metrics = Some(m);
 
-        // Green decision: no blocking attributes, orientation 0, and within fitted Oklab bounds.
+        let all_frames_verified = if fa.attrs.frames > 1 || fb.attrs.frames > 1 {
+            fa.attrs.frames == fb.attrs.frames
+                && ta_list.len() == fa.attrs.frames as usize
+                && tb_list.len() == fb.attrs.frames as usize
+        } else {
+            true
+        };
+
+        // Green decision: no blocking attributes, orientation 0, all frames verified, within Oklab bounds.
         if blocking.is_empty() && orient == 0 {
             let green_ok = if tiny {
                 m.max <= opts.tiny_green_max && m.mean <= opts.tiny_green_mean
             } else {
                 m.cell_err <= opts.green_cell_err_max && m.cell_bias <= opts.green_cell_bias_max
             };
-            if green_ok {
+            if green_ok && all_frames_verified {
                 reasons.push(if tiny {
                     format!("reencoded_tiny(max={:.4},mean={:.4})", m.max, m.mean)
                 } else {
@@ -1018,6 +1045,9 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
                     crop: None,
                     reasons,
                 };
+            }
+            if green_ok && !all_frames_verified {
+                reasons.push("unverified_multiframe".into());
             }
         }
     }
@@ -1442,5 +1472,87 @@ mod tests {
         assert_eq!(v.certainty, Certainty::Yellow);
         assert_eq!(v.class, PairClass::Edited);
         assert_eq!(v.blocking_attrs, [GreenBlock::BitDepth]);
+    }
+
+    #[test]
+    fn multiframe_unverified_frames_never_become_green() {
+        let img = make_pattern(64, 64);
+        let attrs = GreenAttrs {
+            frames: 5,
+            ..GreenAttrs::default()
+        };
+        let fa = features_from(&img, attrs);
+        let fb = features_from(&img, attrs);
+        let two_thumbs = [img.clone(), img.clone()];
+        let v_partial = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.gif")),
+                rep_b: Arc::from(Path::new(r"F:\b.gif")),
+                feat_a: &fa,
+                feat_b: &fb,
+                thumbs_a: Some(&two_thumbs),
+                thumbs_b: Some(&two_thumbs),
+                sscd_cosine: Some(0.99),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_partial.certainty, Certainty::Yellow);
+        assert!(
+            v_partial
+                .reasons
+                .iter()
+                .any(|r| r == "unverified_multiframe")
+        );
+
+        let five_thumbs = [img.clone(), img.clone(), img.clone(), img.clone(), img];
+        let v_full = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.gif")),
+                rep_b: Arc::from(Path::new(r"F:\b.gif")),
+                feat_a: &fa,
+                feat_b: &fb,
+                thumbs_a: Some(&five_thumbs),
+                thumbs_b: Some(&five_thumbs),
+                sscd_cosine: Some(0.99),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_full.certainty, Certainty::Green);
+        assert_eq!(v_full.class, PairClass::Reencoded);
+    }
+
+    #[test]
+    fn compare_frame_and_register_crop_handle_malformed_buffers() {
+        let truncated = RgbaImage {
+            width: 32,
+            height: 32,
+            rgba: vec![0u8; 10],
+        };
+        let zero = RgbaImage {
+            width: 0,
+            height: 16,
+            rgba: Vec::new(),
+        };
+        let overflow = RgbaImage {
+            width: u32::MAX,
+            height: u32::MAX,
+            rgba: vec![0u8; 4],
+        };
+        let m1 = compare_frame(&truncated, &truncated, false, false);
+        assert!(m1.cell_err >= 9.0);
+        let m2 = compare_frame(&zero, &truncated, true, true);
+        assert!(m2.cell_err >= 9.0);
+        let m3 = compare_frame(&overflow, &truncated, false, false);
+        assert!(m3.cell_err >= 9.0);
+        assert!(register_crop(&truncated, &truncated, false, true).is_none());
+        assert!(register_crop(&overflow, &truncated, false, true).is_none());
     }
 }

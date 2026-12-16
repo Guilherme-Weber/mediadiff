@@ -1,26 +1,25 @@
-//! UI-agnostic review workspace state machine and background workers.
+//! UI-agnostic review workspace state machine and session/cache helpers.
 //!
 //! Owns all review state, live survivor guards (`disposed_keys`), Folder A x Folder B downgrade
 //! confirmation, action execution and undo, preview caching, and scan-job configuration behind a
-//! framework-free interface. Thin UI adapters (`src/gui.rs` for Slint 1.19, and a future GPUI
-//! adapter) only bind widgets to this module.
+//! framework-free interface so CLI, unit tests, Miri, and fuzz targets remain independent of GPUI.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crossbeam_channel::Receiver;
-
 use crate::actions::{
-    self, ActionBackend, ActionKind, BatchManifest, EntryStatus, ExecutionOutcome, UndoOutcome,
+    self, ActionBackend, ActionKind, ActionPlan, BatchManifest, EntryStatus, ExecutionOutcome,
+    UndoOutcome,
 };
 use crate::cache::Cache;
-use crate::comparer::{self, CompareMode, ImageLru, ZoomState};
+use crate::comparer::{CompareMode, ImageLru, ZoomState};
 use crate::decode::RgbaImage;
 use crate::embed::{self, EMBED_MIN_SIDE, EpPreference};
 use crate::engine::{Phase, Progress, ScanJobConfig};
-use crate::groups::{self, GreenGroup};
+use crate::groups::{self, GreenGroup, GreenRelation};
+use crate::header::CopyMetadata;
 use crate::i18n::{self, Lang};
 use crate::knn::{KnnEpPreference, KnnOptions};
 use crate::paths::path_key;
@@ -31,7 +30,7 @@ use crate::session::{
 };
 use crate::verify::{self, CropMatch, CropMode, VerifyOptions};
 
-/// Launch options shared by desktop UI front ends (`src/gui.rs` and `src/gpui_ui/`).
+/// Launch options for the GPUI desktop review UI.
 #[derive(Debug, Clone)]
 pub struct UiOptions {
     pub initial_session: Option<PathBuf>,
@@ -94,42 +93,6 @@ pub struct LoadedSessionData {
     pub disposed_keys: HashSet<String>,
     pub folder_pairs: Vec<FolderPairSummary>,
     pub batches: Vec<SessionBatch>,
-}
-
-/// Request sent to the persistent background preview worker thread.
-#[derive(Debug)]
-pub struct PreviewRequest {
-    pub req_id: u64,
-    pub lang: Lang,
-    pub left_path: PathBuf,
-    pub right_path: PathBuf,
-    pub left_cached: Option<Arc<RgbaImage>>,
-    pub right_cached: Option<Arc<RgbaImage>>,
-    pub want_diff: bool,
-    pub orient: u8,
-    pub mtime_paths: Vec<PathBuf>,
-    pub prefetch: Vec<PathBuf>,
-}
-
-/// Events produced by background threads and delivered to the UI adapter.
-#[derive(Debug)]
-pub enum WorkspaceEvent {
-    PreviewReady {
-        req_id: u64,
-        left: Option<(PathBuf, Arc<RgbaImage>)>,
-        right: Option<(PathBuf, Arc<RgbaImage>)>,
-        diff: Option<((String, String, u8), Arc<RgbaImage>)>,
-        mtimes: Vec<(String, Option<u64>)>,
-    },
-    Prefetched {
-        path: PathBuf,
-        img: Arc<RgbaImage>,
-    },
-    SessionLoaded {
-        path: PathBuf,
-        result: Result<Box<LoadedSessionData>, String>,
-    },
-    ScanFinished(Result<(PathBuf, Vec<String>), String>),
 }
 
 /// Flattened physical copy entry for displaying a [`GreenGroup`]'s members.
@@ -195,6 +158,7 @@ pub struct ReviewWorkspace {
     pub active_crop: Option<CropMatch>,
     pub lru: ImageLru,
     pub mtime_cache: HashMap<String, Option<u64>>,
+    pub metadata_cache: HashMap<String, Option<CopyMetadata>>,
     pub diff_cache: Option<((String, String, u8), Arc<RgbaImage>)>,
 
     pub scan_cancel: Option<Arc<AtomicBool>>,
@@ -231,6 +195,7 @@ impl ReviewWorkspace {
             active_crop: None,
             lru: ImageLru::default(),
             mtime_cache: HashMap::new(),
+            metadata_cache: HashMap::new(),
             diff_cache: None,
             scan_cancel: None,
             loading_session: false,
@@ -262,34 +227,15 @@ impl ReviewWorkspace {
     /// Reads current disk size and row counts of the SQLite scan cache without modifying it.
     #[must_use]
     pub fn inspect_cache_stats(&self) -> CacheStats {
-        let mut size_bytes = 0u64;
-        let exists = std::fs::metadata(&self.cache_path).is_ok_and(|m| {
-            size_bytes = m.len();
-            m.is_file()
-        });
-        if exists {
-            // Include WAL sidecar size when present.
-            let mut wal = self.cache_path.as_os_str().to_os_string();
-            wal.push("-wal");
-            if let Ok(m) = std::fs::metadata(Path::new(&wal)) {
-                size_bytes = size_bytes.saturating_add(m.len());
-            }
-        }
-        let (file_rows, feature_rows) = if exists && let Ok(cache) = Cache::open(&self.cache_path) {
-            (
-                cache.file_count().unwrap_or(0),
-                cache.feature_count().unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
-        CacheStats {
-            path: self.cache_path.clone(),
-            exists,
-            size_bytes,
-            file_rows,
-            feature_rows,
-        }
+        inspect_cache_stats_at(&self.cache_path)
+    }
+
+    /// Resets in-memory preview, mtime, metadata, and diff caches.
+    pub fn reset_memory_caches(&mut self) {
+        self.lru = ImageLru::default();
+        self.mtime_cache.clear();
+        self.metadata_cache.clear();
+        self.diff_cache = None;
     }
 
     /// Clears all rows from the SQLite scan cache (vacuums to reclaim disk space without deleting
@@ -306,16 +252,8 @@ impl ReviewWorkspace {
                     .into()
             });
         }
-        self.lru = ImageLru::default();
-        self.mtime_cache.clear();
-        self.diff_cache = None;
-
-        let exists = self.cache_path.try_exists().map_err(|e| e.to_string())?;
-        if !exists {
-            return Ok((0, 0));
-        }
-        let mut cache = Cache::open(&self.cache_path).map_err(|e| e.to_string())?;
-        cache.clear().map_err(|e| e.to_string())
+        self.reset_memory_caches();
+        clear_cache_at(&self.cache_path)
     }
 
     /// Human-readable SSCD ONNX model status for the Settings page.
@@ -398,6 +336,7 @@ impl ReviewWorkspace {
         self.folder_preview = None;
         self.folder_downgrade_confirmed = false;
         self.active_crop = None;
+        self.metadata_cache.clear();
         self.diff_cache = None;
         self.zoom.reset();
     }
@@ -477,7 +416,14 @@ impl ReviewWorkspace {
             return false;
         }
         self.selected_green = Some(idx);
-        self.selected_member = 1;
+        let max_idx = self.green_groups[idx]
+            .members
+            .iter()
+            .flat_map(|m| &m.copies)
+            .filter(|c| !c.paths.is_empty())
+            .count()
+            .saturating_sub(1);
+        self.selected_member = 1usize.min(max_idx);
         self.active_crop = None;
         self.zoom.reset();
         true
@@ -530,7 +476,7 @@ impl ReviewWorkspace {
         let Some(g) = self.green_groups.get(gi) else {
             return Ok(());
         };
-        let flat = flatten_group_copies(g, self.lang, &self.mtime_cache);
+        let flat = flatten_group_copies(g, self.lang, &self.mtime_cache, &self.metadata_cache);
         let Some(target) = flat.get(member_idx) else {
             return Ok(());
         };
@@ -581,41 +527,48 @@ impl ReviewWorkspace {
         Ok(())
     }
 
-    pub fn toggle_active_green_reviewed(&mut self) -> bool {
+    pub fn toggle_active_green_reviewed(&mut self) -> Result<bool, String> {
         if let Some(gi) = self.selected_green
             && let Some(sg) = self.stored_greens.get_mut(gi)
         {
-            sg.reviewed = !sg.reviewed;
-            let (gid, rev) = (sg.id, sg.reviewed);
+            let next = !sg.reviewed;
+            let gid = sg.id;
             if let Some(sess) = &mut self.session {
-                let _ = sess.set_group_reviewed(gid, rev);
+                sess.set_group_reviewed(gid, next)
+                    .map_err(|e| e.to_string())?;
             }
-            return true;
+            sg.reviewed = next;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    pub fn toggle_active_yellow_reviewed(&mut self) -> bool {
+    pub fn toggle_active_yellow_reviewed(&mut self) -> Result<bool, String> {
         if let Some(ai) = self.selected_yellow
             && let Some(al) = self.yellow_alerts.get_mut(ai)
         {
-            al.reviewed = !al.reviewed;
-            let (aid, rev) = (al.id, al.reviewed);
+            let next = !al.reviewed;
+            let aid = al.id;
             if let Some(sess) = &mut self.session {
-                let _ = sess.set_alert_reviewed(aid, rev);
+                sess.set_alert_reviewed(aid, next)
+                    .map_err(|e| e.to_string())?;
             }
-            return true;
+            al.reviewed = next;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Marks the highest-quality live copy as `Keep` and remaining live copies as `Discard`
     /// across all green groups.
-    pub fn auto_select_best(&mut self) -> usize {
+    ///
+    /// # Errors
+    /// Returns an error if persisting the batch decisions to SQLite fails.
+    pub fn auto_select_best(&mut self) -> Result<usize, String> {
         let live = self.live_green_groups();
         let rows = session::auto_select(&live, &AutoSelectRule::KeepBestQuality);
         if let Some(sess) = &mut self.session {
-            let _ = sess.set_decisions_batch(&rows);
+            sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
         }
         let mut discarded = 0usize;
         for (gid, path, dec) in rows {
@@ -624,7 +577,7 @@ impl ReviewWorkspace {
             }
             self.decisions.insert((gid, path_key(&path)), dec);
         }
-        discarded
+        Ok(discarded)
     }
 
     pub fn select_folder_pair(&mut self, idx: usize) -> bool {
@@ -632,18 +585,17 @@ impl ReviewWorkspace {
             return false;
         }
         self.selected_folder_pair = Some(idx);
-        self.folder_downgrade_confirmed = false;
         self.recompute_folder_preview();
         true
     }
 
     pub fn set_folder_keep_a(&mut self, keep_a: bool) {
         self.folder_keep_a = keep_a;
-        self.folder_downgrade_confirmed = false;
         self.recompute_folder_preview();
     }
 
     pub fn recompute_folder_preview(&mut self) -> Option<&FolderRulePreview> {
+        self.folder_downgrade_confirmed = false;
         let idx = self.selected_folder_pair?;
         let fp = self.folder_pairs.get(idx)?.clone();
         let (keep, disc) = if self.folder_keep_a {
@@ -694,21 +646,15 @@ impl ReviewWorkspace {
             }
             self.decisions.insert((gid, path_key(&path)), dec);
         }
+        self.folder_downgrade_confirmed = false;
         Ok(n)
     }
 
-    /// Plans and executes a safe green-only batch action through `backend`, updating `disposed_keys`,
-    /// clearing applied decisions, and recording the batch in SQLite.
+    /// Validates and builds an [`ActionPlan`] from current live decisions without touching disk.
     ///
     /// # Errors
-    /// Returns an error when no files are marked for disposal, planning violates safety invariants,
-    /// or pre-flight checks fail.
-    pub fn execute_action<B: ActionBackend>(
-        &mut self,
-        backend: &B,
-        action: ActionKind,
-        write_manifest: bool,
-    ) -> Result<ExecutionOutcome, String> {
+    /// Returns an error when no files are marked for disposal or planning violates invariants.
+    pub fn prepare_action_plan(&self, action: ActionKind) -> Result<ActionPlan, String> {
         let discards = self.discard_keys();
         if discards.is_empty() {
             return Err(if self.lang == Lang::PtBr {
@@ -718,14 +664,22 @@ impl ReviewWorkspace {
             });
         }
         let live_groups = self.live_green_groups();
-        let plan = actions::plan_actions(&live_groups, &discards, &self.roots, action)
-            .map_err(|e| format!("Refused: {e}"))?;
-        let manifest_dir = write_manifest.then(|| self.manifests_dir());
-        let outcome = actions::execute_plan(backend, &plan, manifest_dir.as_deref())
-            .map_err(|e| format!("Pre-flight failed: {e}"))?;
+        actions::plan_actions(&live_groups, &discards, &self.roots, action)
+            .map_err(|e| format!("Refused: {e}"))
+    }
 
+    /// Applies an [`ExecutionOutcome`] produced by [`actions::execute_plan`] to workspace state,
+    /// SQLite history, and preview caches.
+    ///
+    /// # Errors
+    /// Returns a persistence warning if SQLite failed to record the batch or decision updates
+    /// (in-memory state is still updated so survivor guards stay accurate).
+    pub fn apply_action_outcome(&mut self, outcome: &ExecutionOutcome) -> Result<(), String> {
+        let mut persist_err: Option<String> = None;
         if let Some(sess) = &mut self.session {
-            let _ = sess.record_batch(&outcome);
+            if let Err(e) = sess.record_batch(outcome) {
+                persist_err = Some(format!("SQLite batch record error: {e}"));
+            }
             if let Ok(bs) = sess.batches() {
                 self.batches = bs;
             }
@@ -748,12 +702,87 @@ impl ReviewWorkspace {
                 let pk = path_key(&entry.src);
                 self.disposed_keys.insert(pk.clone());
                 self.decisions.remove(&(entry.group_id, pk));
-                if let Some(sess) = &mut self.session {
-                    let _ = sess.set_decision(entry.group_id, &entry.src, Decision::Undecided);
+                self.lru.remove(&entry.src);
+                if let Some(sess) = &mut self.session
+                    && let Err(e) =
+                        sess.set_decision(entry.group_id, &entry.src, Decision::Undecided)
+                    && persist_err.is_none()
+                {
+                    persist_err = Some(format!("SQLite decision update error: {e}"));
                 }
             }
         }
+        self.diff_cache = None;
+        self.folder_downgrade_confirmed = false;
+        if let Some(err) = persist_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Plans and executes a safe green-only batch action through `backend`, updating `disposed_keys`,
+    /// clearing applied decisions, and recording the batch in SQLite.
+    ///
+    /// # Errors
+    /// Returns an error when no files are marked for disposal, planning violates safety invariants,
+    /// or pre-flight checks fail.
+    pub fn execute_action<B: ActionBackend>(
+        &mut self,
+        backend: &B,
+        action: ActionKind,
+        write_manifest: bool,
+    ) -> Result<ExecutionOutcome, String> {
+        let plan = self.prepare_action_plan(action)?;
+        let manifest_dir = write_manifest.then(|| self.manifests_dir());
+        let outcome = actions::execute_plan(backend, &plan, manifest_dir.as_deref())
+            .map_err(|e| format!("Pre-flight failed: {e}"))?;
+        let _ = self.apply_action_outcome(&outcome);
         Ok(outcome)
+    }
+
+    /// Resolves the on-disk manifest path for `batch_id`.
+    ///
+    /// # Errors
+    /// If the batch or its manifest path cannot be found.
+    pub fn batch_manifest_path(&self, batch_id: &str) -> Result<PathBuf, String> {
+        let batch = self
+            .batches
+            .iter()
+            .find(|b| b.batch_id == batch_id)
+            .ok_or_else(|| format!("batch {batch_id} not found"))?;
+        batch
+            .manifest_path
+            .clone()
+            .ok_or_else(|| format!("batch {batch_id} has no manifest path"))
+    }
+
+    /// Applies an already-executed [`UndoOutcome`] and restored path keys to workspace state and
+    /// SQLite history.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite fails to mark the batch undone.
+    pub fn apply_undo_outcome(
+        &mut self,
+        batch_id: &str,
+        undo: &UndoOutcome,
+        restored_keys: &[String],
+    ) -> Result<(), String> {
+        for pk in restored_keys {
+            self.disposed_keys.remove(pk);
+        }
+        self.folder_downgrade_confirmed = false;
+        if undo.failed == 0 {
+            if let Some(sess) = &mut self.session {
+                sess.mark_batch_undone(batch_id)
+                    .map_err(|e| format!("SQLite undo update error: {e}"))?;
+                if let Ok(bs) = sess.batches() {
+                    self.batches = bs;
+                }
+            } else if let Some(b) = self.batches.iter_mut().find(|b| b.batch_id == batch_id) {
+                b.undone = true;
+            }
+        }
+        Ok(())
     }
 
     /// Undoes a previously applied batch from an already-loaded [`BatchManifest`], removing
@@ -765,25 +794,17 @@ impl ReviewWorkspace {
         manifest: &BatchManifest,
     ) -> UndoOutcome {
         let undo = actions::undo_manifest(backend, manifest);
+        let mut restored_keys = Vec::new();
         if undo.restored > 0 {
             for e in &manifest.entries {
                 if e.status == EntryStatus::Moved
                     && backend.verify_file_hash(&e.src).ok().flatten().is_some()
                 {
-                    self.disposed_keys.remove(&path_key(&e.src));
+                    restored_keys.push(path_key(&e.src));
                 }
             }
         }
-        if undo.failed == 0 {
-            if let Some(sess) = &mut self.session {
-                let _ = sess.mark_batch_undone(batch_id);
-                if let Ok(bs) = sess.batches() {
-                    self.batches = bs;
-                }
-            } else if let Some(b) = self.batches.iter_mut().find(|b| b.batch_id == batch_id) {
-                b.undone = true;
-            }
-        }
+        let _ = self.apply_undo_outcome(batch_id, &undo, &restored_keys);
         undo
     }
 
@@ -796,17 +817,22 @@ impl ReviewWorkspace {
         backend: &B,
         batch_id: &str,
     ) -> Result<UndoOutcome, String> {
-        let batch = self
-            .batches
-            .iter()
-            .find(|b| b.batch_id == batch_id)
-            .cloned()
-            .ok_or_else(|| format!("batch {batch_id} not found"))?;
-        let mpath = batch
-            .manifest_path
-            .ok_or_else(|| format!("batch {batch_id} has no manifest path"))?;
+        let mpath = self.batch_manifest_path(batch_id)?;
         let manifest = actions::read_manifest(&mpath).map_err(|e| e.to_string())?;
         Ok(self.undo_batch_from_manifest(backend, batch_id, &manifest))
+    }
+
+    /// Records a computed [`CropMatch`] for `alert_id` in workspace state and SQLite.
+    ///
+    /// # Errors
+    /// Returns an error if persisting the crop to SQLite fails.
+    pub fn record_alert_crop(&mut self, alert_id: u64, crop: CropMatch) -> Result<(), String> {
+        self.active_crop = Some(crop);
+        if let Some(sess) = &mut self.session {
+            sess.update_alert_crop(alert_id, &crop)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Runs on-demand FFT/NCC crop registration on the currently selected yellow alert.
@@ -831,10 +857,7 @@ impl ReviewWorkspace {
             >= u64::from(b_rot.width) * u64::from(b_rot.height);
         let crop = verify::register_crop(&img_a, &b_rot, true, a_larger);
         if let Some(c) = crop {
-            self.active_crop = Some(c);
-            if let Some(sess) = &mut self.session {
-                let _ = sess.update_alert_crop(al.id, &c);
-            }
+            self.record_alert_crop(al.id, c)?;
         }
         Ok(crop)
     }
@@ -848,18 +871,22 @@ impl ReviewWorkspace {
         let Some(g) = self.green_groups.get(gi) else {
             return Vec::new();
         };
-        flatten_group_copies(g, self.lang, &self.mtime_cache)
+        flatten_group_copies(g, self.lang, &self.mtime_cache, &self.metadata_cache)
     }
 
-    /// Computes active pair metadata plus any paths whose `mtime` is not yet cached.
+    /// Computes active pair metadata plus any paths whose `mtime` or copy metadata (`EXIF`/`ICC`/
+    /// `XMP`) is not yet cached.
     #[must_use]
     pub fn active_pair_info(&self, is_green_tab: bool) -> Option<(ActivePairInfo, Vec<PathBuf>)> {
         if is_green_tab {
             let g = self.green_groups.get(self.selected_green?)?;
-            let flat = flatten_group_copies(g, self.lang, &self.mtime_cache);
+            let flat = flatten_group_copies(g, self.lang, &self.mtime_cache, &self.metadata_cache);
             let uncached_mtimes: Vec<PathBuf> = flat
                 .iter()
-                .filter(|slot| !self.mtime_cache.contains_key(&path_key(&slot.path)))
+                .filter(|slot| {
+                    let k = path_key(&slot.path);
+                    !self.mtime_cache.contains_key(&k) || !self.metadata_cache.contains_key(&k)
+                })
                 .map(|slot| slot.path.clone())
                 .collect();
             let left = flat.first()?;
@@ -1004,98 +1031,50 @@ pub fn load_session_snapshot(
     })
 }
 
-/// Spawns a framework-agnostic background preview and metadata worker thread.
-pub fn spawn_preview_worker(
-    rx: Receiver<PreviewRequest>,
-    current_gen: Arc<AtomicU64>,
-    on_mid_progress: impl Fn(f32, &'static str) + Send + Sync + 'static,
-    on_event: impl Fn(WorkspaceEvent) + Send + Sync + 'static,
-) {
-    std::thread::spawn(move || {
-        while let Ok(mut req) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                req = newer;
-            }
-            if req.req_id != current_gen.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            let mtimes: Vec<(String, Option<u64>)> = req
-                .mtime_paths
-                .iter()
-                .map(|p| (path_key(p), file_mtime_secs(p)))
-                .collect();
-
-            if req.req_id != current_gen.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            let left_img = if let Some(img) = req.left_cached {
-                Some(img)
-            } else {
-                comparer::load_preview_from_disk(&req.left_path)
-            };
-
-            if req.req_id != current_gen.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            if req.right_cached.is_none() {
-                let txt = if req.lang == Lang::PtBr {
-                    "Carregando imagens (1/2)..."
-                } else {
-                    "Loading images (1/2)..."
-                };
-                on_mid_progress(0.55, txt);
-            }
-
-            let right_img = if let Some(img) = req.right_cached {
-                Some(img)
-            } else if path_key(&req.right_path) == path_key(&req.left_path) {
-                left_img.clone()
-            } else {
-                comparer::load_preview_from_disk(&req.right_path)
-            };
-
-            if req.req_id != current_gen.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            let diff = if req.want_diff
-                && let (Some(a), Some(b)) = (&left_img, &right_img)
-            {
-                let dkey = (
-                    path_key(&req.left_path),
-                    path_key(&req.right_path),
-                    req.orient,
-                );
-                Some((dkey, Arc::new(comparer::diff_heatmap(a, b, req.orient))))
-            } else {
-                None
-            };
-
-            if req.req_id != current_gen.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            on_event(WorkspaceEvent::PreviewReady {
-                req_id: req.req_id,
-                left: left_img.map(|img| (req.left_path.clone(), img)),
-                right: right_img.map(|img| (req.right_path.clone(), img)),
-                diff,
-                mtimes,
-            });
-
-            for p in req.prefetch {
-                if req.req_id != current_gen.load(Ordering::Relaxed) || !rx.is_empty() {
-                    break;
-                }
-                if let Some(img) = comparer::load_preview_from_disk(&p) {
-                    on_event(WorkspaceEvent::Prefetched { path: p, img });
-                }
-            }
-        }
+/// Reads disk size and row counts of the SQLite scan cache at `cache_path` (safe to call off the
+/// UI thread).
+#[must_use]
+pub fn inspect_cache_stats_at(cache_path: &Path) -> CacheStats {
+    let mut size_bytes = 0u64;
+    let exists = std::fs::metadata(cache_path).is_ok_and(|m| {
+        size_bytes = m.len();
+        m.is_file()
     });
+    if exists {
+        let mut wal = cache_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        if let Ok(m) = std::fs::metadata(Path::new(&wal)) {
+            size_bytes = size_bytes.saturating_add(m.len());
+        }
+    }
+    let (file_rows, feature_rows) = if exists && let Ok(cache) = Cache::open(cache_path) {
+        (
+            cache.file_count().unwrap_or(0),
+            cache.feature_count().unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+    CacheStats {
+        path: cache_path.to_path_buf(),
+        exists,
+        size_bytes,
+        file_rows,
+        feature_rows,
+    }
+}
+
+/// Clears and vacuums the SQLite scan cache at `cache_path` (safe to call off the UI thread).
+///
+/// # Errors
+/// Returns an error on filesystem or SQLite failure.
+pub fn clear_cache_at(cache_path: &Path) -> Result<(u64, u64), String> {
+    let exists = cache_path.try_exists().map_err(|e| e.to_string())?;
+    if !exists {
+        return Ok((0, 0));
+    }
+    let mut cache = Cache::open(cache_path).map_err(|e| e.to_string())?;
+    cache.clear().map_err(|e| e.to_string())
 }
 
 /// Formats UTC `YYYY-MM-DD HH:MM` from a Unix timestamp using Howard Hinnant's civil-from-days.
@@ -1130,13 +1109,16 @@ pub fn file_mtime_secs(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// Flattens a [`GreenGroup`]'s physical copies with localized size, exact bytes on tie, and
-/// oldest-date tags.
+/// Flattens a [`GreenGroup`]'s physical copies with localized size, exact bytes on tie,
+/// oldest-date tags, EXIF capture date (`DateTimeOriginal`), metadata presence tags
+/// (`EXIF·ICC·XMP`), and a native-resolution-only difference indicator when `cell_err == 0.0000`
+/// on a `Reencoded` member.
 #[must_use]
 pub fn flatten_group_copies(
     g: &GreenGroup,
     lang: Lang,
     mtime_cache: &HashMap<String, Option<u64>>,
+    metadata_cache: &HashMap<String, Option<CopyMetadata>>,
 ) -> Vec<FlatCopySlot> {
     struct RawSlot {
         path: PathBuf,
@@ -1145,32 +1127,49 @@ pub fn flatten_group_copies(
         height: u32,
         size: u64,
         mtime: Option<u64>,
+        meta: Option<CopyMetadata>,
         relation: String,
         is_reference: bool,
         reason: String,
     }
+    let native_only_note = if lang == Lang::PtBr {
+        " • diff só na resolução nativa"
+    } else {
+        " • native-only diff"
+    };
+    let labels = i18n::labels(lang);
     let mut raw = Vec::new();
     for (mi, m) in g.members.iter().enumerate() {
+        let rel_lbl = match m.relation {
+            GreenRelation::Reference => labels.badge_reference,
+            GreenRelation::Exact => labels.badge_exact,
+            GreenRelation::SamePixels => labels.badge_same_pixels,
+            GreenRelation::Reencoded => labels.badge_reencoded,
+        };
+        let native_only_suffix = if m.relation == GreenRelation::Reencoded
+            && m.frame.is_some_and(|f| f.cell_err == 0.0)
+        {
+            native_only_note
+        } else {
+            ""
+        };
         let reason = match (m.frame, m.sscd_cosine) {
             (Some(f), Some(c)) => format!(
-                "{} • cell_err={:.4}, bias={:.4}, sscd={:.3}",
-                m.relation.label(),
-                f.cell_err,
-                f.cell_bias,
-                c
+                "{rel_lbl} • cell_err={:.4}, bias={:.4}, sscd={:.3}{native_only_suffix}",
+                f.cell_err, f.cell_bias, c
             ),
             (Some(f), None) => format!(
-                "{} • cell_err={:.4}, bias={:.4}",
-                m.relation.label(),
-                f.cell_err,
-                f.cell_bias
+                "{rel_lbl} • cell_err={:.4}, bias={:.4}{native_only_suffix}",
+                f.cell_err, f.cell_bias
             ),
-            (None, _) => m.relation.label().to_owned(),
+            (None, _) => rel_lbl.to_owned(),
         };
         for (ci, c) in m.copies.iter().enumerate() {
             if let Some(p) = c.paths.first() {
                 let is_ref = mi == 0 && ci == 0;
-                let mtime = mtime_cache.get(&path_key(p)).copied().flatten();
+                let pk = path_key(p);
+                let mtime = mtime_cache.get(&pk).copied().flatten();
+                let meta = metadata_cache.get(&pk).cloned().flatten();
                 raw.push(RawSlot {
                     path: p.clone(),
                     kind_lbl: m.kind.label().to_ascii_uppercase(),
@@ -1178,10 +1177,11 @@ pub fn flatten_group_copies(
                     height: m.height,
                     size: c.size,
                     mtime,
+                    meta,
                     relation: if is_ref {
-                        "ref".to_owned()
+                        labels.badge_reference.to_owned()
                     } else {
-                        m.relation.label().to_owned()
+                        rel_lbl.to_owned()
                     },
                     is_reference: is_ref,
                     reason: reason.clone(),
@@ -1230,10 +1230,21 @@ pub fn flatten_group_copies(
                 }
                 None => String::new(),
             };
+            let exif_date_str = r
+                .meta
+                .as_ref()
+                .and_then(|m| m.exif_date.as_deref())
+                .map_or_else(String::new, |d| format!(" • EXIF {d}"));
+            let tags_str = r
+                .meta
+                .as_ref()
+                .map(CopyMetadata::tags_label)
+                .filter(|s| !s.is_empty())
+                .map_or_else(String::new, |t| format!(" • [{t}]"));
             FlatCopySlot {
                 path: r.path,
                 meta: format!(
-                    "{} {}x{} • {size_str}{date_str}",
+                    "{} {}x{} • {size_str}{date_str}{exif_date_str}{tags_str}",
                     r.kind_lbl, r.width, r.height
                 ),
                 relation: r.relation,
@@ -1613,6 +1624,39 @@ mod tests {
         assert!(flat[0].meta.contains("1572864 B"));
         assert!(flat[1].meta.contains("1573000 B"));
         assert!(!flat[1].meta.contains("★ oldest"));
+    }
+
+    #[test]
+    fn flatten_shows_exif_date_metadata_tags_and_native_only_diff_indicator() {
+        let (mut ws, _backend) = make_workspace_with_group();
+        ws.metadata_cache.insert(
+            path_key(Path::new(r"F:\lib\A\hero.png")),
+            Some(CopyMetadata {
+                exif_date: Some("2024-08-13".into()),
+                has_exif: true,
+                has_icc: true,
+                has_xmp: false,
+            }),
+        );
+        ws.green_groups[0].members[1].frame = Some(crate::verify::FrameMetrics {
+            mean: 0.0,
+            p99: 0.0,
+            max: 0.0,
+            cell_err: 0.0,
+            cell_bias: 0.0,
+            glob_bias: 0.0,
+            shift: (0, 0),
+        });
+
+        let flat = ws.flatten_active_group_copies();
+        assert!(flat[0].meta.contains("EXIF 2024-08-13"));
+        assert!(flat[0].meta.contains("[EXIF·ICC]"));
+        assert!(flat[1].reason.contains("native-only diff"));
+        assert!(!flat[0].reason.contains("native-only diff"));
+
+        ws.lang = Lang::PtBr;
+        let flat_pt = ws.flatten_active_group_copies();
+        assert!(flat_pt[1].reason.contains("diff só na resolução nativa"));
     }
 
     #[test]

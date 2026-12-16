@@ -1,12 +1,13 @@
-//! Windows-only file information that `std` does not expose: directory listings with the file id
-//! of each entry, and the volume serial and file id of an open file.
+//! Windows-only OS helpers that `std` does not expose: directory listings with the file id
+//! of each entry, the volume serial and file id of an open file, and detaching an owned console
+//! window when launched via double-click.
 //!
-//! The only `unsafe` code is the `GetFileInformationByHandleEx` calls; the records the call
-//! writes are parsed from plain bytes with bounds checks ([`parse_extd_dir_info`]), so a short or
-//! odd buffer ends the parse instead of reading out of bounds.
+//! The `unsafe` calls are `GetFileInformationByHandleEx` (records parsed from plain bytes with
+//! bounds checks in [`parse_extd_dir_info`]) and `GetConsoleProcessList`/`FreeConsole` (used only
+//! when this process is the sole owner of its console).
 #![expect(
     unsafe_code,
-    reason = "GetFileInformationByHandleEx has no safe binding in std"
+    reason = "GetFileInformationByHandleEx, GetConsoleProcessList, and FreeConsole have no safe bindings in std"
 )]
 
 use std::ffi::OsString;

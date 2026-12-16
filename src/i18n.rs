@@ -1,7 +1,7 @@
 //! UI-agnostic internationalization catalog (American English default + Brazilian Portuguese).
 //!
-//! Kept framework-free so both the Stage 5 Slint UI and any future UI front end (e.g. GPUI)
-//! share the exact same strings and formatting helpers.
+//! Kept framework-free so the desktop UI and domain workspace share the exact same strings and
+//! formatting helpers.
 
 /// Supported UI languages (English is the default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -99,6 +99,8 @@ pub struct Labels {
     pub settings_about_desc: &'static str,
     pub settings_shortcuts_title: &'static str,
     pub top_empty_hint: &'static str,
+    pub toggle_sidebar: &'static str,
+    pub action_move_prefix: &'static str,
 }
 
 const PT_BR: Labels = Labels {
@@ -160,6 +162,8 @@ const PT_BR: Labels = Labels {
     settings_about_desc: "Localizador de imagens duplicadas para Windows com busca na GPU, verificação Oklab em camadas e ações reversíveis. Licença MIT.",
     settings_shortcuts_title: "Atalhos de teclado",
     top_empty_hint: "Escolha uma pasta para varrer ou abra uma sessão salva.",
+    toggle_sidebar: "Alternar barra lateral",
+    action_move_prefix: "Mover ->",
 };
 
 const EN: Labels = Labels {
@@ -221,6 +225,8 @@ const EN: Labels = Labels {
     settings_about_desc: "Precision-first duplicate image finder for Windows with GPU search, layered Oklab verification, and reversible actions. MIT License.",
     settings_shortcuts_title: "Keyboard shortcuts",
     top_empty_hint: "Pick a folder to scan or open a saved session.",
+    toggle_sidebar: "Toggle sidebar",
+    action_move_prefix: "Move ->",
 };
 
 /// Returns the static label table for `lang`.

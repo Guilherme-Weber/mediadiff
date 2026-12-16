@@ -13,10 +13,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     # Pinned image and actions pinned by commit SHA.
     runs-on: windows-2025
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,9 +33,13 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Clippy (headless core, no UI)
+        run: cargo clippy --lib --bins --no-default-features --locked -- -D warnings
       # The Stage 0 spikes (examples/) build only with their feature; lint them too.
       - name: Clippy (spikes)
         run: cargo clippy --all-targets --locked --features spikes -- -D warnings
+      - name: Check fuzz crate
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked
       - name: Tests
         run: cargo test --locked
       # Coverage summary only, no fixed target: a drop in a module a change touches is a reason
@@ -90,5 +99,5 @@ jobs:
       - name: No control characters in text files
         shell: bash
         run: |
-          bad=$(git grep -lP '[\x00-\x08\x0b\x0c\x0e-\x1f]' -- '*.rs' '*.md' '*.ps1' '*.toml' '*.json' '*.yml' '*.txt' '*.slint' '*.py' '*.csv') || [ $? -eq 1 ]
+          bad=$(git grep -lP '[\x00-\x08\x0b\x0c\x0e-\x1f]' -- '*.rs' '*.md' '*.ps1' '*.toml' '*.json' '*.yml' '*.txt' '*.py' '*.csv') || [ $? -eq 1 ]
           if [ -n "$bad" ]; then echo "control characters in: $bad"; exit 1; fi
