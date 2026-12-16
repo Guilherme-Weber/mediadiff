@@ -9,7 +9,7 @@ Security issues go through private reporting, never a public issue. See [SECURIT
 Windows 10 or 11 x64 only. The Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). Packaging and fuzzing scripts in `scripts/` require PowerShell 7 (`pwsh`).
 
 ```powershell
-git clone <repository-url>
+git clone https://github.com/Guilherme-Weber/mediadiff
 cd mediadiff
 rustup toolchain install               # pinned Rust 1.100.1 with clippy, rustfmt, llvm-tools
 git config core.hooksPath .githooks    # once per clone: control-character check before each commit

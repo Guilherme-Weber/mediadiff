@@ -3,8 +3,9 @@
   <p><strong>Precision-first duplicate image finder for Windows: GPU candidate search, layered Oklab pixel verification, non-chaining groups, and reversible actions that never delete a file permanently.</strong></p>
 
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT license" /></a>
+    <a href="https://github.com/Guilherme-Weber/mediadiff/releases"><img src="https://img.shields.io/github/v/release/Guilherme-Weber/mediadiff?style=flat-square" alt="Latest release" /></a>
+    <a href="https://github.com/Guilherme-Weber/mediadiff/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Guilherme-Weber/mediadiff/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Guilherme-Weber/mediadiff?style=flat-square" alt="MIT license" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/rust-1.100-orange?style=flat-square" alt="Rust 1.100" />
   </p>
@@ -49,7 +50,7 @@ Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB
 
 ## Installation
 
-1. Download `mediadiff-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases and extract it to a local folder.
+1. Download `mediadiff-<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/Guilherme-Weber/mediadiff/releases) and extract it to a local folder.
 2. Double-click `mediadiff.exe` to open the desktop review UI, or run it from PowerShell for CLI scans.
 3. Optional GPU embedding model: place `sscd_disc_mixup.onnx` inside `models\` next to `mediadiff.exe` (or in `%LOCALAPPDATA%\mediadiff\models\`). Without the model, `mediadiff` still finds exact bytes, same native pixels, and 8-orientation `pHash`/`dHash` candidates.
 
