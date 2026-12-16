@@ -79,7 +79,12 @@ jobs:
           & (Join-Path $dest $name 'cargo-audit.exe') --version
       # .cargo/audit.toml: warnings (yanked, unmaintained, unsound) fail too.
       - name: Dependency audit
-        run: cargo audit
+        shell: pwsh
+        run: |
+          cargo audit
+          if ($LASTEXITCODE -ne 0) { throw 'cargo audit failed' }
+          cargo audit -f fuzz/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'cargo audit (fuzz) failed' }
       # Same check as .githooks/pre-commit, for clones without the hook. git grep exits 1 when
       # nothing matches (fine) and 2+ on error (fails the step).
       - name: No control characters in text files
