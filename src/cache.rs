@@ -473,6 +473,35 @@ impl Cache {
         Ok(u64_of(n))
     }
 
+    /// Rows in the `features` table (Stage 2 features and Stage 3 embeddings).
+    ///
+    /// # Errors
+    /// On a database error.
+    pub fn feature_count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM features", [], |r| r.get(0))?;
+        Ok(u64_of(n))
+    }
+
+    /// Deletes all cached file records and feature blobs, then vacuums and truncates the WAL so
+    /// disk space is reclaimed while keeping the database schema and `application_id` intact.
+    ///
+    /// Returns `(deleted_files, deleted_features)`.
+    ///
+    /// # Errors
+    /// On a database error.
+    pub fn clear(&mut self) -> Result<(u64, u64)> {
+        let tx = self.conn.transaction()?;
+        let del_files = tx.execute("DELETE FROM files", [])? as u64;
+        let del_features = tx.execute("DELETE FROM features", [])? as u64;
+        tx.commit()?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn.execute_batch("VACUUM;")?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok((del_files, del_features))
+    }
+
     /// Merges the write-ahead log into the main file (on a clean end of a scan), so the cache is
     /// one file at rest.
     ///
@@ -660,6 +689,26 @@ mod tests {
             .unwrap();
         assert_eq!(c.get("bad").unwrap(), None);
         assert_eq!(c.get("short").unwrap(), None);
+    }
+
+    #[test]
+    fn clear_empties_rows_and_preserves_schema() {
+        let mut c = Cache::in_memory().unwrap();
+        let rows = vec![
+            (r"f:\a.png".to_owned(), rec(100, 1, None)),
+            (r"f:\b.png".to_owned(), rec(200, 2, None)),
+        ];
+        c.put_batch(&rows).unwrap();
+        c.put_features(&[1; 32], 1, "m", b"feat").unwrap();
+        assert_eq!(c.file_count().unwrap(), 2);
+        assert_eq!(c.feature_count().unwrap(), 1);
+
+        let (df, dfeat) = c.clear().unwrap();
+        assert_eq!((df, dfeat), (2, 1));
+        assert_eq!(c.file_count().unwrap(), 0);
+        assert_eq!(c.feature_count().unwrap(), 0);
+        c.put_batch(&rows[..1]).unwrap();
+        assert_eq!(c.file_count().unwrap(), 1);
     }
 
     proptest! {
