@@ -7,6 +7,10 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [0.1.1] - 2026-12-15
 
+### Fixed
+
+- **Desktop UI `RefCell already mutably borrowed` crash on session load, scan completion, arrow navigation, and reviewed toggle.** Raw `RefCell::borrow_mut()` guards inside `match` and `if let`-chain expressions in `src/gui.rs` stayed alive across `refresh_*` calls. All UI adapter state access now goes through scoped `with_state` / `with_state_mut` helpers (enforced crate-wide in `clippy.toml`) and is covered by headless Slint callback tests.
+
 ### Changed
 
 - **Dependencies updated within the 7-day supply-chain cooldown.** Updated `windows-sys` (`0.61.2` to `0.101.0`, matching `windows 0.101.0`), `moxcms` (`0.8.1` to `0.9.2`), `serde` (`1.0.228` to `1.0.230`), and transitive crates (`getrandom 0.4.4`, `r-efi 7.2.0`, `schannel 0.1.31`, `unicode-segmentation 1.14.0`).
