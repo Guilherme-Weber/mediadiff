@@ -1,6 +1,9 @@
 # Changelog
 
 All notable changes to `mediadiff` are documented in this file.
+The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
+
+## [Unreleased]
 
 ## [0.1.0] - 2026-12-15
 
@@ -12,7 +15,7 @@ All notable changes to `mediadiff` are documented in this file.
 - **Layered Oklab verification and non-chaining groups.** Decodes candidate JPEGs at full `8/8` scale (up to 64 MP), checks `+-1 px` micro-alignment over black and white alpha layers (`cell_err <= 0.0206`, `cell_bias <= 0.00276`), runs a dedicated `< 64 px` branch, supports on-demand 2D FFT/NCC crop registration, and builds deterministic star groups ordered `Exact`, `SamePixels`, `Reencoded` (`0.021%` false green on the 9,315-pair corpus) with yellow alerts strictly separated.
 - **Safe reversible actions and Undo.** Plans actions only on green groups, enforces *"at least one physical copy survives"* per group, re-hashes both survivor and target with BLAKE3 before acting (TOCTOU guard), checks per-volume Recycle Bin quota (`FOFX_RECYCLEONDELETE`), moves without overwriting (`MoveFileW` plus verified cross-volume `create_new` copy), writes durable JSON manifests per batch, and validates manifest paths on `mediadiff undo`.
 - **Desktop review UI (Slint 1.19.1, pt-BR default and English).** Launches directly when double-clicked (detaching an Explorer-owned console), loads SQLite WAL review sessions and previews asynchronously on background threads with progress bars, provides side-by-side (50/50 split), click-to-swap Blink A/B, and high-contrast diff-map modes with mouse wheel zoom and synchronized drag pan, highlights the oldest file and exact byte sizes on ties, and previews Folder A x Folder B rules with separate confirmation for quality downgrades.
-- **Hardening suite and portable Windows x64 packaging.** Includes 129 unit, real-disk integration, and `proptest` tests (NTFS hard links, collision move/undo, multi-group survivor invariants, headless `ReviewWorkspace` state-machine tests, and `ScanJob` path-isolation tests), 6 standalone `cargo-fuzz` targets under `fuzz/`, `scripts/package-release.ps1` with app-local DirectML/CUDA/CRT DLLs, and `.github/workflows/release.yml`.
+- **Hardening suite and portable Windows x64 packaging.** Includes 129 unit, real-disk integration, and `proptest` tests (NTFS hard links, collision move/undo, multi-group survivor invariants, headless `ReviewWorkspace` state-machine tests, and `ScanJob` path-isolation tests), 6 standalone `cargo-fuzz` targets under `fuzz/`, weekly fuzz and Miri workflows, `scripts/package-release.ps1` with app-local DirectML/CUDA/CRT DLLs, and `.github/workflows/release.yml`.
 
 ### Known limitations
 

@@ -1,35 +1,92 @@
-# mediadiff
+<div align="center">
+  <h1>mediadiff</h1>
+  <p><strong>Precision-first duplicate image finder for Windows: GPU candidate search, layered Oklab pixel verification, non-chaining groups, and reversible actions that never delete a file permanently.</strong></p>
 
-Precision-first duplicate image finder for Windows with GPU acceleration, layered Oklab pixel verification, saved review sessions, and reversible file actions.
+  <p>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT license" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" alt="Windows 10/11 x64" />
+    <img src="https://img.shields.io/badge/rust-1.100-orange?style=flat-square" alt="Rust 1.100" />
+  </p>
 
-**Status:** `v0.1.0` initial release (active development, Windows x64). License: [MIT](LICENSE) (desktop UI uses Slint 1.19.1 under `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`).
+  <p>
+    <strong>English</strong> · <a href="README.pt-BR.md">Português (Brasil)</a>
+  </p>
+</div>
+
+`mediadiff` is a Windows desktop and CLI tool in Rust for finding duplicate images across large libraries without merging edited, cropped, or visually similar photos into bulk deletion groups. It combines exact byte hashing (`BLAKE3`), native pixel hashing, GPU embeddings (`SSCD` on DirectML or CUDA), 8-orientation perceptual hashes, and layered Oklab verification into two strictly separated queues: confirmed duplicates (**Green**) and visual alerts (**Yellow**).
+
+**Status:** `v0.1.0` initial release, actively developed for Windows 10 and 11 x64. The desktop interface defaults to Brazilian Portuguese and switches to English at runtime (`--lang en` or the toolbar toggle).
 
 ## Why mediadiff
 
-Perceptual hash finders often group unrelated screenshots, cropped images, watermarked variants, or burst photos as duplicates. `mediadiff` separates confirmed duplicates (**Green**) from visual alerts (**Yellow**) and keeps yellow alerts out of bulk actions.
+Hash-only duplicate finders collapse screenshots with different text, cropped images, watermarked copies, or burst shots into the same duplicate group. `mediadiff` treats a false duplicate as a data-loss bug and verifies every candidate pair before allowing bulk actions:
 
-On a 9,315-pair labeled corpus (8,719 images, 7.12 GiB, Ryzen 7 5700X3D + RTX 5070 Ti):
+| Capability | `mediadiff` | Hash-only finders (e.g. Czkawka) |
+| --- | --- | --- |
+| False green rate on 9,315-pair corpus | `0.021%` (`1 / 4,740`; `0 / 599` on unrelated pairs) | `24%` to `56%` |
+| Separates confirmed duplicates from visual alerts | Yes (`Green` groups vs isolated `Yellow` alerts) | Single similarity list |
+| Non-chaining groups (no transitive drift) | Yes (star groups anchored on highest quality) | Transitive clusters |
+| Green-blocking attribute checks | Yes (animation, alpha, >8-bit, HDR, non-sRGB ICC/CICP) | Partial or none |
+| NTFS hard-link collapsing | Yes (`(volume_serial, file_id)` before grouping) | Often counts links as duplicates |
+| Reversible actions and survivor guard | Yes (Recycle Bin quota check or verified move + `undo`) | Direct delete or basic trash |
+| Resumable SQLite cache and saved review sessions | Yes (WAL mode, survives `Ctrl+C` and multi-day review) | Cache only |
 
-| Metric | mediadiff 0.1.0 | Czkawka 12.0.2 (reference) |
-| --- | ---: | ---: |
-| False green (all pairs) | **0.021%** (`1 / 4,740`) | 24% to 56% |
-| False green (`different` pairs) | **0.00%** (`0 / 599`) | 24% to 56% |
-| Green recall (all / test) | **48.45%** / **46.96%** | N/A |
-| Cold Stage 1 to 3 scan (8,719 images) | **25.8 s** (DirectML + CUDA kNN) | N/A |
-| Warm Stage 1 to 3 scan (SQLite cache) | **1.2 s** (0 disk reads) | N/A |
-| Stage 4 verification (67,306 candidates, 512 MiB) | **148.4 s** (1.01x thumb decode) | N/A |
+### When to use something else
 
-On a 1.17M-image local HDD library (1.32M total files), Stage 1 hashed everything in 118 min and re-ran from cache in 126 s.
+- **[Czkawka](https://github.com/qarmin/czkawka):** you want cross-platform Linux or macOS support, or want to deduplicate videos, music, or empty files. `mediadiff` targets still and animated images on Windows x64.
+- **Simple exact-byte cleanup tools:** you only need byte-identical checks with no GPU dependencies or visual verification. (`mediadiff scan --exact-only` also covers this mode.)
 
-## Quick start
+## Measured results and safety
 
-Double-click `mediadiff.exe` to open the desktop review UI, or run a read-only CLI scan first and save a review session:
+Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB) and a 1.17M-image local HDD library on Windows 11 x64 (Ryzen 7 5700X3D, RTX 5070 Ti, 32 GB RAM). Full confusion matrices, spike measurements, and reproduction commands live in [docs/stage4-verify-groups.md](docs/stage4-verify-groups.md) and [docs/stage6-hardening.md](docs/stage6-hardening.md).
+
+- **Accuracy on 9,315 labeled pairs:** `0.021%` false green across all non-green pairs (`1 / 4,740`), `0.045%` on the held-out test split (`1 / 2,231`), and `0.00%` on unrelated `different` pairs (`0 / 599`). Green recall is `48.45%` overall (`2,124 / 4,384`) and `46.96%` on the test split (`1,060 / 2,257`), finding 537 green groups (`1,925.4 MiB` reclaimable) with 0 duplicate memberships and 0 intra-group yellow alerts.
+- **Scan speed:** cold Stage 1 to 3 scan of 8,719 images finishes in `25.8 s` (DirectML embeddings + CUDA `f16` kNN); warm rerun from the SQLite cache finishes in `1.2 s` with 0 disk reads. Stage 4 Oklab verification of 67,306 candidates under a 512 MiB thumbnail budget finishes in `148.4 s` (`1.01x` unique decodes via connected-component batching). On 1.32M files (1.17M images) on seek-bound HDDs, Stage 1 completed in 118 min cold and 126 s warm.
+- **No permanent deletion:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create`, and `fs::write` are disallowed across the crate by [clippy.toml](clippy.toml). Files leave scanned folders only through the Windows Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE` after checking per-volume quota and `NukeOnDelete`) or a non-overwriting move (`MoveFileW` on the same volume; `create_new` copy + `sync_all` + `BLAKE3` verify across volumes).
+- **One physical copy always survives:** `actions::plan_actions` rejects any batch that leaves zero surviving physical copies in any group, and `execute_plan` re-hashes both a surviving copy and the target file with `BLAKE3` right before acting (TOCTOU guard). Every batch writes a durable JSON manifest validated on `mediadiff undo`.
+- **Verified builds:** 129 unit, real-disk integration, and `proptest` tests (including NTFS hard links, collision suffixing, and multi-group survivor invariants), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` on every push and daily schedule.
+
+## Installation
+
+1. Download `mediadiff-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases and extract it to a local folder.
+2. Double-click `mediadiff.exe` to open the desktop review UI, or run it from PowerShell for CLI scans.
+3. Optional GPU embedding model: place `sscd_disc_mixup.onnx` inside `models\` next to `mediadiff.exe` (or in `%LOCALAPPDATA%\mediadiff\models\`). Without the model, `mediadiff` still finds exact bytes, same native pixels, and 8-orientation `pHash`/`dHash` candidates.
+
+> [!NOTE]
+> `mediadiff.exe` is not Authenticode-signed, so Windows SmartScreen may show an unknown publisher warning on first launch. Verify the download before running:
+
+<details>
+<summary><strong>Verify SHA-256 hash and GitHub build attestation</strong></summary>
 
 ```powershell
+# Compare the local archive hash against SHA256SUMS.txt on the release page
+(Get-FileHash mediadiff-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+
+# Verify GitHub Actions build provenance (requires GitHub CLI)
+gh attestation verify mediadiff-<version>-x86_64-pc-windows-msvc.zip --repo Guilherme-Weber/mediadiff
+```
+
+</details>
+
+## Requirements and supported formats
+
+| Component | Requirement | Notes |
+| --- | --- | --- |
+| OS | Windows 10 or 11 (64-bit) | Native Win32 + Slint desktop app; no admin rights required. |
+| GPU (optional) | DirectX 12 GPU (DirectML) or NVIDIA GPU (CUDA) | Bundled `DirectML.dll` works out of the box; CPU fallback runs without a GPU. |
+| Formats | `jpg`/`jpeg`, `png` (incl. APNG), `gif` (still and animated), `webp` (still and animated), `bmp`, `tif`/`tiff`, `ico`, `heic`/`heif`, `avif` | HEIF and AVIF decode via Windows WIC with pixel limits and `auxC` alpha fallback. |
+
+## Quick start and CLI
+
+Double-click `mediadiff.exe` to pick a folder or open a saved review session. From PowerShell:
+
+```powershell
+# Read-only scan saving a SQLite review session for the desktop UI
 mediadiff scan "D:\Photos" --session "D:\mediadiff-work\session.sqlite"
 ```
 
-Example CLI output:
+Example CLI summary:
 
 ```text
 Files: 17448 in 411 folders (0 skipped folders, 0 empty, 0 links, 0 cloud placeholders)
@@ -38,61 +95,47 @@ Stage 4: 67306 verified (3711 green [133 same-px, 3578 reenc], 63590 yellow [477
 Review session: D:\mediadiff-work\session.sqlite
 ```
 
-Open that session in the desktop UI (pt-BR by default, or English with `--lang en`):
+Other commands:
 
 ```powershell
-mediadiff ui --session "D:\mediadiff-work\session.sqlite" --lang en
-```
-
-Restore any moved batch from its JSON manifest:
-
-```powershell
+mediadiff                                                                  # open desktop UI
+mediadiff ui --session "D:\mediadiff-work\session.sqlite" --lang en        # open saved session in English
 mediadiff undo "D:\mediadiff-work\manifests\batch-....json" --session "D:\mediadiff-work\session.sqlite"
-```
-
-Export JSON or CSV reports without overwriting existing files:
-
-```powershell
 mediadiff scan "D:\Photos" --json "D:\mediadiff-work\report.json" --csv "D:\mediadiff-work\exact.csv"
-mediadiff scan "D:\Photos" --exact-only
+mediadiff scan "D:\Photos" --exact-only                                    # Stage 1 exact bytes only
 ```
 
-## How verification and safety work
+Comparer shortcuts: `Up`/`Down` step through groups or alerts (with auto-scroll), click image in Blink mode or press `B` to swap A and B, mouse wheel or `+`/`-`/`0` for synchronized zoom (`100%` to `800%`), click and drag for synchronized pan, `D` for difference map, and `R` to mark reviewed. See [docs/user-guide.md](docs/user-guide.md) for every CLI flag and UI workflow.
 
-1. **Exact bytes (`BLAKE3`)** collapse NTFS hard links by `(volume_serial, file_id)`.
-2. **Same native pixels** hash premultiplied RGBA after EXIF orientation, gated by green-blocking attributes (animation frame count, alpha usage, bit depth above 8-bit, HDR or gain map, non-sRGB ICC or CICP profile).
-3. **GPU candidate search** combines SSCD `disc_mixup` (`288x288` letterbox on DirectML, CUDA, or CPU), exact `f16` GPU top-k with `f32` CPU re-scoring and CSLS, and 8-orientation 256-bit `pHash`/`dHash`.
-4. **Layered Oklab verification** decodes candidate JPEGs at full `8/8` scale (up to 64 MP), checks `+-1 px` micro-alignment over black and white alpha layers (`cell_err <= 0.0206`, `cell_bias <= 0.00276`), runs a dedicated native `< 64 px` branch, and supports on-demand 2D FFT/NCC crop registration.
-5. **Non-chaining groups** order green groups as `Exact`, then `SamePixels`, then `Reencoded`, attaching re-encoded copies only directly to the highest-quality anchor.
-6. **Reversible actions** never permanently delete files. Every batch enforces *"at least one physical copy survives"* per group, re-hashes both survivor and target with BLAKE3 right before acting, checks per-volume Recycle Bin quota (`FOFX_RECYCLEONDELETE`), moves without overwriting (`MoveFileW` and verified cross-volume `create_new` copy), and writes a durable JSON manifest validated on `mediadiff undo`.
+## Documentation
 
-## Comparer controls
+| Document | Contents |
+| --- | --- |
+| [docs/user-guide.md](docs/user-guide.md) | Desktop UI controls, CLI flags, Folder A x Folder B rules, Undo, and SSCD model setup ([em português](docs/pt-BR/user-guide.md)) |
+| [docs/architecture.md](docs/architecture.md) | 4-stage pipeline, `ReviewWorkspace`, `ScanJob`, SQLite WAL stores, and compiler-enforced safety rules |
+| [docs/adr/](docs/adr/README.md) | Architecture Decision Records documenting measured trade-offs and reopen triggers |
+| [docs/spikes/](docs/spikes/) | Stage 0 feasibility spikes (HDD reads, decoding, GPU kNN, 9,315-pair corpus) |
+| [docs/gpui-migration-plan.md](docs/gpui-migration-plan.md) | Planned post-`0.1.0` migration path from Slint to GPUI over `ReviewWorkspace` |
+| [GLOSSARY.md](GLOSSARY.md) | Domain terms used in the code and docs, with their Rust identifiers |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, pre-commit checks, architecture rules, and pull request workflow |
+| [SECURITY.md](SECURITY.md) | Supported versions, trust boundaries, safety invariants, and private reporting |
+| [CHANGELOG.md](CHANGELOG.md) | Release history ([em português](CHANGELOG.pt-BR.md)) |
 
-- `Up` / `Down`: step through groups or alerts with list auto-scroll.
-- **Click image** (in Blink mode) or `B`: swap A and B.
-- **Mouse wheel** or `+` / `-` / `0`: synchronized zoom from 100% to 800%.
-- **Click and drag**: synchronized pan across panes while zoomed.
-- `D`: toggle high-contrast difference map.
-- `R`: mark active group or alert as reviewed.
+## Data and network
 
-## SSCD ONNX model setup
+Scan caches (`cache.sqlite`) and default review sessions (`session.sqlite`) live in `%LOCALAPPDATA%\mediadiff`. Action manifests live in `manifests\` next to the session file. `mediadiff` makes zero network connections at runtime and sends no telemetry. See [SECURITY.md](SECURITY.md) for the full trust model.
 
-`mediadiff` searches for `sscd_disc_mixup.onnx` in `--model`, `MEDIADIFF_SSCD_MODEL`, `<exe_dir>\models\sscd_disc_mixup.onnx`, `<exe_dir>\sscd_disc_mixup.onnx`, and `%LOCALAPPDATA%\mediadiff\models\sscd_disc_mixup.onnx`. Without a model file, `mediadiff` still finds exact bytes, same native pixels, and 8-orientation `pHash`/`dHash` candidates.
+## Building from source
 
-To export `sscd_disc_mixup.onnx` from Meta's official weights, run `scripts/export-models.py`.
-
-## Building and packaging from source
-
-Requires Rust `1.100.1` (pinned in `rust-toolchain.toml`) on Windows x64:
+Requires Windows 10 or 11 x64, Rust `1.100.1` (pinned in [rust-toolchain.toml](rust-toolchain.toml)), Visual Studio C++ build tools, and PowerShell 7 (`pwsh`). See [CONTRIBUTING.md](CONTRIBUTING.md) for full details.
 
 ```powershell
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-cargo build --release --locked
-.\scripts\package-release.ps1 -OutDir .\dist
+pwsh -File scripts/package-release.ps1 -OutDir dist
 ```
-
-Architecture notes and stage measurements live in `docs/`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Notice: `mediadiff` 0.1.0 ships with Slint 1.19.1 (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) for its desktop UI.
+`mediadiff` is distributed under the [MIT License](LICENSE). Notice: `mediadiff` `0.1.0` uses Slint 1.19.1 (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) for its desktop interface, and bundles ONNX Runtime provider DLLs under their upstream licenses.
