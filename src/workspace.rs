@@ -15,9 +15,10 @@ use crossbeam_channel::Receiver;
 use crate::actions::{
     self, ActionBackend, ActionKind, BatchManifest, EntryStatus, ExecutionOutcome, UndoOutcome,
 };
+use crate::cache::Cache;
 use crate::comparer::{self, CompareMode, ImageLru, ZoomState};
 use crate::decode::RgbaImage;
-use crate::embed::{EMBED_MIN_SIDE, EpPreference};
+use crate::embed::{self, EMBED_MIN_SIDE, EpPreference};
 use crate::engine::{Phase, Progress, ScanJobConfig};
 use crate::groups::{self, GreenGroup};
 use crate::i18n::{self, Lang};
@@ -97,6 +98,16 @@ pub struct FlatCopySlot {
     pub relation: String,
     pub is_reference: bool,
     pub reason: String,
+}
+
+/// Summary of the on-disk SQLite scan cache for the Settings page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheStats {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub file_rows: u64,
+    pub feature_rows: u64,
 }
 
 /// Active comparison pair metadata for either the Green Groups or Yellow Alerts tab.
@@ -204,6 +215,81 @@ impl ReviewWorkspace {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("session.sqlite")
+    }
+
+    /// Reads current disk size and row counts of the SQLite scan cache without modifying it.
+    #[must_use]
+    pub fn inspect_cache_stats(&self) -> CacheStats {
+        let mut size_bytes = 0u64;
+        let exists = std::fs::metadata(&self.cache_path).is_ok_and(|m| {
+            size_bytes = m.len();
+            m.is_file()
+        });
+        if exists {
+            // Include WAL sidecar size when present.
+            let mut wal = self.cache_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            if let Ok(m) = std::fs::metadata(Path::new(&wal)) {
+                size_bytes = size_bytes.saturating_add(m.len());
+            }
+        }
+        let (file_rows, feature_rows) = if exists && let Ok(cache) = Cache::open(&self.cache_path) {
+            (
+                cache.file_count().unwrap_or(0),
+                cache.feature_count().unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        CacheStats {
+            path: self.cache_path.clone(),
+            exists,
+            size_bytes,
+            file_rows,
+            feature_rows,
+        }
+    }
+
+    /// Clears all rows from the SQLite scan cache (vacuums to reclaim disk space without deleting
+    /// the database file) and resets in-memory preview/metadata caches.
+    ///
+    /// # Errors
+    /// Returns an error if a scan or session load is running, or if SQLite fails.
+    pub fn clear_cache(&mut self) -> Result<(u64, u64), String> {
+        if self.scan_cancel.is_some() || self.loading_session {
+            return Err(if self.lang == Lang::PtBr {
+                "Aguarde o fim da varredura ou carregamento antes de limpar o cache.".into()
+            } else {
+                "Wait for the active scan or session load to finish before clearing the cache."
+                    .into()
+            });
+        }
+        self.lru = ImageLru::default();
+        self.mtime_cache.clear();
+        self.diff_cache = None;
+
+        let exists = self.cache_path.try_exists().map_err(|e| e.to_string())?;
+        if !exists {
+            return Ok((0, 0));
+        }
+        let mut cache = Cache::open(&self.cache_path).map_err(|e| e.to_string())?;
+        cache.clear().map_err(|e| e.to_string())
+    }
+
+    /// Human-readable SSCD ONNX model status for the Settings page.
+    #[must_use]
+    pub fn model_status_text(&self) -> String {
+        match embed::discover_model(self.model_path.as_deref()) {
+            Ok(Some(p)) => p.display().to_string(),
+            Ok(None) => {
+                if self.lang == Lang::PtBr {
+                    "Não encontrado (usando apenas pHash8 + Oklab)".to_owned()
+                } else {
+                    "Not found (using pHash8 + Oklab only)".to_owned()
+                }
+            }
+            Err(e) => e.to_string(),
+        }
     }
 
     /// Builds a unified [`ScanJobConfig`] for scanning `folder` from the desktop UI, sharing the
@@ -1485,5 +1571,52 @@ mod tests {
         assert!(flat[0].meta.contains("1572864 B"));
         assert!(flat[1].meta.contains("1573000 B"));
         assert!(!flat[1].meta.contains("★ oldest"));
+    }
+
+    #[test]
+    fn workspace_clear_cache_vacuums_sqlite_and_resets_memory_caches() {
+        let dir =
+            std::env::temp_dir().join(format!("mediadiff-ws-clear-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("cache.sqlite");
+        {
+            let mut c = Cache::open(&cache_path).unwrap();
+            let rec = crate::cache::FileRecord {
+                file_key: None,
+                size: 1024,
+                mtime: 42,
+                kind: Kind::Png,
+                hash: Some([7u8; 32]),
+            };
+            c.put_batch(&[(r"f:\lib\a.png".to_owned(), rec)]).unwrap();
+            c.put_features(&[7u8; 32], 1, "m", b"blob").unwrap();
+            c.checkpoint().unwrap();
+        }
+
+        let mut ws = ReviewWorkspace::new(&WorkspaceConfig {
+            cache_path,
+            model_path: None,
+            session_path: None,
+            lang: Lang::En,
+        });
+        ws.mtime_cache.insert("k".into(), Some(123));
+        let before = ws.inspect_cache_stats();
+        assert!(before.exists);
+        assert_eq!(before.file_rows, 1);
+        assert_eq!(before.feature_rows, 1);
+
+        let (df, dfeat) = ws.clear_cache().unwrap();
+        assert_eq!((df, dfeat), (1, 1));
+        assert!(ws.mtime_cache.is_empty());
+        let after = ws.inspect_cache_stats();
+        assert!(after.exists);
+        assert_eq!(after.file_rows, 0);
+        assert_eq!(after.feature_rows, 0);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test cleanup of its own temporary folder"
+        )]
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

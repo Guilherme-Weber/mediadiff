@@ -5,8 +5,9 @@ Este guia cobre a interface desktop, os comandos da CLI, as ações seguras sobr
 ## Abrindo o mediadiff
 
 - **Interface desktop:** dê duplo clique em `mediadiff.exe`, ou execute `mediadiff` sem argumentos. Ao abrir pelo Explorador do Windows, a janela de console é fechada automaticamente.
-- **Abrir sessão salva:** `mediadiff ui --session "D:\work\session.sqlite" [--lang pt-BR|en]`.
-- **Trocar idioma:** clique em **EN** / **PT** no canto superior direito a qualquer momento.
+- **Abrir sessão salva:** `mediadiff ui --session "D:\work\session.sqlite" [--lang en|pt-BR]`.
+- **Trocar idioma:** clique no botão que exibe o idioma ativo (`EN` / `PT-BR`) no canto superior direito ou use a aba **Opções** no rodapé da barra lateral esquerda.
+- **Limpar cache e sobre o programa:** abra **Opções** no rodapé lateral para ver tamanho e contagem de linhas do cache SQLite, limpar e compactar o cache (**Limpar cache**), verificar atualizações ou abrir o repositório e Releases no GitHub.
 
 ## Diferença entre Grupos Verdes e Alertas Amarelos
 

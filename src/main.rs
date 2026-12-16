@@ -111,7 +111,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
     use lexopt::prelude::*;
     let mut p = lexopt::Parser::from_args(args);
     let mut command: Option<String> = None;
-    let mut lang = Lang::PtBr;
+    let mut lang = Lang::default();
     let mut a = Args {
         roots: Vec::new(),
         exclude: Vec::new(),

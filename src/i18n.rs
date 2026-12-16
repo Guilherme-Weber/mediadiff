@@ -1,14 +1,14 @@
-//! UI-agnostic internationalization catalog (pt-BR default + American English).
+//! UI-agnostic internationalization catalog (American English default + Brazilian Portuguese).
 //!
 //! Kept framework-free so both the Stage 5 Slint UI and any future UI front end (e.g. GPUI)
 //! share the exact same strings and formatting helpers.
 
-/// Supported UI languages (pt-BR is the default per project requirements).
+/// Supported UI languages (English is the default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Lang {
     #[default]
-    PtBr,
     En,
+    PtBr,
 }
 
 impl Lang {
@@ -46,6 +46,7 @@ pub struct Labels {
     pub tab_yellow: &'static str,
     pub tab_folders: &'static str,
     pub tab_history: &'static str,
+    pub tab_settings: &'static str,
     pub btn_scan_folder: &'static str,
     pub btn_open_session: &'static str,
     pub btn_cancel: &'static str,
@@ -53,6 +54,10 @@ pub struct Labels {
     pub btn_recycle_bin: &'static str,
     pub btn_move_folder: &'static str,
     pub btn_undo_batch: &'static str,
+    pub btn_clear_cache: &'static str,
+    pub btn_check_updates: &'static str,
+    pub btn_open_github: &'static str,
+    pub btn_open_releases: &'static str,
     pub btn_keep: &'static str,
     pub btn_discard: &'static str,
     pub btn_reviewed: &'static str,
@@ -86,6 +91,14 @@ pub struct Labels {
     pub keep_a_discard_b: &'static str,
     pub keep_b_discard_a: &'static str,
     pub shortcuts_hint: &'static str,
+    pub settings_language_title: &'static str,
+    pub settings_cache_title: &'static str,
+    pub settings_updates_title: &'static str,
+    pub settings_updates_note: &'static str,
+    pub settings_about_title: &'static str,
+    pub settings_about_desc: &'static str,
+    pub settings_shortcuts_title: &'static str,
+    pub top_empty_hint: &'static str,
 }
 
 const PT_BR: Labels = Labels {
@@ -94,6 +107,7 @@ const PT_BR: Labels = Labels {
     tab_yellow: "Alertas (Amarelo)",
     tab_folders: "Pasta A × Pasta B",
     tab_history: "Histórico / Desfazer",
+    tab_settings: "Opções",
     btn_scan_folder: "Varrer pasta...",
     btn_open_session: "Abrir sessão...",
     btn_cancel: "Cancelar",
@@ -101,13 +115,17 @@ const PT_BR: Labels = Labels {
     btn_recycle_bin: "Enviar à Lixeira",
     btn_move_folder: "Mover para pasta...",
     btn_undo_batch: "Desfazer lote",
+    btn_clear_cache: "Limpar cache",
+    btn_check_updates: "Verificar atualizações",
+    btn_open_github: "Abrir no GitHub",
+    btn_open_releases: "Abrir Releases",
     btn_keep: "Manter",
     btn_discard: "Descartar",
     btn_reviewed: "Revisado",
     btn_check_crop: "Verificar recorte",
     btn_apply_folder_rule: "Aplicar seleção",
     btn_confirm_downgrade: "Confirmar rebaixamento",
-    btn_lang_switch: "EN",
+    btn_lang_switch: "PT-BR",
     mode_side_by_side: "Lado a lado",
     mode_blink: "Piscar (A/B)",
     mode_diff_map: "Mapa de diferenças",
@@ -134,6 +152,14 @@ const PT_BR: Labels = Labels {
     keep_a_discard_b: "Manter Pasta A, descartar B",
     keep_b_discard_a: "Manter Pasta B, descartar A",
     shortcuts_hint: "Atalhos: ↑/↓ grupo  •  B piscar  •  D diff  •  +/− zoom  •  R revisado",
+    settings_language_title: "Idioma da interface",
+    settings_cache_title: "Cache de varredura (SQLite)",
+    settings_updates_title: "Atualizações",
+    settings_updates_note: "Atualização automática planejada para a próxima release. Acompanhe novas versões nas Releases do GitHub.",
+    settings_about_title: "Sobre o mediadiff",
+    settings_about_desc: "Localizador de imagens duplicadas para Windows com busca na GPU, verificação Oklab em camadas e ações reversíveis. Licença MIT.",
+    settings_shortcuts_title: "Atalhos de teclado",
+    top_empty_hint: "Escolha uma pasta para varrer ou abra uma sessão salva.",
 };
 
 const EN: Labels = Labels {
@@ -142,6 +168,7 @@ const EN: Labels = Labels {
     tab_yellow: "Alerts (Yellow)",
     tab_folders: "Folder A × Folder B",
     tab_history: "History / Undo",
+    tab_settings: "Settings",
     btn_scan_folder: "Scan folder...",
     btn_open_session: "Open session...",
     btn_cancel: "Cancel",
@@ -149,13 +176,17 @@ const EN: Labels = Labels {
     btn_recycle_bin: "Send to Recycle Bin",
     btn_move_folder: "Move to folder...",
     btn_undo_batch: "Undo batch",
+    btn_clear_cache: "Clear cache",
+    btn_check_updates: "Check for updates",
+    btn_open_github: "Open on GitHub",
+    btn_open_releases: "Open Releases",
     btn_keep: "Keep",
     btn_discard: "Discard",
     btn_reviewed: "Reviewed",
     btn_check_crop: "Check crop",
     btn_apply_folder_rule: "Apply selection",
     btn_confirm_downgrade: "Confirm downgrade",
-    btn_lang_switch: "PT",
+    btn_lang_switch: "EN",
     mode_side_by_side: "Side by side",
     mode_blink: "Blink (A/B)",
     mode_diff_map: "Diff map",
@@ -182,6 +213,14 @@ const EN: Labels = Labels {
     keep_a_discard_b: "Keep Folder A, discard B",
     keep_b_discard_a: "Keep Folder B, discard A",
     shortcuts_hint: "Shortcuts: ↑/↓ group  •  B blink  •  D diff  •  +/− zoom  •  R reviewed",
+    settings_language_title: "Interface language",
+    settings_cache_title: "Scan cache (SQLite)",
+    settings_updates_title: "Updates",
+    settings_updates_note: "Automatic updates are planned for the next release. Check GitHub Releases for newer builds.",
+    settings_about_title: "About mediadiff",
+    settings_about_desc: "Precision-first duplicate image finder for Windows with GPU search, layered Oklab verification, and reversible actions. MIT License.",
+    settings_shortcuts_title: "Keyboard shortcuts",
+    top_empty_hint: "Pick a folder to scan or open a saved session.",
 };
 
 /// Returns the static label table for `lang`.
@@ -239,8 +278,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_language_is_pt_br_and_round_trips() {
-        assert_eq!(Lang::default(), Lang::PtBr);
+    fn default_language_is_en_and_button_shows_active_language() {
+        assert_eq!(Lang::default(), Lang::En);
+        assert_eq!(labels(Lang::En).btn_lang_switch, "EN");
+        assert_eq!(labels(Lang::PtBr).btn_lang_switch, "PT-BR");
         assert_eq!(Lang::PtBr.toggle(), Lang::En);
         assert_eq!(Lang::En.toggle(), Lang::PtBr);
         assert_eq!(Lang::parse("pt-BR"), Some(Lang::PtBr));
