@@ -11,8 +11,13 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 - **Desktop UI `RefCell already mutably borrowed` crash on session load, scan completion, arrow navigation, and reviewed toggle.** Raw `RefCell::borrow_mut()` guards inside `match` and `if let`-chain expressions in `src/gui.rs` stayed alive across `refresh_*` calls. All UI adapter state access now goes through scoped `with_state` / `with_state_mut` helpers (enforced crate-wide in `clippy.toml`) and is covered by headless Slint callback tests.
 
+### Added
+
+- **WinUI 3 dark sidebar layout, Settings page, and SQLite cache clearing.** Rebuilt the Slint interface with a collapsible Windows 11 Fluent dark left `NavigationView` separating main review views (**Duplicates**, **Alerts**, **Folder A x Folder B**) from footer views (**History / Undo**, **Settings**). Added a **Settings** page with language selection, SQLite scan cache stats and **Clear cache** (`DELETE` + `VACUUM` + WAL truncate), a **Check for updates** placeholder for the next release, and program info with GitHub links.
+
 ### Changed
 
+- **English default language and unified bottom progress bar.** Changed the default UI language to English (the language button now displays the active language: `EN` or `PT-BR`) and merged the scan/session progress bar into the bottom status footer to eliminate duplicated progress text.
 - **Dependencies updated within the 7-day supply-chain cooldown.** Updated `windows-sys` (`0.61.2` to `0.101.0`, matching `windows 0.101.0`), `moxcms` (`0.8.1` to `0.9.2`), `serde` (`1.0.228` to `1.0.230`), and transitive crates (`getrandom 0.4.4`, `r-efi 7.2.0`, `schannel 0.1.31`, `unicode-segmentation 1.14.0`).
 - **CI and release pipeline hardened.** Upgraded `actions/attest-build-provenance` to `v4.2.2`, upgraded `cargo-llvm-cov` in CI to `0.9.4` (SHA-256 verified), and scoped CI push triggers to `main` so pull requests do not trigger duplicate runs.
 

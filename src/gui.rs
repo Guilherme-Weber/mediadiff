@@ -95,17 +95,46 @@ fn with_state_mut<R>(st: &Rc<RefCell<SlintAdapter>>, f: impl FnOnce(&mut SlintAd
     f(&mut guard)
 }
 
+/// Repository and Releases URLs opened from the Settings / About page.
+const GITHUB_REPO_URL: &str = "https://github.com/Guilherme-Weber/mediadiff";
+const GITHUB_RELEASES_URL: &str = "https://github.com/Guilherme-Weber/mediadiff/releases";
+
+/// Opens an allowlisted HTTPS URL in the user's default browser via Windows `explorer.exe`
+/// resolved by its absolute `%SystemRoot%` path.
+fn open_external_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://github.com/Guilherme-Weber/mediadiff") {
+        return Err("refused non-allowlisted URL".into());
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let explorer = PathBuf::from(root).join("explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("opening URLs is only supported on Windows".into())
+    }
+}
+
 /// Wires all Slint window strings and callbacks onto `ui` (shared by [`run_ui`] and headless UI
 /// tests).
 fn bind_window(ui: &MainWindow, state: &Rc<RefCell<SlintAdapter>>, lang: Lang) {
     apply_strings(ui, lang);
     ui.set_status_text(SharedString::from(i18n::labels(lang).status_ready));
+    refresh_settings(ui, state);
     wire_async_drain(ui, state);
     wire_navigation_callbacks(ui, state);
     wire_scan_and_session_callbacks(ui, state);
     wire_decision_and_action_callbacks(ui, state);
     wire_comparer_callbacks(ui, state);
     wire_folder_and_history_callbacks(ui, state);
+    wire_settings_callbacks(ui, state);
 }
 
 /// Launches the Slint desktop review window (blocks until the user closes it).
@@ -286,6 +315,7 @@ fn wire_navigation_callbacks(ui: &MainWindow, state: &Rc<RefCell<SlintAdapter>>)
                     1 => refresh_comparer_images(&ui, &st),
                     2 => refresh_folder_preview(&ui, &st),
                     3 => refresh_batches(&ui, &st),
+                    4 => refresh_settings(&ui, &st),
                     _ => {}
                 }
             }
@@ -302,6 +332,22 @@ fn wire_navigation_callbacks(ui: &MainWindow, state: &Rc<RefCell<SlintAdapter>>)
             if let Some(ui) = ui_w.upgrade() {
                 apply_strings(&ui, lang);
                 refresh_all(&ui, &st);
+                refresh_settings(&ui, &st);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_set_language(move |code| {
+            let Some(next) = Lang::parse(code.as_str()) else {
+                return;
+            };
+            with_state_mut(&st, |a| a.ws.lang = next);
+            if let Some(ui) = ui_w.upgrade() {
+                apply_strings(&ui, next);
+                refresh_all(&ui, &st);
+                refresh_settings(&ui, &st);
             }
         });
     }
@@ -425,7 +471,6 @@ fn wire_scan_and_session_callbacks(ui: &MainWindow, state: &Rc<RefCell<SlintAdap
                 ui.set_busy_bar_visible(true);
                 ui.set_busy_indeterminate(true);
                 ui.set_busy_progress(0.0);
-                ui.set_busy_label(SharedString::from(&lbl));
                 ui.set_busy_percent_label(SharedString::from("..."));
                 ui.set_status_text(SharedString::from(lbl));
             }
@@ -440,7 +485,6 @@ fn wire_scan_and_session_callbacks(ui: &MainWindow, state: &Rc<RefCell<SlintAdap
                     std::thread::sleep(Duration::from_millis(200));
                     let (msg, frac, indet, pct) = workspace::format_progress_bar(&prog_poll, lang);
                     let _ = ui_prog.upgrade_in_event_loop(move |ui| {
-                        ui.set_busy_label(SharedString::from(&msg));
                         ui.set_busy_progress(frac);
                         ui.set_busy_indeterminate(indet);
                         ui.set_busy_percent_label(SharedString::from(pct));
@@ -859,7 +903,6 @@ fn start_session_load(ui: &MainWindow, st: &Rc<RefCell<SlintAdapter>>, path: Pat
     ui.set_busy_bar_visible(true);
     ui.set_busy_indeterminate(false);
     ui.set_busy_progress(0.10);
-    ui.set_busy_label(SharedString::from(&init_lbl));
     ui.set_busy_percent_label(SharedString::from("10%"));
     ui.set_status_text(SharedString::from(init_lbl));
 
@@ -871,8 +914,8 @@ fn start_session_load(ui: &MainWindow, st: &Rc<RefCell<SlintAdapter>>, path: Pat
             let pct = format!("{:.0}%", frac * 100.0);
             let _ = ui_step.upgrade_in_event_loop(move |ui| {
                 ui.set_busy_progress(frac);
-                ui.set_busy_label(SharedString::from(lbl));
                 ui.set_busy_percent_label(SharedString::from(pct));
+                ui.set_status_text(SharedString::from(lbl));
             });
         })
         .map(Box::new);
@@ -884,14 +927,136 @@ fn start_session_load(ui: &MainWindow, st: &Rc<RefCell<SlintAdapter>>, path: Pat
     });
 }
 
+fn wire_settings_callbacks(ui: &MainWindow, state: &Rc<RefCell<SlintAdapter>>) {
+    {
+        let ui_w = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_clear_cache(move || {
+            let (lang, res) = with_state_mut(&st, |a| (a.ws.lang, a.ws.clear_cache()));
+            let msg = match res {
+                Ok((files, features)) => {
+                    if lang == Lang::PtBr {
+                        format!(
+                            "Cache limpo: {files} arquivo(s) e {features} registro(s) de features removidos."
+                        )
+                    } else {
+                        format!(
+                            "Cache cleared: removed {files} file row(s) and {features} feature row(s)."
+                        )
+                    }
+                }
+                Err(e) => e,
+            };
+            if let Some(ui) = ui_w.upgrade() {
+                refresh_settings(&ui, &st);
+                ui.set_status_text(SharedString::from(msg));
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_check_updates(move || {
+            let lang = with_state(&st, |a| a.ws.lang);
+            let msg = if lang == Lang::PtBr {
+                format!(
+                    "Versão atual: v{}. A verificação e atualização automática entra na próxima release; use Abrir Releases para conferir novas versões.",
+                    env!("CARGO_PKG_VERSION")
+                )
+            } else {
+                format!(
+                    "Current version: v{}. Automatic update checking is planned for the next release; use Open Releases to check GitHub.",
+                    env!("CARGO_PKG_VERSION")
+                )
+            };
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_update_status_text(SharedString::from(&msg));
+                ui.set_status_text(SharedString::from(msg));
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_open_github(move || {
+            if let Err(e) = open_external_url(GITHUB_REPO_URL)
+                && let Some(ui) = ui_w.upgrade()
+            {
+                ui.set_status_text(SharedString::from(format!("Error: {e}")));
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_open_releases(move || {
+            if let Err(e) = open_external_url(GITHUB_RELEASES_URL)
+                && let Some(ui) = ui_w.upgrade()
+            {
+                ui.set_status_text(SharedString::from(format!("Error: {e}")));
+            }
+        });
+    }
+}
+
+fn refresh_settings(ui: &MainWindow, st: &Rc<RefCell<SlintAdapter>>) {
+    let (cache_path, cache_stats, model_text, session_text, version_text) = with_state(st, |a| {
+        let ws = &a.ws;
+        let stats = ws.inspect_cache_stats();
+        let cache_stats = if !stats.exists {
+            if ws.lang == Lang::PtBr {
+                "Cache ainda não criado.".to_owned()
+            } else {
+                "Cache file not created yet.".to_owned()
+            }
+        } else if ws.lang == Lang::PtBr {
+            format!(
+                "{} • {} arquivo(s) • {} feature(s)/embedding(s)",
+                i18n::format_bytes(stats.size_bytes),
+                stats.file_rows,
+                stats.feature_rows
+            )
+        } else {
+            format!(
+                "{} • {} file row(s) • {} feature/embedding row(s)",
+                i18n::format_bytes(stats.size_bytes),
+                stats.file_rows,
+                stats.feature_rows
+            )
+        };
+        let model_lbl = if ws.lang == Lang::PtBr {
+            format!("Modelo SSCD: {}", ws.model_status_text())
+        } else {
+            format!("SSCD model: {}", ws.model_status_text())
+        };
+        let sess_lbl = match &ws.session_path {
+            Some(p) if ws.lang == Lang::PtBr => format!("Sessão ativa: {}", p.display()),
+            Some(p) => format!("Active session: {}", p.display()),
+            None => String::new(),
+        };
+        (
+            stats.path.display().to_string(),
+            cache_stats,
+            model_lbl,
+            sess_lbl,
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+        )
+    });
+    ui.set_cache_path_text(SharedString::from(cache_path));
+    ui.set_cache_stats_text(SharedString::from(cache_stats));
+    ui.set_model_status_text(SharedString::from(model_text));
+    ui.set_session_path_text(SharedString::from(session_text));
+    ui.set_app_version_text(SharedString::from(version_text));
+}
+
 fn apply_strings(ui: &MainWindow, lang: Lang) {
     let l = i18n::labels(lang);
+    ui.set_is_pt_br(lang == Lang::PtBr);
     ui.set_strings(UiStrings {
         app_title: l.app_title.into(),
         tab_green: l.tab_green.into(),
         tab_yellow: l.tab_yellow.into(),
         tab_folders: l.tab_folders.into(),
         tab_history: l.tab_history.into(),
+        tab_settings: l.tab_settings.into(),
         btn_scan_folder: l.btn_scan_folder.into(),
         btn_open_session: l.btn_open_session.into(),
         btn_cancel: l.btn_cancel.into(),
@@ -899,6 +1064,10 @@ fn apply_strings(ui: &MainWindow, lang: Lang) {
         btn_recycle_bin: l.btn_recycle_bin.into(),
         btn_move_folder: l.btn_move_folder.into(),
         btn_undo_batch: l.btn_undo_batch.into(),
+        btn_clear_cache: l.btn_clear_cache.into(),
+        btn_check_updates: l.btn_check_updates.into(),
+        btn_open_github: l.btn_open_github.into(),
+        btn_open_releases: l.btn_open_releases.into(),
         btn_keep: l.btn_keep.into(),
         btn_discard: l.btn_discard.into(),
         btn_reviewed: l.btn_reviewed.into(),
@@ -912,11 +1081,20 @@ fn apply_strings(ui: &MainWindow, lang: Lang) {
         zoom_in: l.zoom_in.into(),
         zoom_out: l.zoom_out.into(),
         zoom_reset: l.zoom_reset.into(),
+        status_no_batches: l.status_no_batches.into(),
         safety_note: l.safety_note.into(),
         yellow_isolation_note: l.yellow_isolation_note.into(),
         keep_a_discard_b: l.keep_a_discard_b.into(),
         keep_b_discard_a: l.keep_b_discard_a.into(),
         shortcuts_hint: l.shortcuts_hint.into(),
+        settings_language_title: l.settings_language_title.into(),
+        settings_cache_title: l.settings_cache_title.into(),
+        settings_updates_title: l.settings_updates_title.into(),
+        settings_updates_note: l.settings_updates_note.into(),
+        settings_about_title: l.settings_about_title.into(),
+        settings_about_desc: l.settings_about_desc.into(),
+        settings_shortcuts_title: l.settings_shortcuts_title.into(),
+        top_empty_hint: l.top_empty_hint.into(),
     });
 }
 
@@ -958,6 +1136,7 @@ fn refresh_all(ui: &MainWindow, st: &Rc<RefCell<SlintAdapter>>) {
     refresh_active_green(ui, st);
     refresh_folder_preview(ui, st);
     refresh_pending_summary(ui, st);
+    refresh_settings(ui, st);
 }
 
 fn refresh_green_list(ui: &MainWindow, st: &Rc<RefCell<SlintAdapter>>) {
@@ -1698,8 +1877,18 @@ mod tests {
         assert!(ui.get_folder_downgrade_confirmed());
         ui.invoke_apply_folder_rule();
 
-        // 7. History tab & cancel scan callback.
+        // 7. History tab, Settings tab (language, cache clear, updates), & cancel scan callback.
         ui.invoke_select_tab(3);
+        ui.invoke_select_tab(4);
+        ui.invoke_set_language("en".into());
+        assert!(!ui.get_is_pt_br());
+        assert_eq!(ui.get_strings().btn_lang_switch.as_str(), "EN");
+        ui.invoke_set_language("pt-BR".into());
+        assert!(ui.get_is_pt_br());
+        assert_eq!(ui.get_strings().btn_lang_switch.as_str(), "PT-BR");
+        ui.invoke_clear_cache();
+        ui.invoke_check_updates();
+        assert!(!ui.get_update_status_text().is_empty());
         ui.invoke_cancel_scan();
 
         #[expect(
