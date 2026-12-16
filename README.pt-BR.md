@@ -46,7 +46,7 @@ As medições abaixo vêm de um corpus rotulado de 9.315 pares (8.719 imagens, 7
 - **Velocidade de varredura:** varredura fria das Etapas 1 a 3 em 8.719 imagens em `25,8 s` (embeddings DirectML + kNN CUDA `f16`); reexecução quente do cache SQLite em `1,2 s` com 0 leituras de disco. Verificação Oklab (Etapa 4) de 67.306 candidatos com teto de 512 MiB em `148,4 s` (`1,01x` decodificações por componente conexa). Em 1,32 milhão de arquivos (1,17 milhão de imagens) em HDDs, a Etapa 1 levou 118 min a frio e 126 s do cache.
 - **Sem remoção permanente:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create` e `fs::write` são bloqueados pelo compilador via [clippy.toml](clippy.toml). Arquivos só saem das pastas varridas pela Lixeira do Windows (`IFileOperation` com `FOFX_RECYCLEONDELETE`, após checar cota por volume e `NukeOnDelete`) ou por movimentação sem sobrescrita (`MoveFileW` no mesmo volume; cópia `create_new` + `sync_all` + verificação `BLAKE3` entre volumes).
 - **Ao menos uma cópia física sempre sobrevive:** `actions::plan_actions` recusa qualquer lote que deixe zero cópias físicas sobreviventes em um grupo, e `execute_plan` refaz o hash `BLAKE3` tanto de um sobrevivente quanto do alvo imediatamente antes de agir (proteção TOCTOU). Cada lote grava um manifesto JSON durável validado no `mediadiff undo`.
-- **Compilações verificadas:** 129 testes unitários, de integração em disco real e `proptest` (incluindo hard links NTFS, colisão de nomes e invariante multi-grupo), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito a cada push e diariamente.
+- **Compilações verificadas:** 132 testes unitários, de integração em disco real e `proptest` (incluindo hard links NTFS, colisão de nomes, invariante multi-grupo e testes headless dos callbacks Slint), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
 
 ## Instalação
 
@@ -139,4 +139,4 @@ pwsh -File scripts/package-release.ps1 -OutDir dist
 
 ## Licença
 
-O `mediadiff` é distribuído sob a [Licença MIT](LICENSE). Aviso: a versão `0.1.0` usa Slint 1.19.1 (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) na interface desktop e empacota DLLs de provedores do ONNX Runtime sob suas licenças originais.
+O `mediadiff` é distribuído sob a [Licença MIT](LICENSE). Aviso: a versão `0.1.1` usa Slint 1.19.1 (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) na interface desktop e empacota DLLs de provedores do ONNX Runtime sob suas licenças originais.

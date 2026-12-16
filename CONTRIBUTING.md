@@ -26,7 +26,8 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo clippy --all-targets --locked --features spikes -- -D warnings
 cargo test --locked
 cargo audit
-cargo check --manifest-path fuzz/Cargo.toml
+cargo audit -f fuzz/Cargo.lock
+cargo check --manifest-path fuzz/Cargo.toml --locked
 ```
 
 CI runs the same checks plus coverage (`cargo llvm-cov`) and the control-character check.
