@@ -5,8 +5,9 @@ This guide covers the desktop interface, CLI commands, safe file actions, and op
 ## Launching mediadiff
 
 - **Desktop UI:** double-click `mediadiff.exe`, or run `mediadiff` with no arguments. Running from Windows Explorer detaches the console window automatically.
-- **Open a saved session:** `mediadiff ui --session "D:\work\session.sqlite" [--lang pt-BR|en]`.
-- **Switch language:** click **EN** / **PT** in the top-right corner at any time.
+- **Open a saved session:** `mediadiff ui --session "D:\work\session.sqlite" [--lang en|pt-BR]`.
+- **Switch language:** click the active language button (`EN` / `PT-BR`) in the top-right corner or use the **Settings** tab in the left sidebar footer.
+- **Clear cache and program info:** open **Settings** in the bottom-left navigation pane to inspect cache size and row counts, clear and vacuum the SQLite scan cache (`Clear cache`), check update status, or open the GitHub repository and Releases page.
 
 ## Understanding Green Groups vs Yellow Alerts
 
