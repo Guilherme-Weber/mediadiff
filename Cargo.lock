@@ -4455,24 +4455,38 @@ dependencies = [
  "gpui-kit",
  "half",
  "image",
- "imagesize",
  "lexopt",
- "matrixmultiply",
  "moxcms 0.9.3",
  "mozjpeg",
  "ort",
  "png",
  "proptest",
  "rayon",
- "redb",
  "rfd",
  "rusqlite",
  "serde",
  "serde_json",
+ "windows 0.101.0",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "mediadiff-spikes"
+version = "0.0.0"
+dependencies = [
+ "fast_image_resize",
+ "image",
+ "imagesize",
+ "matrixmultiply",
+ "mediadiff",
+ "mozjpeg",
+ "ort",
+ "rayon",
+ "redb",
+ "rusqlite",
  "usearch",
  "winapi-util",
  "windows 0.101.0",
- "windows-sys 0.101.0",
  "zune-jpeg",
 ]
 

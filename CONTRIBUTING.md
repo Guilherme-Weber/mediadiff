@@ -23,7 +23,7 @@ Always test on file copies (never on a user's original library).
 ```powershell
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo clippy --all-targets --locked --features spikes -- -D warnings
+cargo clippy -p mediadiff-spikes --all-targets --locked -- -D warnings
 cargo test --locked
 cargo audit
 cargo audit -f fuzz/Cargo.lock
