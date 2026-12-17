@@ -185,7 +185,9 @@ pub struct ReviewWorkspace {
     pub selected_green: Option<usize>,
     /// Index into `filtered_yellow_indices` for the currently active Yellow group.
     pub selected_yellow: Option<usize>,
+    pub selected_left_member: usize,
     pub selected_member: usize,
+    pub selected_yellow_left_member: usize,
     pub selected_yellow_member: usize,
     pub selected_folder_pair: Option<usize>,
     pub folder_keep_a: bool,
@@ -229,7 +231,9 @@ impl ReviewWorkspace {
             batches: Vec::new(),
             selected_green: None,
             selected_yellow: None,
+            selected_left_member: 0,
             selected_member: 1,
+            selected_yellow_left_member: 0,
             selected_yellow_member: 1,
             selected_folder_pair: None,
             folder_keep_a: true,
@@ -384,12 +388,39 @@ impl ReviewWorkspace {
                 self.decisions.insert((gid, pk), dec);
             }
         }
+        // Sync any persisted Yellow `Discard` across all Yellow groups sharing the same file path
+        // so cross-group marks stay consistent when reopening a saved session.
+        let persisted_discards: HashSet<String> = self
+            .yellow_decisions
+            .iter()
+            .filter(|&(_, &d)| d == Decision::Discard)
+            .map(|((_, pk), _)| pk.clone())
+            .collect();
+        for pk in persisted_discards {
+            for g in &self.yellow_groups {
+                if g.members.iter().any(|m| path_key(&m.path) == pk) {
+                    let has_other_survivor = g.members.iter().any(|m| {
+                        let sk = path_key(&m.path);
+                        sk != pk
+                            && !self.disposed_keys.contains(&sk)
+                            && self.yellow_decisions.get(&(g.id, sk)).copied()
+                                != Some(Decision::Discard)
+                    });
+                    if has_other_survivor {
+                        self.yellow_decisions
+                            .insert((g.id, pk.clone()), Decision::Discard);
+                    }
+                }
+            }
+        }
         self.disposed_keys = data.disposed_keys;
         self.folder_pairs = data.folder_pairs;
         self.batches = data.batches;
         self.selected_green = (!self.green_groups.is_empty()).then_some(0);
         self.rebuild_filtered_yellow_indices();
+        self.selected_left_member = 0;
         self.selected_member = 1;
+        self.selected_yellow_left_member = 0;
         self.selected_yellow_member = 1;
         self.selected_folder_pair = (!self.folder_pairs.is_empty()).then_some(0);
         self.folder_preview = None;
@@ -410,6 +441,7 @@ impl ReviewWorkspace {
             .map(|(i, _)| i)
             .collect();
         self.selected_yellow = (!self.filtered_yellow_indices.is_empty()).then_some(0);
+        self.selected_yellow_left_member = 0;
         self.selected_yellow_member = 1;
         if let Some(yg) = self.active_yellow_group() {
             let max_idx = yg.members.len().saturating_sub(1);
@@ -490,6 +522,26 @@ impl ReviewWorkspace {
             .collect()
     }
 
+    /// True if `pk` is currently marked `Discard` in any live Green group.
+    #[must_use]
+    pub fn is_discarded_in_green(&self, pk: &str) -> bool {
+        !self.disposed_keys.contains(pk)
+            && self
+                .decisions
+                .iter()
+                .any(|((_, k), &d)| d == Decision::Discard && k == pk)
+    }
+
+    /// True if `pk` is currently marked `Discard` in any live Yellow group.
+    #[must_use]
+    pub fn is_discarded_in_yellow(&self, pk: &str) -> bool {
+        !self.disposed_keys.contains(pk)
+            && self
+                .yellow_decisions
+                .iter()
+                .any(|((_, k), &d)| d == Decision::Discard && k == pk)
+    }
+
     /// Returns green groups pruned of copies already moved/recycled in non-undone batches so
     /// `actions::plan_actions` never treats an already-disposed file as a surviving copy.
     #[must_use]
@@ -563,6 +615,7 @@ impl ReviewWorkspace {
             .filter(|c| !c.paths.is_empty())
             .count()
             .saturating_sub(1);
+        self.selected_left_member = 0;
         self.selected_member = 1usize.min(max_idx);
         self.active_crop = None;
         self.zoom.reset();
@@ -578,6 +631,7 @@ impl ReviewWorkspace {
         };
         self.selected_yellow = Some(idx);
         let max_idx = g.members.len().saturating_sub(1);
+        self.selected_yellow_left_member = 0;
         self.selected_yellow_member = 1usize.min(max_idx);
         self.active_crop = None;
         self.zoom.reset();
@@ -717,39 +771,137 @@ impl ReviewWorkspace {
                 "File was already moved or recycled in an earlier batch.".into()
             });
         }
+        let green_discards = self.discard_keys();
         if dec == Decision::Discard {
-            let would_survive = yg.members.iter().enumerate().any(|(idx, m)| {
-                if idx == member_idx {
-                    false
-                } else {
+            // Check survivor invariant across EVERY Yellow group containing `target_key` (counting
+            // both Yellow and Green pending discards) so marking a file for removal in one category
+            // can never silently wipe out the last surviving copy in another group.
+            for g in &self.yellow_groups {
+                if !g.members.iter().any(|m| path_key(&m.path) == target_key) {
+                    continue;
+                }
+                let would_survive = g.members.iter().any(|m| {
                     let sk = path_key(&m.path);
-                    if self.disposed_keys.contains(&sk) {
+                    if sk == target_key
+                        || self.disposed_keys.contains(&sk)
+                        || green_discards.contains(&sk)
+                    {
                         return false;
                     }
                     let cur = self
                         .yellow_decisions
-                        .get(&(gid, sk))
+                        .get(&(g.id, sk))
                         .copied()
                         .unwrap_or(Decision::Undecided);
                     cur != Decision::Discard
-                }
-            });
-            if !would_survive {
-                return Err(if self.lang == Lang::PtBr {
-                    "Bloqueado: ao menos 1 imagem deve sobreviver no grupo amarelo.".into()
-                } else {
-                    "Blocked: at least 1 image must survive in the yellow group.".into()
                 });
+                if !would_survive {
+                    return Err(if g.id == gid {
+                        if self.lang == Lang::PtBr {
+                            "Bloqueado: ao menos 1 imagem deve sobreviver no grupo amarelo.".into()
+                        } else {
+                            "Blocked: at least 1 image must survive in the yellow group.".into()
+                        }
+                    } else if self.lang == Lang::PtBr {
+                        format!(
+                            "Bloqueado: descartar este arquivo deixaria o grupo #{} sem nenhuma cópia sobrevivente.",
+                            g.id
+                        )
+                    } else {
+                        format!(
+                            "Blocked: discarding this file would leave yellow group #{} with no surviving copy.",
+                            g.id
+                        )
+                    });
+                }
             }
         }
-        if let Some(sess) = &mut self.session {
-            sess.set_decision(gid | YELLOW_DECISION_TAG, &target.path, dec)
-                .map_err(|e| e.to_string())?;
+
+        let prev = self
+            .yellow_decisions
+            .get(&(gid, target_key.clone()))
+            .copied()
+            .unwrap_or(Decision::Undecided);
+        let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
+        match dec {
+            Decision::Discard => {
+                // Propagate `Discard` to every Yellow group containing this physical path so the
+                // user immediately sees it marked for removal in all categories.
+                for g in &self.yellow_groups {
+                    if let Some(m) = g.members.iter().find(|m| path_key(&m.path) == target_key) {
+                        rows.push((
+                            g.id | YELLOW_DECISION_TAG,
+                            m.path.clone(),
+                            Decision::Discard,
+                        ));
+                    }
+                }
+            }
+            Decision::Keep => {
+                rows.push((
+                    gid | YELLOW_DECISION_TAG,
+                    target.path.clone(),
+                    Decision::Keep,
+                ));
+                // Clear conflicting `Discard` marks on the same path in other Yellow groups.
+                for g in &self.yellow_groups {
+                    if g.id != gid
+                        && self
+                            .yellow_decisions
+                            .get(&(g.id, target_key.clone()))
+                            .copied()
+                            == Some(Decision::Discard)
+                        && let Some(m) = g.members.iter().find(|m| path_key(&m.path) == target_key)
+                    {
+                        rows.push((
+                            g.id | YELLOW_DECISION_TAG,
+                            m.path.clone(),
+                            Decision::Undecided,
+                        ));
+                    }
+                }
+            }
+            Decision::Undecided => {
+                if prev == Decision::Discard {
+                    for g in &self.yellow_groups {
+                        if self
+                            .yellow_decisions
+                            .get(&(g.id, target_key.clone()))
+                            .copied()
+                            == Some(Decision::Discard)
+                            && let Some(m) =
+                                g.members.iter().find(|m| path_key(&m.path) == target_key)
+                        {
+                            rows.push((
+                                g.id | YELLOW_DECISION_TAG,
+                                m.path.clone(),
+                                Decision::Undecided,
+                            ));
+                        }
+                    }
+                } else {
+                    rows.push((
+                        gid | YELLOW_DECISION_TAG,
+                        target.path.clone(),
+                        Decision::Undecided,
+                    ));
+                }
+            }
         }
-        if dec == Decision::Undecided {
-            self.yellow_decisions.remove(&(gid, target_key));
-        } else {
-            self.yellow_decisions.insert((gid, target_key), dec);
+
+        if let Some(sess) = &mut self.session
+            && !rows.is_empty()
+        {
+            sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
+        }
+        for (tagged_gid, path, d) in rows {
+            let g_id = tagged_gid & !YELLOW_DECISION_TAG;
+            let pk = path_key(&path);
+            if d == Decision::Undecided {
+                self.yellow_decisions.remove(&(g_id, pk));
+            } else {
+                self.yellow_decisions.insert((g_id, pk), d);
+            }
         }
         Ok(())
     }
@@ -841,6 +993,8 @@ impl ReviewWorkspace {
     ) -> Result<(usize, usize), String> {
         let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
         let mut kept_keys: HashSet<String> = HashSet::new();
+        let mut planned_discards: HashSet<String> = self.yellow_discard_keys();
+        let green_discards = self.discard_keys();
         let mut affected_groups = 0usize;
         let mut discarded = 0usize;
 
@@ -862,6 +1016,9 @@ impl ReviewWorkspace {
                 .max_by(|(_, a), (_, b)| {
                     let ka = path_key(&a.path);
                     let kb = path_key(&b.path);
+                    // Prefer files not already marked Discard in Green/other Yellow groups.
+                    let a_alive = !planned_discards.contains(&ka) && !green_discards.contains(&ka);
+                    let b_alive = !planned_discards.contains(&kb) && !green_discards.contains(&kb);
                     let ra = yellow_quality_rank(
                         self.metadata_cache.get(&ka).and_then(|o| o.as_ref()),
                         self.file_size_cache
@@ -880,23 +1037,58 @@ impl ReviewWorkspace {
                             .unwrap_or(0),
                         self.mtime_cache.get(&kb).copied().flatten(),
                     );
-                    ra.cmp(&rb).then_with(|| kb.cmp(&ka))
+                    a_alive
+                        .cmp(&b_alive)
+                        .then_with(|| ra.cmp(&rb))
+                        .then_with(|| kb.cmp(&ka))
                 })
                 .map_or(0, |(i, _)| i);
 
             let best_pk = path_key(&live[best_idx].path);
-            kept_keys.insert(best_pk);
+            kept_keys.insert(best_pk.clone());
+            planned_discards.remove(&best_pk);
             let tagged_gid = g.id | YELLOW_DECISION_TAG;
             let mut group_disc = 0usize;
             for (i, m) in live.iter().enumerate() {
                 let pk = path_key(&m.path);
-                let dec = if i == best_idx || kept_keys.contains(&pk) {
-                    Decision::Keep
-                } else {
+                let safe_to_discard = i != best_idx
+                    && !kept_keys.contains(&pk)
+                    && self.yellow_groups.iter().all(|og| {
+                        if !og.members.iter().any(|om| path_key(&om.path) == pk) {
+                            return true;
+                        }
+                        og.members.iter().any(|om| {
+                            let sk = path_key(&om.path);
+                            sk != pk
+                                && !self.disposed_keys.contains(&sk)
+                                && !planned_discards.contains(&sk)
+                                && !green_discards.contains(&sk)
+                        })
+                    });
+                let dec = if safe_to_discard {
                     group_disc += 1;
+                    planned_discards.insert(pk.clone());
                     Decision::Discard
+                } else {
+                    kept_keys.insert(pk.clone());
+                    Decision::Keep
                 };
                 rows.push((tagged_gid, m.path.clone(), dec));
+                if dec == Decision::Discard {
+                    // Propagate `Discard` to any other Yellow group sharing `pk` so the user
+                    // sees it marked consistently everywhere.
+                    for og in &self.yellow_groups {
+                        if og.id != g.id
+                            && let Some(om) = og.members.iter().find(|om| path_key(&om.path) == pk)
+                        {
+                            rows.push((
+                                og.id | YELLOW_DECISION_TAG,
+                                om.path.clone(),
+                                Decision::Discard,
+                            ));
+                        }
+                    }
+                }
             }
             if group_disc > 0 {
                 affected_groups += 1;
@@ -958,18 +1150,43 @@ impl ReviewWorkspace {
             .map(|g| g.id)
             .collect();
         let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
+        let mut cleared_discards: HashSet<String> = HashSet::new();
         for g in &self.yellow_groups {
             if !target_gids.contains(&g.id) {
                 continue;
             }
             for m in &g.members {
                 let pk = path_key(&m.path);
-                if self.yellow_decisions.contains_key(&(g.id, pk)) {
+                if let Some(&prev) = self.yellow_decisions.get(&(g.id, pk.clone())) {
+                    if prev == Decision::Discard {
+                        cleared_discards.insert(pk);
+                    }
                     rows.push((
                         g.id | YELLOW_DECISION_TAG,
                         m.path.clone(),
                         Decision::Undecided,
                     ));
+                }
+            }
+        }
+        // Also clear synced `Discard` marks for those paths in other Yellow groups.
+        if !cleared_discards.is_empty() {
+            for g in &self.yellow_groups {
+                if target_gids.contains(&g.id) {
+                    continue;
+                }
+                for m in &g.members {
+                    let pk = path_key(&m.path);
+                    if cleared_discards.contains(&pk)
+                        && self.yellow_decisions.get(&(g.id, pk)).copied()
+                            == Some(Decision::Discard)
+                    {
+                        rows.push((
+                            g.id | YELLOW_DECISION_TAG,
+                            m.path.clone(),
+                            Decision::Undecided,
+                        ));
+                    }
                 }
             }
         }
@@ -979,8 +1196,10 @@ impl ReviewWorkspace {
         {
             sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
         }
-        self.yellow_decisions
-            .retain(|(gid, _), _| !target_gids.contains(gid));
+        for (tagged_gid, path, _) in rows {
+            let gid = tagged_gid & !YELLOW_DECISION_TAG;
+            self.yellow_decisions.remove(&(gid, path_key(&path)));
+        }
         Ok(before.saturating_sub(self.yellow_decisions.len()))
     }
 
@@ -1295,20 +1514,22 @@ impl ReviewWorkspace {
     #[must_use]
     pub fn active_yellow_crop_pair(&self) -> Option<(u64, PathBuf, PathBuf, u8)> {
         let g = self.active_yellow_group()?;
-        let left = g.members.first()?;
-        let ridx = self
-            .selected_yellow_member
-            .min(g.members.len().saturating_sub(1));
+        let max_idx = g.members.len().saturating_sub(1);
+        let lidx = self.selected_yellow_left_member.min(max_idx);
+        let ridx = self.selected_yellow_member.min(max_idx);
+        let left = g.members.get(lidx)?;
         let right = g.members.get(ridx).or_else(|| g.members.get(1))?;
         let alert_id = right
             .alert_id
+            .or(left.alert_id)
             .or_else(|| g.alert_ids.first().copied())
             .unwrap_or(0);
-        let orient = if right.orient != 0 && right.cell_err.is_some_and(|ce| ce <= 0.08) {
-            right.orient
-        } else {
-            0
-        };
+        let orient =
+            if lidx == 0 && right.orient != 0 && right.cell_err.is_some_and(|ce| ce <= 0.08) {
+                right.orient
+            } else {
+                0
+            };
         Some((alert_id, left.path.clone(), right.path.clone(), orient))
     }
 
@@ -1379,8 +1600,10 @@ impl ReviewWorkspace {
                 })
                 .map(|slot| slot.path.clone())
                 .collect();
-            let left = flat.first()?;
-            let ridx = self.selected_member.min(flat.len().saturating_sub(1));
+            let max_idx = flat.len().saturating_sub(1);
+            let lidx = self.selected_left_member.min(max_idx);
+            let ridx = self.selected_member.min(max_idx);
+            let left = flat.get(lidx)?;
             let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);
             Some((
                 ActivePairInfo {
@@ -1388,7 +1611,11 @@ impl ReviewWorkspace {
                     right_path: right.path.clone(),
                     left_caption: format!("{} — {}", left.path.display(), left.meta),
                     right_caption: format!("{} — {}", right.path.display(), right.meta),
-                    reason: right.reason.clone(),
+                    reason: if right.reason.is_empty() {
+                        left.reason.clone()
+                    } else {
+                        right.reason.clone()
+                    },
                     orient: 0,
                 },
                 uncached_mtimes,
@@ -1412,18 +1639,22 @@ impl ReviewWorkspace {
                 })
                 .map(|slot| slot.path.clone())
                 .collect();
-            let left = flat.first()?;
-            let ridx = self
-                .selected_yellow_member
-                .min(flat.len().saturating_sub(1));
+            let max_idx = flat.len().saturating_sub(1);
+            let lidx = self.selected_yellow_left_member.min(max_idx);
+            let ridx = self.selected_yellow_member.min(max_idx);
+            let left = flat.get(lidx)?;
             let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);
-            let orient = g.members.get(ridx).map_or(0, |m| {
-                if m.orient != 0 && m.cell_err.is_some_and(|ce| ce <= 0.08) {
-                    m.orient
-                } else {
-                    0
-                }
-            });
+            let orient = if lidx == 0 {
+                g.members.get(ridx).map_or(0, |m| {
+                    if m.orient != 0 && m.cell_err.is_some_and(|ce| ce <= 0.08) {
+                        m.orient
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                0
+            };
             let left_cap = if left.meta.is_empty() {
                 left.path.display().to_string()
             } else {
@@ -1440,7 +1671,11 @@ impl ReviewWorkspace {
                     right_path: right.path.clone(),
                     left_caption: left_cap,
                     right_caption: right_cap,
-                    reason: right.reason.clone(),
+                    reason: if right.reason.is_empty() {
+                        left.reason.clone()
+                    } else {
+                        right.reason.clone()
+                    },
                     orient,
                 },
                 uncached_paths,
@@ -2521,6 +2756,7 @@ mod tests {
             tone_p99: 0.0,
             tone_max: 0.0,
             tone_cell_err: 0.0,
+            grad_cos: 1.0,
         });
 
         let flat = ws.flatten_active_group_copies();
@@ -2606,6 +2842,8 @@ mod tests {
                 tone_p99: None,
                 tone_max: None,
                 tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.2923,bias=0.0334)".into()],
@@ -2633,6 +2871,8 @@ mod tests {
                 tone_p99: None,
                 tone_max: None,
                 tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.2500,bias=0.0300)".into()],
@@ -2660,6 +2900,8 @@ mod tests {
                 tone_p99: None,
                 tone_max: None,
                 tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
@@ -2733,6 +2975,8 @@ mod tests {
             tone_p99: None,
             tone_max: None,
             tone_cell_err: None,
+            frame_grad_cos: None,
+            geom_inliers: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["visual_diff(cell_err=0.7453,bias=0.7453)".into()],
@@ -2762,6 +3006,8 @@ mod tests {
             tone_p99: None,
             tone_max: None,
             tone_cell_err: None,
+            frame_grad_cos: None,
+            geom_inliers: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["blocking_attr:alpha".into(), "sscd=0.532".into()],
@@ -2806,6 +3052,8 @@ mod tests {
             tone_p99: None,
             tone_max: None,
             tone_cell_err: None,
+            frame_grad_cos: None,
+            geom_inliers: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["visual_diff(cell_err=0.0376,bias=0.0372)".into()],
@@ -2838,6 +3086,8 @@ mod tests {
             tone_p99: None,
             tone_max: None,
             tone_cell_err: None,
+            frame_grad_cos: None,
+            geom_inliers: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["near_identical(cell_err=0.0216,bias=0.0165)".into()],
@@ -2959,5 +3209,131 @@ mod tests {
             .unwrap();
         assert_eq!(cleared, 2);
         assert_eq!(ws.pending_yellow_discard_counts().0, 0);
+
+        // Cross-group Discard sync: when file `img_c.jpg` appears in BOTH `NearIdentical`
+        // ({img_b, img_c}) and `Variant` ({img_a, img_b, img_c}), marking `img_c` as `Discard`
+        // in `NearIdentical` immediately marks `img_c` as `Discard` in `Variant`, counts as 1
+        // unique file, and blocks discarding `img_b` in `Variant` (which would leave
+        // `NearIdentical` with zero survivors).
+        ws.yellow_alerts = vec![
+            StoredYellowAlert {
+                id: 30,
+                class: "near_identical".into(),
+                hash_a_hex: "bb".repeat(32),
+                hash_b_hex: "cc".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\img_b.jpg"),
+                rep_b: PathBuf::from(r"F:\lib\img_c.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.999),
+                phash_best8: 0,
+                cell_err: Some(0.008),
+                cell_bias: Some(0.004),
+                frame_mean: Some(0.002),
+                frame_p99: Some(0.02),
+                frame_max: Some(0.04),
+                frame_glob_bias: Some(0.001),
+                tone_mean: Some(0.002),
+                tone_p99: Some(0.02),
+                tone_max: Some(0.04),
+                tone_cell_err: Some(0.008),
+                frame_grad_cos: Some(0.999),
+                geom_inliers: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["near_identical(cell_err=0.0080,bias=0.0040)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 31,
+                class: "variant".into(),
+                hash_a_hex: "aa".repeat(32),
+                hash_b_hex: "bb".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\img_a.jpg"),
+                rep_b: PathBuf::from(r"F:\lib\img_b.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.82),
+                phash_best8: 10,
+                cell_err: Some(0.32),
+                cell_bias: Some(0.10),
+                frame_mean: Some(0.08),
+                frame_p99: Some(0.40),
+                frame_max: Some(0.70),
+                frame_glob_bias: Some(0.02),
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
+                frame_grad_cos: Some(0.75),
+                geom_inliers: Some(180),
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["variant(geom=180,scale=1.00)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 32,
+                class: "variant".into(),
+                hash_a_hex: "aa".repeat(32),
+                hash_b_hex: "cc".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\img_a.jpg"),
+                rep_b: PathBuf::from(r"F:\lib\img_c.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.82),
+                phash_best8: 10,
+                cell_err: Some(0.32),
+                cell_bias: Some(0.10),
+                frame_mean: Some(0.08),
+                frame_p99: Some(0.40),
+                frame_max: Some(0.70),
+                frame_glob_bias: Some(0.02),
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
+                frame_grad_cos: Some(0.75),
+                geom_inliers: Some(180),
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["variant(geom=180,scale=1.00)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+        ];
+        ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
+        ws.rebuild_filtered_yellow_indices();
+        assert_eq!(ws.yellow_groups.len(), 2);
+        let near_gid2 = ws.yellow_groups[0].id;
+        let var_gid2 = ws.yellow_groups[1].id;
+        ws.set_yellow_filter(Some(YellowCategory::NearIdentical));
+        ws.set_yellow_member_decision(1, Decision::Discard).unwrap();
+        let c_key = path_key(Path::new(r"F:\lib\img_c.jpg"));
+        assert_eq!(
+            ws.yellow_decisions
+                .get(&(near_gid2, c_key.clone()))
+                .copied(),
+            Some(Decision::Discard)
+        );
+        assert_eq!(
+            ws.yellow_decisions.get(&(var_gid2, c_key)).copied(),
+            Some(Decision::Discard)
+        );
+        assert_eq!(ws.pending_yellow_discard_counts().0, 1);
+        ws.set_yellow_filter(Some(YellowCategory::Variant));
+        let b_idx = ws
+            .active_yellow_group()
+            .unwrap()
+            .members
+            .iter()
+            .position(|m| m.path == Path::new(r"F:\lib\img_b.jpg"))
+            .unwrap();
+        assert!(
+            ws.set_yellow_member_decision(b_idx, Decision::Discard)
+                .is_err()
+        );
     }
 }
