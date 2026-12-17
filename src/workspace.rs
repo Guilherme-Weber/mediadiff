@@ -2517,6 +2517,10 @@ mod tests {
             cell_bias: 0.0,
             glob_bias: 0.0,
             shift: (0, 0),
+            tone_mean: 0.0,
+            tone_p99: 0.0,
+            tone_max: 0.0,
+            tone_cell_err: 0.0,
         });
 
         let flat = ws.flatten_active_group_copies();
@@ -2598,6 +2602,10 @@ mod tests {
                 frame_p99: None,
                 frame_max: None,
                 frame_glob_bias: None,
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.2923,bias=0.0334)".into()],
@@ -2621,6 +2629,10 @@ mod tests {
                 frame_p99: None,
                 frame_max: None,
                 frame_glob_bias: None,
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.2500,bias=0.0300)".into()],
@@ -2644,6 +2656,10 @@ mod tests {
                 frame_p99: None,
                 frame_max: None,
                 frame_glob_bias: None,
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
@@ -2713,6 +2729,10 @@ mod tests {
             frame_p99: Some(0.75),
             frame_max: Some(0.95),
             frame_glob_bias: Some(0.12),
+            tone_mean: None,
+            tone_p99: None,
+            tone_max: None,
+            tone_cell_err: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["visual_diff(cell_err=0.7453,bias=0.7453)".into()],
@@ -2738,6 +2758,10 @@ mod tests {
             frame_p99: None,
             frame_max: None,
             frame_glob_bias: None,
+            tone_mean: None,
+            tone_p99: None,
+            tone_max: None,
+            tone_cell_err: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["blocking_attr:alpha".into(), "sscd=0.532".into()],
@@ -2778,6 +2802,10 @@ mod tests {
             frame_p99: Some(0.11),
             frame_max: Some(0.14),
             frame_glob_bias: Some(0.008),
+            tone_mean: None,
+            tone_p99: None,
+            tone_max: None,
+            tone_cell_err: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["visual_diff(cell_err=0.0376,bias=0.0372)".into()],
@@ -2806,6 +2834,10 @@ mod tests {
             frame_p99: Some(0.03),
             frame_max: Some(0.45),
             frame_glob_bias: Some(0.002),
+            tone_mean: None,
+            tone_p99: None,
+            tone_max: None,
+            tone_cell_err: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["near_identical(cell_err=0.0216,bias=0.0165)".into()],
@@ -2813,6 +2845,69 @@ mod tests {
             reviewed: false,
         };
         assert_eq!(micro_glasses.category(), YellowCategory::Variant);
+
+        // Saved `variant` alerts from an earlier session with dark-background compression (#174)
+        // or smooth dark-background contrast (#206) or tone-fit optimizer shift (#201) promote to
+        // `NearIdentical`, while a real outfit variant stays `Variant`.
+        let dark_bg_dither = StoredYellowAlert {
+            id: 24,
+            class: "variant".into(),
+            cell_err: Some(0.0113),
+            cell_bias: Some(0.0072),
+            frame_mean: Some(0.0012),
+            frame_p99: Some(0.0118),
+            frame_max: Some(0.0697),
+            frame_glob_bias: Some(0.0005),
+            ..micro_glasses.clone()
+        };
+        assert_eq!(dark_bg_dither.category(), YellowCategory::NearIdentical);
+
+        let dark_bg_contrast = StoredYellowAlert {
+            id: 25,
+            class: "variant".into(),
+            cell_err: Some(0.0336),
+            cell_bias: Some(0.0320),
+            frame_mean: Some(0.0045),
+            frame_p99: Some(0.0672),
+            frame_max: Some(0.1059),
+            frame_glob_bias: Some(0.0040),
+            ..micro_glasses.clone()
+        };
+        assert_eq!(dark_bg_contrast.category(), YellowCategory::NearIdentical);
+
+        let optimizer_tone = StoredYellowAlert {
+            id: 26,
+            class: "variant".into(),
+            cell_err: Some(0.0672),
+            cell_bias: Some(0.0550),
+            frame_mean: Some(0.0239),
+            frame_p99: Some(0.0924),
+            frame_max: Some(0.2188),
+            frame_glob_bias: Some(0.0150),
+            tone_mean: Some(0.0134),
+            tone_p99: Some(0.0626),
+            tone_max: Some(0.1892),
+            tone_cell_err: Some(0.0372),
+            ..micro_glasses.clone()
+        };
+        assert_eq!(optimizer_tone.category(), YellowCategory::NearIdentical);
+
+        let outfit_variant = StoredYellowAlert {
+            id: 27,
+            class: "variant".into(),
+            cell_err: Some(0.0950),
+            cell_bias: Some(0.0600),
+            frame_mean: Some(0.0298),
+            frame_p99: Some(0.1434),
+            frame_max: Some(0.5179),
+            frame_glob_bias: Some(0.0100),
+            tone_mean: Some(0.0133),
+            tone_p99: Some(0.1455),
+            tone_max: Some(0.4933),
+            tone_cell_err: Some(0.1034),
+            ..micro_glasses
+        };
+        assert_eq!(outfit_variant.category(), YellowCategory::Variant);
 
         // Verify Yellow bulk `apply_yellow_auto_select_best` keeps higher resolution / larger file
         // strictly inside the requested Yellow category and `clear_yellow_decisions` respects scope.
