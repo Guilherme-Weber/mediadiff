@@ -1123,12 +1123,12 @@ impl ReviewWorkspace {
             .alert_id
             .or_else(|| g.alert_ids.first().copied())
             .unwrap_or(0);
-        Some((
-            alert_id,
-            left.path.clone(),
-            right.path.clone(),
-            right.orient,
-        ))
+        let orient = if right.orient != 0 && right.cell_err.is_some_and(|ce| ce <= 0.08) {
+            right.orient
+        } else {
+            0
+        };
+        Some((alert_id, left.path.clone(), right.path.clone(), orient))
     }
 
     /// Runs on-demand FFT/NCC crop registration on the currently selected yellow alert pair.
@@ -1236,7 +1236,13 @@ impl ReviewWorkspace {
                 .selected_yellow_member
                 .min(flat.len().saturating_sub(1));
             let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);
-            let orient = g.members.get(ridx).map_or(0, |m| m.orient);
+            let orient = g.members.get(ridx).map_or(0, |m| {
+                if m.orient != 0 && m.cell_err.is_some_and(|ce| ce <= 0.08) {
+                    m.orient
+                } else {
+                    0
+                }
+            });
             let left_cap = if left.meta.is_empty() {
                 left.path.display().to_string()
             } else {

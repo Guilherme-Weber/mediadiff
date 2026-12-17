@@ -928,8 +928,8 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
     let fa = input.feat_a;
     let fb = input.feat_b;
     let blocking = fa.attrs.blocking_diffs(&fb.attrs);
-    let (orient, phash_best8, _) = choose_orientation(fa, fb);
-    let ar_log = aspect_log_diff(fa.width, fa.height, fb.width, fb.height, orient) as f32;
+    let (mut orient, phash_best8, _) = choose_orientation(fa, fb);
+    let mut ar_log = aspect_log_diff(fa.width, fa.height, fb.width, fb.height, orient) as f32;
     let tiny = fa.width.min(fa.height).min(fb.width).min(fb.height) < opts.tiny_max_side;
 
     let mut reasons = Vec::new();
@@ -1010,53 +1010,86 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             }
         }
         frame_metrics = Some(m);
+    }
 
+    // If `choose_orientation` proposed a non-identity rotation/mirror from pHash+dHash, only keep
+    // it when Oklab actually confirms the rotated match (`cell_err <= yellow_rotated_cell_err_max`).
+    // Otherwise reset to upright (`orient = 0`) so burst/similar photos are never shown or diffed
+    // upside-down/mirrored.
+    if orient != 0 && !frame_metrics.is_some_and(|m| m.cell_err <= opts.yellow_rotated_cell_err_max)
+    {
+        orient = 0;
+        ar_log = aspect_log_diff(fa.width, fa.height, fb.width, fb.height, 0) as f32;
+        frame_metrics = if f64::from(ar_log) <= FRAME_AR_LOG_TOL
+            && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
+            && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
+        {
+            let mut m = compare_frame(ta0, tb0, alpha, tiny);
+            if fa.attrs.frames > 1
+                && fb.attrs.frames > 1
+                && ta_list.len() == tb_list.len()
+                && ta_list.len() > 1
+            {
+                for (xa, xb) in ta_list.iter().skip(1).zip(tb_list.iter().skip(1)) {
+                    m = max_frame_metrics(m, compare_frame(xa, xb, alpha, tiny));
+                }
+            }
+            Some(m)
+        } else {
+            None
+        };
+    }
+
+    if let Some(m) = frame_metrics
+        && blocking.is_empty()
+        && orient == 0
+    {
         let all_frames_verified = if fa.attrs.frames > 1 || fb.attrs.frames > 1 {
-            fa.attrs.frames == fb.attrs.frames
-                && ta_list.len() == fa.attrs.frames as usize
-                && tb_list.len() == fb.attrs.frames as usize
+            input
+                .thumbs_a
+                .is_some_and(|ta| ta.len() == fa.attrs.frames as usize)
+                && input
+                    .thumbs_b
+                    .is_some_and(|tb| tb.len() == fb.attrs.frames as usize)
+                && fa.attrs.frames == fb.attrs.frames
         } else {
             true
         };
-
-        // Green decision: no blocking attributes, orientation 0, all frames verified, within Oklab bounds.
-        if blocking.is_empty() && orient == 0 {
-            let green_ok = if tiny {
-                m.max <= opts.tiny_green_max && m.mean <= opts.tiny_green_mean
+        let green_ok = if tiny {
+            m.max <= opts.tiny_green_max && m.mean <= opts.tiny_green_mean
+        } else {
+            m.cell_err <= opts.green_cell_err_max && m.cell_bias <= opts.green_cell_bias_max
+        };
+        if green_ok && all_frames_verified {
+            reasons.push(if tiny {
+                format!("reencoded_tiny(max={:.4},mean={:.4})", m.max, m.mean)
             } else {
-                m.cell_err <= opts.green_cell_err_max && m.cell_bias <= opts.green_cell_bias_max
+                format!(
+                    "reencoded(cell_err={:.4},bias={:.4})",
+                    m.cell_err, m.cell_bias
+                )
+            });
+            return PairVerdict {
+                hash_a: input.hash_a,
+                hash_b: input.hash_b,
+                rep_a: Arc::clone(&input.rep_a),
+                rep_b: Arc::clone(&input.rep_b),
+                class: PairClass::Reencoded,
+                certainty: Certainty::Green,
+                blocking_attrs: blocking,
+                orient,
+                ar_log,
+                tiny,
+                sscd_cosine: input.sscd_cosine,
+                sscd_csls: input.sscd_csls,
+                phash_best8,
+                frame: frame_metrics,
+                crop: None,
+                reasons,
             };
-            if green_ok && all_frames_verified {
-                reasons.push(if tiny {
-                    format!("reencoded_tiny(max={:.4},mean={:.4})", m.max, m.mean)
-                } else {
-                    format!(
-                        "reencoded(cell_err={:.4},bias={:.4})",
-                        m.cell_err, m.cell_bias
-                    )
-                });
-                return PairVerdict {
-                    hash_a: input.hash_a,
-                    hash_b: input.hash_b,
-                    rep_a: Arc::clone(&input.rep_a),
-                    rep_b: Arc::clone(&input.rep_b),
-                    class: PairClass::Reencoded,
-                    certainty: Certainty::Green,
-                    blocking_attrs: blocking,
-                    orient,
-                    ar_log,
-                    tiny,
-                    sscd_cosine: input.sscd_cosine,
-                    sscd_csls: input.sscd_csls,
-                    phash_best8,
-                    frame: frame_metrics,
-                    crop: None,
-                    reasons,
-                };
-            }
-            if green_ok && !all_frames_verified {
-                reasons.push("unverified_multiframe".into());
-            }
+        }
+        if green_ok && !all_frames_verified {
+            reasons.push("unverified_multiframe".into());
         }
     }
 
@@ -1733,5 +1766,48 @@ mod tests {
         );
         assert_eq!(v_edit.certainty, Certainty::Yellow);
         assert_eq!(v_edit.class, PairClass::Edited);
+
+        // 4. Unconfirmed pHash-chosen rotation (e.g. rotated hash matches closer, but pixel error
+        // stays huge > 0.08) must reset `orient` back to 0 and classify as `Similar`, never
+        // flipping B upside down in the comparer or emitting false `Edited`.
+        let mut flipped_diff = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                flipped_diff[i] = 240u8.saturating_sub(((x + y) % 180) as u8);
+                flipped_diff[i + 1] = ((x * 5) % 200) as u8;
+                flipped_diff[i + 2] = 30;
+                flipped_diff[i + 3] = 255;
+            }
+        }
+        let img_other = RgbaImage {
+            width: w,
+            height: h,
+            rgba: flipped_diff,
+        };
+        let mut fo = features_from(&img_other, GreenAttrs::default());
+        // Force choose_orientation to pick orient = 2 (Rot180) on pHash/dHash while pixels do not match.
+        fo.phash8[2] = fa.phash8[0];
+        fo.dhash8[2] = fa.dhash8[0];
+        let to = [img_other];
+        let v_unconf = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [5; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\burst.jpg")),
+                feat_a: &fa,
+                feat_b: &fo,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&to),
+                sscd_cosine: Some(0.65),
+                sscd_csls: Some(0.60),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_unconf.certainty, Certainty::Yellow);
+        assert_eq!(v_unconf.class, PairClass::Similar);
+        assert_eq!(v_unconf.orient, 0);
     }
 }
