@@ -263,18 +263,9 @@ pub fn render_yellow_list(
                 })),
         )
         .child(
-            Button::new("yellow-filter-edited")
-                .xsmall()
-                .label(format!("{} ({})", labels.badge_edited, cat_counts[2]))
-                .selected(active_filter == Some(YellowCategory::Edited))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_yellow_filter(Some(YellowCategory::Edited), cx);
-                })),
-        )
-        .child(
             Button::new("yellow-filter-similar")
                 .xsmall()
-                .label(format!("{} ({})", labels.badge_similar, cat_counts[3]))
+                .label(format!("{} ({})", labels.badge_similar, cat_counts[2]))
                 .selected(active_filter == Some(YellowCategory::Similar))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_yellow_filter(Some(YellowCategory::Similar), cx);
@@ -307,7 +298,6 @@ pub fn render_yellow_list(
                         let active_border = theme.warning;
                         let item_bg = theme.colors.list;
                         let border_c = theme.border;
-                        let warn_c = theme.warning;
                         let accent = theme.primary;
                         let success = theme.success;
                         let danger = theme.danger;
@@ -356,7 +346,6 @@ pub fn render_yellow_list(
                             let (cls, cls_color) = match g.category {
                                 YellowCategory::NearIdentical => (l.badge_near_identical, accent),
                                 YellowCategory::Variant => (l.badge_variant, danger),
-                                YellowCategory::Edited => (l.badge_edited, warn_c),
                                 YellowCategory::Similar => (l.badge_similar, muted),
                             };
                             let reason = g

@@ -504,7 +504,6 @@ impl WorkspaceView {
         let cat_lbl = match target_cat {
             YellowCategory::NearIdentical => labels.badge_near_identical,
             YellowCategory::Variant => labels.badge_variant,
-            YellowCategory::Edited => labels.badge_edited,
             YellowCategory::Similar => labels.badge_similar,
         };
         if uncached.is_empty() {
@@ -1795,8 +1794,7 @@ impl WorkspaceView {
                 let (cat_lbl, cat_count) = match target_cat {
                     YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
                     YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
-                    YellowCategory::Edited => (labels.badge_edited, cat_counts[2]),
-                    YellowCategory::Similar => (labels.badge_similar, cat_counts[3]),
+                    YellowCategory::Similar => (labels.badge_similar, cat_counts[2]),
                 };
                 left = left.child(
                     Button::new("cmd-auto-yellow-best")
@@ -2341,7 +2339,7 @@ mod tests {
             // survivor guard, and strict isolation from Green decisions.
             this.select_tab(NavTab::Yellow, cx);
             assert_eq!(this.ws.yellow_groups.len(), 2);
-            assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0, 0]);
+            assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0]);
             this.set_yellow_filter(Some(YellowCategory::Variant), cx);
             assert_eq!(this.ws.filtered_yellow_indices.len(), 1);
             assert_eq!(this.active_yellow_flat.len(), 3);
