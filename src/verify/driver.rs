@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -18,8 +18,8 @@ use crate::read::{self, Opener, ReadOptions};
 use crate::scan::FsView;
 
 use super::{
-    CropMode, FRAME_AR_LOG_TOL, PairClass, PairInput, PairVerdict, VerifyOptions, VerifyOutcome,
-    VerifyRep, aspect_log_diff, choose_orientation, verify_pair,
+    CropMode, FRAME_AR_LOG_TOL, KeypointSet, PairClass, PairInput, PairVerdict, VerifyOptions,
+    VerifyOutcome, VerifyRep, aspect_log_diff, choose_orientation, verify_pair, verify_pair_cached,
 };
 
 // ---- Batched disk-friendly verification driver ---------------------------------------------
@@ -116,18 +116,17 @@ pub fn verify_candidates<F: FsView + Opener>(
             CropMode::Always => !tiny,
             CropMode::Auto => {
                 !tiny
-                    && (!same_frame || blocking.is_empty())
-                    && (cand.sscd_cosine.is_some_and(|c| c >= 0.45)
-                        || phash_best8 <= opts.yellow_phash8_max)
+                    && (cand.sscd_cosine.is_some_and(|c| c >= 0.55)
+                        || (cand.sscd_cosine.is_none() && phash_best8 <= opts.yellow_phash8_max))
             }
         };
-        // Fast path: when blocking attributes forbid green and neither same-frame comparison nor
-        // crop registration applies, classify immediately without decoding thumbnails.
-        let needs_thumb = if !blocking.is_empty() && !wants_crop {
-            false
-        } else {
-            same_frame || wants_crop
-        };
+        // Decode thumbnails for same-frame Oklab comparison, explicit crop registration, AND
+        // non-tiny Yellow candidates so pure-Rust local-keypoint RANSAC can geometrically separate
+        // real crops/variants from unrelated or different-pose `Similar` pairs.
+        let wants_geom = !tiny
+            && (cand.sscd_cosine.is_some_and(|c| c >= opts.yellow_sscd_min)
+                || (cand.sscd_cosine.is_none() && phash_best8 <= opts.yellow_phash8_max));
+        let needs_thumb = same_frame || wants_crop || wants_geom;
 
         if needs_thumb {
             thumb_indices.push(ci);
@@ -323,6 +322,11 @@ pub fn verify_candidates<F: FsView + Opener>(
             return outcome;
         }
 
+        // Lazily extract keypoints at most once per unique image in this batch (only for pairs
+        // that fall through to geometric RANSAC).
+        let kp_cache: HashMap<[u8; 32], OnceLock<KeypointSet>> =
+            thumbs_map.keys().map(|&h| (h, OnceLock::new())).collect();
+
         // Parallel verification of every pair in this batch.
         let batch_verdicts: Vec<PairVerdict> = batch_pairs
             .into_par_iter()
@@ -342,7 +346,7 @@ pub fn verify_candidates<F: FsView + Opener>(
                     .pixel_hash
                     .or_else(|| native_px_cache.get(&cand.hash_b).copied());
                 let native_same_pixels = matches!((pa, pb), (Some(a), Some(b)) if a == b);
-                let v = verify_pair(
+                let v = verify_pair_cached(
                     &PairInput {
                         hash_a: cand.hash_a,
                         hash_b: cand.hash_b,
@@ -356,6 +360,8 @@ pub fn verify_candidates<F: FsView + Opener>(
                         sscd_csls: cand.sscd_csls,
                         native_same_pixels,
                     },
+                    kp_cache.get(&cand.hash_a),
+                    kp_cache.get(&cand.hash_b),
                     opts,
                 );
                 if let Some(p) = progress_counter {
@@ -392,7 +398,9 @@ pub fn verify_candidates<F: FsView + Opener>(
         match v.class {
             PairClass::Exact | PairClass::SamePixels => outcome.stats.green_same_pixels += 1,
             PairClass::Reencoded => outcome.stats.green_reencoded += 1,
-            PairClass::Edited => outcome.stats.yellow_edited += 1,
+            PairClass::NearIdentical | PairClass::Variant | PairClass::Edited => {
+                outcome.stats.yellow_edited += 1;
+            }
             PairClass::Similar => outcome.stats.yellow_similar += 1,
             PairClass::Different => outcome.stats.different += 1,
         }

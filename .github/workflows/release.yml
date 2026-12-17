@@ -21,6 +21,7 @@ jobs:
   build:
     needs: check
     runs-on: windows-2025
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
@@ -44,11 +45,15 @@ jobs:
       - name: Build and package portable Windows x64 archive
         shell: pwsh
         run: .\scripts\package-release.ps1 -OutDir dist
-      - name: Verify binary version
+      - name: Verify binary version and bundled DLLs
         shell: pwsh
         run: |
-          $exe = (Get-ChildItem dist -Recurse -Filter mediadiff.exe | Select-Object -First 1).FullName
-          & $exe --version
+          $stage = Get-ChildItem dist -Directory | Select-Object -First 1
+          foreach ($req in @('mediadiff.exe', 'THIRD_PARTY_NOTICES.txt', 'DirectML.dll', 'onnxruntime_providers_shared.dll', 'onnxruntime_providers_cuda.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+            $p = Join-Path $stage.FullName $req
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -le 0) { throw "Missing or empty release artifact: $req" }
+          }
+          & (Join-Path $stage.FullName 'mediadiff.exe') --version
           if ($LASTEXITCODE -ne 0) { throw "mediadiff --version failed" }
       - name: Attest build provenance
         if: github.ref_type == 'tag'
@@ -66,7 +71,8 @@ jobs:
   publish:
     needs: build
     if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: release
     permissions:
       contents: write

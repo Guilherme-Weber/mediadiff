@@ -42,39 +42,50 @@ try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'models') | Out-Null
 
-    # Copy executable and top-level docs (English and Brazilian Portuguese).
+    # Copy executable, third-party notices, and top-level docs (English and Brazilian Portuguese).
     Copy-Item $exe (Join-Path $stageDir 'mediadiff.exe')
-    foreach ($doc in @('README.md', 'README.pt-BR.md', 'CHANGELOG.md', 'CHANGELOG.pt-BR.md', 'SECURITY.md', 'LICENSE')) {
+    foreach ($doc in @('README.md', 'README.pt-BR.md', 'CHANGELOG.md', 'CHANGELOG.pt-BR.md', 'SECURITY.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt')) {
         $src = Join-Path $repoRoot $doc
-        if (Test-Path $src) {
-            Copy-Item $src (Join-Path $stageDir $doc)
+        if (-not (Test-Path $src)) {
+            throw "Required release document missing: $src"
         }
+        Copy-Item $src (Join-Path $stageDir $doc)
     }
 
-    # Dereference and copy ONNX Runtime provider DLLs from target\release (skipping TensorRT unless needed).
+    # Dereference and copy required ONNX Runtime provider DLLs from target\release.
     $releaseDir = Join-Path $repoRoot 'target\release'
     foreach ($dll in @('DirectML.dll', 'onnxruntime_providers_shared.dll', 'onnxruntime_providers_cuda.dll')) {
         $p = Join-Path $releaseDir $dll
-        if (Test-Path $p) {
-            $item = Get-Item $p
-            $realSrc = if ($item.ResolvedTarget) {
-                $item.ResolvedTarget
-            } elseif ($item.LinkType -and $item.Target) {
-                ($item.Target | Select-Object -First 1)
-            } else {
-                $item.FullName
-            }
-            Copy-Item $realSrc (Join-Path $stageDir $dll)
+        if (-not (Test-Path $p)) {
+            throw "Required ONNX Runtime provider DLL missing from $releaseDir : $dll"
         }
+        $item = Get-Item $p
+        $rawTarget = if ($item.ResolvedTarget) {
+            $item.ResolvedTarget
+        } elseif ($item.LinkType -and $item.Target) {
+            ($item.Target | Select-Object -First 1)
+        } else {
+            $item.FullName
+        }
+        $realSrc = if ([System.IO.Path]::IsPathRooted($rawTarget)) {
+            $rawTarget
+        } else {
+            [System.IO.Path]::GetFullPath((Join-Path $releaseDir $rawTarget))
+        }
+        if (-not (Test-Path $realSrc) -or (Get-Item $realSrc).Length -le 0) {
+            throw "Resolved DLL is missing or empty: $realSrc (from $p)"
+        }
+        Copy-Item $realSrc (Join-Path $stageDir $dll)
     }
 
-    # Bundle app-local VC++ dynamic CRT DLLs if available on the build host (for /MD portability).
+    # Bundle required app-local VC++ dynamic CRT DLLs (for /MD portability).
     $sys32 = [Environment]::GetFolderPath('System')
     foreach ($crt in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
         $p = Join-Path $sys32 $crt
-        if (Test-Path $p) {
-            Copy-Item $p (Join-Path $stageDir $crt)
+        if (-not (Test-Path $p) -or (Get-Item $p).Length -le 0) {
+            throw "Required VC++ runtime DLL missing or empty: $p"
         }
+        Copy-Item $p (Join-Path $stageDir $crt)
     }
 
     Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal

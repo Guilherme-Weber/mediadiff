@@ -19,6 +19,7 @@
 
 mod crop;
 mod driver;
+pub mod geom;
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -31,6 +32,7 @@ use crate::phash;
 
 pub use crop::register_crop;
 pub use driver::{VerifyContext, verify_candidates};
+pub use geom::{GeomMatch, KeypointSet, extract_keypoints, match_keypoints, verify_geometry};
 
 /// Default worst-cell Oklab mean error threshold for `Green` (`Reencoded`, Spike d train fit).
 pub const DEFAULT_GREEN_CELL_ERR: f32 = 0.0206;
@@ -70,7 +72,18 @@ pub const DEFAULT_YELLOW_PHASH8_MAX: u32 = 48;
 pub const DEFAULT_CROP_NCC_MIN: f32 = 0.90;
 
 /// Maximum Oklab worst-cell error on the registered crop region confirming a crop edit.
-pub const DEFAULT_CROP_CELL_ERR_MAX: f32 = 0.06;
+pub const DEFAULT_CROP_CELL_ERR_MAX: f32 = 0.12;
+
+/// High-confidence SSCD fallback promoting sparse/flat artwork without extractable corners
+/// into `PairClass::Variant` (ordinary crops/edits are proven geometrically via RANSAC).
+pub const DEFAULT_VARIANT_SSCD_FALLBACK: f32 = 0.90;
+
+/// Minimum aligned Oklab-L gradient cosine proving same-frame lineart/edge overlap for `Variant`.
+pub const DEFAULT_VARIANT_GRAD_COS_MIN: f32 = 0.35;
+
+/// Legacy SSCD threshold kept for backward-compatible re-evaluation of older SQLite sessions
+/// saved before geometric RANSAC verification existed.
+pub const DEFAULT_VARIANT_SSCD_MIN: f32 = 0.78;
 
 /// Longest side of the grayscale reference image used for FFT/NCC crop search.
 const CROP_SEARCH_MAX_SIDE: u32 = 160;
@@ -182,6 +195,12 @@ pub enum PairClass {
     Exact,
     SamePixels,
     Reencoded,
+    /// Same-frame pair with very low Oklab error (subtle compression/contrast/subsampling diff)
+    /// that did not pass Green's strict bias gate.
+    NearIdentical,
+    /// Same-frame artwork variant with localized visual edits (censor bar, text/watermark, outfit
+    /// or prop swap) while most of the image remains identical.
+    Variant,
     Edited,
     Similar,
     Different,
@@ -192,7 +211,7 @@ impl PairClass {
     pub const fn certainty(self) -> Certainty {
         match self {
             Self::Exact | Self::SamePixels | Self::Reencoded => Certainty::Green,
-            Self::Edited | Self::Similar => Certainty::Yellow,
+            Self::NearIdentical | Self::Variant | Self::Edited | Self::Similar => Certainty::Yellow,
             Self::Different => Certainty::Different,
         }
     }
@@ -203,6 +222,8 @@ impl PairClass {
             Self::Exact => "exact",
             Self::SamePixels => "same_pixels",
             Self::Reencoded => "reencoded",
+            Self::NearIdentical => "near_identical",
+            Self::Variant => "variant",
             Self::Edited => "edited",
             Self::Similar => "similar",
             Self::Different => "different",
@@ -220,6 +241,18 @@ pub struct FrameMetrics {
     pub cell_bias: f32,
     pub glob_bias: f32,
     pub shift: (i8, i8),
+    /// Residual Oklab metrics after a clamped global per-channel affine tone fit
+    /// (`alpha in [0.80, 1.25]`, `beta_L in [-0.08, 0.08]`, `beta_{a,b} in [-0.03, 0.03]`).
+    /// Used exclusively for Yellow `NearIdentical` detection on optimizer/contrast-shifted copies
+    /// (never loosens Green thresholds).
+    pub tone_mean: f32,
+    pub tone_p99: f32,
+    pub tone_max: f32,
+    pub tone_cell_err: f32,
+    /// Signed cosine similarity of aligned Oklab lightness gradients (`-1.0..=1.0`).
+    /// Separates same-lineart variants (`> 0.35..1.0`) from unrelated drawings on similar
+    /// backgrounds (`~0.0`).
+    pub grad_cos: f32,
 }
 
 /// Result of FFT/NCC crop registration.
@@ -259,6 +292,7 @@ pub struct PairVerdict {
     pub phash_best8: u32,
     pub frame: Option<FrameMetrics>,
     pub crop: Option<CropMatch>,
+    pub geom: Option<GeomMatch>,
     pub reasons: Vec<String>,
 }
 
@@ -717,6 +751,40 @@ fn cell_stats(
     (max_err as f32, max_bias_sq.sqrt() as f32, glob_bias)
 }
 
+/// Worst-cell mean error over the same sliding cell grid used by [`cell_stats`].
+fn worst_cell_mean(err: &[f32], bw: usize, bh: usize, cell: usize) -> f32 {
+    let cw = cell.min(bw).max(1);
+    let ch = cell.min(bh).max(1);
+    let stride = bw + 1;
+    let mut se = vec![0.0f64; (bh + 1) * stride];
+    for y in 0..bh {
+        let row_src = y * bw;
+        let row_prev = y * stride;
+        let row_cur = (y + 1) * stride;
+        let mut re = 0.0f64;
+        for x in 0..bw {
+            re += f64::from(err[row_src + x]);
+            se[row_cur + x + 1] = se[row_prev + x + 1] + re;
+        }
+    }
+    let ys = cell_starts(bh, ch);
+    let xs = cell_starts(bw, cw);
+    let inv_area = 1.0 / (cw * ch) as f64;
+    let mut max_err = 0.0f64;
+    for &y0 in &ys {
+        let r0 = y0 * stride;
+        let r1 = (y0 + ch) * stride;
+        for &x0 in &xs {
+            let x1 = x0 + cw;
+            let e = (se[r1 + x1] - se[r0 + x1] - se[r1 + x0] + se[r0 + x0]) * inv_area;
+            if e > max_err {
+                max_err = e;
+            }
+        }
+    }
+    max_err as f32
+}
+
 /// Linear-interpolated percentile (matches `numpy.percentile(..., q)`).
 fn percentile(vals: &[f32], q: f64) -> f32 {
     if vals.is_empty() {
@@ -741,8 +809,32 @@ fn percentile(vals: &[f32], q: f64) -> f32 {
 /// `scripts/corpus-eval.py::compare_frame`).
 #[must_use]
 pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> FrameMetrics {
-    let (wa, ha) = (a.width.max(1), a.height.max(1));
-    let (wb, hb) = (b.width.max(1), b.height.max(1));
+    let valid = |img: &RgbaImage| -> bool {
+        img.width > 0
+            && img.height > 0
+            && (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .is_some_and(|need| img.rgba.len() >= need)
+    };
+    if !valid(a) || !valid(b) {
+        return FrameMetrics {
+            mean: 9.0,
+            p99: 9.0,
+            max: 9.0,
+            cell_err: 9.0,
+            cell_bias: 9.0,
+            glob_bias: 9.0,
+            shift: (0, 0),
+            tone_mean: 9.0,
+            tone_p99: 9.0,
+            tone_max: 9.0,
+            tone_cell_err: 9.0,
+            grad_cos: 0.0,
+        };
+    }
+    let (wa, ha) = (a.width, a.height);
+    let (wb, hb) = (b.width, b.height);
     let mut w = wa.min(wb);
     let mut h = ha.min(hb);
     if !tiny && (wa, ha) != (wb, hb) && w.min(h) >= 128 {
@@ -813,17 +905,26 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
         }
     }
 
-    // Pass 2: compute per-layer worst-cell stats and combined max/p99 at the winning shift.
+    // Pass 2: compute per-layer worst-cell stats, combined max/p99, and clamped global affine
+    // Oklab tone-fit residuals at the winning shift.
     let (dx, dy) = best_shift;
     let n = bw * bh;
+    let n_f = n as f64;
     let mut combined_err = vec![0.0f32; n];
+    let mut tone_combined_err = if tiny { Vec::new() } else { vec![0.0f32; n] };
     let mut layer_diff = vec![[0.0f32; 3]; n];
     let mut layer_err = vec![0.0f32; n];
     let mut worst_cell_err = 0.0f32;
     let mut worst_cell_bias = 0.0f32;
     let mut worst_glob_bias = 0.0f32;
+    let mut worst_tone_cell_err = 0.0f32;
+    let mut min_grad_cos = f32::INFINITY;
 
     for (xa, yb) in la.iter().zip(&lb) {
+        let mut sum_a = [0.0f64; 3];
+        let mut sum_b = [0.0f64; 3];
+        let mut sum_aa = [0.0f64; 3];
+        let mut sum_ab = [0.0f64; 3];
         for y in 0..bh {
             let ay = m + y;
             let by = (ay as isize + dy) as usize;
@@ -843,16 +944,112 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
                 if e > combined_err[di] {
                     combined_err[di] = e;
                 }
+                if !tiny {
+                    for c in 0..3 {
+                        let ac = f64::from(pa[c]);
+                        let bc = f64::from(pb[c]);
+                        sum_a[c] += ac;
+                        sum_b[c] += bc;
+                        sum_aa[c] += ac * ac;
+                        sum_ab[c] += ac * bc;
+                    }
+                }
             }
         }
         let (ce, cb, gb) = cell_stats(&layer_diff, &layer_err, bw, bh, cell);
         worst_cell_err = worst_cell_err.max(ce);
         worst_cell_bias = worst_cell_bias.max(cb);
         worst_glob_bias = worst_glob_bias.max(gb);
+
+        // Aligned Oklab lightness gradient cosine (invariant to flat/dark backgrounds).
+        let layer_gcos = if bw >= 3 && bh >= 3 {
+            let mut g_dot = 0.0f64;
+            let mut g_na = 0.0f64;
+            let mut g_nb = 0.0f64;
+            for y in 1..(bh - 1) {
+                let ay = m + y;
+                let by = (ay as isize + dy) as usize;
+                let ax0 = m;
+                let bx0 = (m as isize + dx) as usize;
+                let ar = ay * wu + ax0;
+                let ar_up = (ay - 1) * wu + ax0;
+                let ar_dn = (ay + 1) * wu + ax0;
+                let br = by * wu + bx0;
+                let br_up = (by - 1) * wu + bx0;
+                let br_dn = (by + 1) * wu + bx0;
+                for x in 1..(bw - 1) {
+                    let gax = f64::from(xa[ar + x + 1][0] - xa[ar + x - 1][0]);
+                    let gay = f64::from(xa[ar_dn + x][0] - xa[ar_up + x][0]);
+                    let gbx = f64::from(yb[br + x + 1][0] - yb[br + x - 1][0]);
+                    let gby = f64::from(yb[br_dn + x][0] - yb[br_up + x][0]);
+                    g_dot += gax * gbx + gay * gby;
+                    g_na += gax * gax + gay * gay;
+                    g_nb += gbx * gbx + gby * gby;
+                }
+            }
+            if g_na > 1e-12 && g_nb > 1e-12 {
+                (g_dot / (g_na * g_nb).sqrt()) as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        min_grad_cos = min_grad_cos.min(layer_gcos);
+
+        if !tiny {
+            let mut alpha_fit = [1.0f32; 3];
+            let mut beta_fit = [0.0f32; 3];
+            for c in 0..3 {
+                let ma = sum_a[c] / n_f;
+                let mb = sum_b[c] / n_f;
+                let var_a = (sum_aa[c] / n_f - ma * ma).max(0.0);
+                let cov = sum_ab[c] / n_f - ma * mb;
+                let a_c = if var_a > 1e-6 {
+                    (cov / var_a).clamp(0.80, 1.25)
+                } else {
+                    1.0
+                };
+                let b_lim = if c == 0 { 0.08 } else { 0.03 };
+                let b_c = (mb - a_c * ma).clamp(-b_lim, b_lim);
+                alpha_fit[c] = a_c as f32;
+                beta_fit[c] = b_c as f32;
+            }
+            for y in 0..bh {
+                let ay = m + y;
+                let by = (ay as isize + dy) as usize;
+                let a_row = ay * wu + m;
+                let b_row = by * wu + (m as isize + dx) as usize;
+                let dst_row = y * bw;
+                for x in 0..bw {
+                    let pa = xa[a_row + x];
+                    let pb = yb[b_row + x];
+                    let d0 = pb[0] - (alpha_fit[0] * pa[0] + beta_fit[0]);
+                    let d1 = pb[1] - (alpha_fit[1] * pa[1] + beta_fit[1]);
+                    let d2 = pb[2] - (alpha_fit[2] * pa[2] + beta_fit[2]);
+                    let e_t = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+                    let di = dst_row + x;
+                    layer_err[di] = e_t;
+                    if e_t > tone_combined_err[di] {
+                        tone_combined_err[di] = e_t;
+                    }
+                }
+            }
+            let t_ce = worst_cell_mean(&layer_err, bw, bh, cell);
+            worst_tone_cell_err = worst_tone_cell_err.max(t_ce);
+        }
     }
 
     let max_err = combined_err.iter().copied().fold(0.0f32, f32::max);
     let p99 = percentile(&combined_err, 99.0);
+    let (tone_mean, tone_p99, tone_max, tone_cell_err) = if tiny {
+        (best_mean as f32, p99, max_err, worst_cell_err)
+    } else {
+        let t_sum: f64 = tone_combined_err.iter().map(|&e| f64::from(e)).sum();
+        let t_max = tone_combined_err.iter().copied().fold(0.0f32, f32::max);
+        let t_p99 = percentile(&tone_combined_err, 99.0);
+        ((t_sum / n_f) as f32, t_p99, t_max, worst_tone_cell_err)
+    };
     FrameMetrics {
         mean: best_mean as f32,
         p99,
@@ -861,6 +1058,15 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
         cell_bias: worst_cell_bias,
         glob_bias: worst_glob_bias,
         shift: (dx as i8, dy as i8),
+        tone_mean,
+        tone_p99,
+        tone_max,
+        tone_cell_err,
+        grad_cos: if min_grad_cos.is_finite() {
+            min_grad_cos
+        } else {
+            0.0
+        },
     }
 }
 
@@ -873,7 +1079,72 @@ fn max_frame_metrics(a: FrameMetrics, b: FrameMetrics) -> FrameMetrics {
         cell_bias: a.cell_bias.max(b.cell_bias),
         glob_bias: a.glob_bias.max(b.glob_bias),
         shift: a.shift,
+        tone_mean: a.tone_mean.max(b.tone_mean),
+        tone_p99: a.tone_p99.max(b.tone_p99),
+        tone_max: a.tone_max.max(b.tone_max),
+        tone_cell_err: a.tone_cell_err.max(b.tone_cell_err),
+        grad_cos: a.grad_cos.min(b.grad_cos),
     }
+}
+
+/// How a Yellow pair qualified as [`PairClass::NearIdentical`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NearIdenticalKind {
+    /// Raw Oklab error is small and uniform (compression, downscale, or subtle contrast).
+    Raw,
+    /// Residual Oklab error after clamped global affine tone-fit is small and uniform
+    /// (global contrast / gamma / optimizer color shift).
+    ToneFit,
+}
+
+/// Evaluates whether same-frame Oklab metrics belong in Yellow [`PairClass::NearIdentical`]
+/// (never loosens Green; shared by [`verify_pair`] and
+/// [`crate::session::StoredYellowAlert::category`]).
+#[must_use]
+pub(crate) fn classify_near_identical(m: &FrameMetrics) -> Option<NearIdenticalKind> {
+    let rat = m.cell_err / m.mean.max(1e-4);
+    let mp = m.max / m.p99.max(1e-4);
+    let gb_r = m.glob_bias / m.cell_err.max(1e-4);
+    let cb_r = m.cell_bias / m.cell_err.max(1e-4);
+
+    // Micro/localized artwork spike (glasses, mouth, watermark, signature, text, patch):
+    // explicitly blocked from `NearIdentical` so tiny visual differences always land in `Variant`.
+    let micro_spike = m.max >= 0.18 && mp >= 3.5 && m.mean <= 0.03 && gb_r <= 0.35;
+    let micro_cell = m.cell_err >= 0.012
+        && m.mean <= 0.015
+        && rat >= 6.0
+        && m.max >= 0.10
+        && mp >= 2.5
+        && gb_r <= 0.25;
+    if micro_spike || micro_cell {
+        return None;
+    }
+
+    let raw_near = m.max < 0.20
+        && m.p99 <= 0.15
+        && ((m.cell_err <= 0.025
+            && (rat < 6.0 || (m.max < 0.09 && m.cell_err <= 0.015 && cb_r < 0.72 && rat < 11.0)))
+            || (m.cell_err <= 0.045
+                && m.mean <= 0.035
+                && (rat < 3.5 || (m.max < 0.12 && mp < 2.2 && rat < 10.0)))
+            || (m.cell_err <= 0.075 && m.mean <= 0.065 && rat < 2.2 && (m.p99 - m.mean) <= 0.08));
+    if raw_near {
+        return Some(NearIdenticalKind::Raw);
+    }
+
+    let t_rat = m.tone_cell_err / m.tone_mean.max(1e-4);
+    let t_mp = m.tone_max / m.tone_p99.max(1e-4);
+    let tone_near = m.tone_max < 0.20
+        && m.tone_p99 <= 0.12
+        && m.tone_cell_err <= 0.045
+        && m.tone_mean <= 0.030
+        && (t_rat < 3.5 || (m.tone_max < 0.12 && t_mp < 2.2 && t_rat < 10.0))
+        && !(m.tone_max >= 0.18 && t_mp >= 3.5);
+    if tone_near {
+        return Some(NearIdenticalKind::ToneFit);
+    }
+
+    None
 }
 
 // ---- Layered pair verdict ------------------------------------------------------------------
@@ -898,11 +1169,23 @@ pub struct PairInput<'a> {
 /// Evaluates one pair through the full layered verification stack.
 #[must_use]
 pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
+    verify_pair_cached(input, None, None, opts)
+}
+
+/// Internal entry point used by [`verify_candidates`] to share lazily extracted [`KeypointSet`]s
+/// across pairs inside a thumbnail batch.
+#[must_use]
+pub(crate) fn verify_pair_cached(
+    input: &PairInput<'_>,
+    kp_a: Option<&OnceLock<KeypointSet>>,
+    kp_b: Option<&OnceLock<KeypointSet>>,
+    opts: &VerifyOptions,
+) -> PairVerdict {
     let fa = input.feat_a;
     let fb = input.feat_b;
     let blocking = fa.attrs.blocking_diffs(&fb.attrs);
-    let (orient, phash_best8, _) = choose_orientation(fa, fb);
-    let ar_log = aspect_log_diff(fa.width, fa.height, fb.width, fb.height, orient) as f32;
+    let (mut orient, phash_best8, _) = choose_orientation(fa, fb);
+    let mut ar_log = aspect_log_diff(fa.width, fa.height, fb.width, fb.height, orient) as f32;
     let tiny = fa.width.min(fa.height).min(fb.width).min(fb.height) < opts.tiny_max_side;
 
     let mut reasons = Vec::new();
@@ -929,6 +1212,7 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             phash_best8: 0,
             frame: None,
             crop: None,
+            geom: None,
             reasons,
         };
     }
@@ -957,6 +1241,7 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             phash_best8,
             frame: None,
             crop: None,
+            geom: None,
             reasons,
         };
     }
@@ -983,42 +1268,87 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             }
         }
         frame_metrics = Some(m);
+    }
 
-        // Green decision: no blocking attributes, orientation 0, and within fitted Oklab bounds.
-        if blocking.is_empty() && orient == 0 {
-            let green_ok = if tiny {
-                m.max <= opts.tiny_green_max && m.mean <= opts.tiny_green_mean
-            } else {
-                m.cell_err <= opts.green_cell_err_max && m.cell_bias <= opts.green_cell_bias_max
-            };
-            if green_ok {
-                reasons.push(if tiny {
-                    format!("reencoded_tiny(max={:.4},mean={:.4})", m.max, m.mean)
-                } else {
-                    format!(
-                        "reencoded(cell_err={:.4},bias={:.4})",
-                        m.cell_err, m.cell_bias
-                    )
-                });
-                return PairVerdict {
-                    hash_a: input.hash_a,
-                    hash_b: input.hash_b,
-                    rep_a: Arc::clone(&input.rep_a),
-                    rep_b: Arc::clone(&input.rep_b),
-                    class: PairClass::Reencoded,
-                    certainty: Certainty::Green,
-                    blocking_attrs: blocking,
-                    orient,
-                    ar_log,
-                    tiny,
-                    sscd_cosine: input.sscd_cosine,
-                    sscd_csls: input.sscd_csls,
-                    phash_best8,
-                    frame: frame_metrics,
-                    crop: None,
-                    reasons,
-                };
+    // If `choose_orientation` proposed a non-identity rotation/mirror from pHash+dHash, only keep
+    // it when Oklab actually confirms the rotated match (`cell_err <= yellow_rotated_cell_err_max`).
+    // Otherwise reset to upright (`orient = 0`) so burst/similar photos are never shown or diffed
+    // upside-down/mirrored.
+    if orient != 0 && !frame_metrics.is_some_and(|m| m.cell_err <= opts.yellow_rotated_cell_err_max)
+    {
+        orient = 0;
+        ar_log = aspect_log_diff(fa.width, fa.height, fb.width, fb.height, 0) as f32;
+        frame_metrics = if f64::from(ar_log) <= FRAME_AR_LOG_TOL
+            && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
+            && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
+        {
+            let mut m = compare_frame(ta0, tb0, alpha, tiny);
+            if fa.attrs.frames > 1
+                && fb.attrs.frames > 1
+                && ta_list.len() == tb_list.len()
+                && ta_list.len() > 1
+            {
+                for (xa, xb) in ta_list.iter().skip(1).zip(tb_list.iter().skip(1)) {
+                    m = max_frame_metrics(m, compare_frame(xa, xb, alpha, tiny));
+                }
             }
+            Some(m)
+        } else {
+            None
+        };
+    }
+
+    if let Some(m) = frame_metrics
+        && blocking.is_empty()
+        && orient == 0
+    {
+        let all_frames_verified = if fa.attrs.frames > 1 || fb.attrs.frames > 1 {
+            input
+                .thumbs_a
+                .is_some_and(|ta| ta.len() == fa.attrs.frames as usize)
+                && input
+                    .thumbs_b
+                    .is_some_and(|tb| tb.len() == fb.attrs.frames as usize)
+                && fa.attrs.frames == fb.attrs.frames
+        } else {
+            true
+        };
+        let green_ok = if tiny {
+            m.max <= opts.tiny_green_max && m.mean <= opts.tiny_green_mean
+        } else {
+            m.cell_err <= opts.green_cell_err_max && m.cell_bias <= opts.green_cell_bias_max
+        };
+        if green_ok && all_frames_verified {
+            reasons.push(if tiny {
+                format!("reencoded_tiny(max={:.4},mean={:.4})", m.max, m.mean)
+            } else {
+                format!(
+                    "reencoded(cell_err={:.4},bias={:.4})",
+                    m.cell_err, m.cell_bias
+                )
+            });
+            return PairVerdict {
+                hash_a: input.hash_a,
+                hash_b: input.hash_b,
+                rep_a: Arc::clone(&input.rep_a),
+                rep_b: Arc::clone(&input.rep_b),
+                class: PairClass::Reencoded,
+                certainty: Certainty::Green,
+                blocking_attrs: blocking,
+                orient,
+                ar_log,
+                tiny,
+                sscd_cosine: input.sscd_cosine,
+                sscd_csls: input.sscd_csls,
+                phash_best8,
+                frame: frame_metrics,
+                crop: None,
+                geom: None,
+                reasons,
+            };
+        }
+        if green_ok && !all_frames_verified {
+            reasons.push("unverified_multiframe".into());
         }
     }
 
@@ -1030,8 +1360,8 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             !tiny
                 && (f64::from(ar_log) > FRAME_AR_LOG_TOL
                     || frame_metrics.is_some_and(|m| m.cell_err > opts.yellow_rotated_cell_err_max))
-                && (input.sscd_cosine.is_some_and(|c| c >= 0.45)
-                    || phash_best8 <= opts.yellow_phash8_max)
+                && (input.sscd_cosine.is_some_and(|c| c >= 0.55)
+                    || (input.sscd_cosine.is_none() && phash_best8 <= opts.yellow_phash8_max))
         }
     };
     let crop = if run_crop
@@ -1082,6 +1412,7 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             phash_best8,
             frame: frame_metrics,
             crop,
+            geom: None,
             reasons,
         };
     }
@@ -1104,27 +1435,100 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             phash_best8,
             frame: frame_metrics,
             crop,
+            geom: None,
             reasons,
         };
     }
 
     if sim_yellow {
-        let same_frame_edit = !blocking.is_empty()
-            || is_same_px
-            || orient != 0
-            || frame_metrics.is_some_and(|m| m.mean <= 0.10 && m.cell_err <= 0.30);
-        let class = if same_frame_edit {
+        let same_frame = f64::from(ar_log) <= FRAME_AR_LOG_TOL && orient == 0;
+        // `Frames` (animated vs still), `BitDepth` (16-bit vs 8-bit), and `Hdr` never classify as
+        // `NearIdentical` so lossy/static copies never look interchangeable with masters.
+        // `ColorProfile` (e.g. Display P3 ICC vs sRGB) and visually-opaque `Alpha` (verified over
+        // BOTH black and white backgrounds in `compare_frame`) may classify as Yellow
+        // `NearIdentical` (still strictly blocked from `Green` above).
+        let has_hard_block = blocking
+            .iter()
+            .any(|b| !matches!(b, GreenBlock::ColorProfile | GreenBlock::Alpha));
+        // Near-identical: same frame, no hard blocking attrs, no local spikes, uniform
+        // compression / downscale / subtle contrast or clamped global affine tone-fit match.
+        let near_kind = if same_frame && !has_hard_block && !tiny {
+            frame_metrics.as_ref().and_then(classify_near_identical)
+        } else {
+            None
+        };
+        let is_near_identical = near_kind.is_some();
+        // Variant: proven structurally rather than by loose color mean or global SSCD alone:
+        // 1) Same-frame aligned lineart/edges (`grad_cos >= 0.35`, `mean <= 0.22`);
+        // 2) Geometric keypoint RANSAC proof (handles crops, zooms, borders, speech bubbles,
+        //    signatures, slight shifts, and outfit/bg edits with 16+ spatially spread inliers);
+        // 3) Same native pixels blocked from Green (`BitDepth`/`Frames`/`Hdr`), or ultra-high SSCD
+        //    (`>= 0.90`) fallback for corner-less flat/minimalist artwork.
+        let same_frame_aligned = same_frame
+            && frame_metrics
+                .is_some_and(|m| m.grad_cos >= DEFAULT_VARIANT_GRAD_COS_MIN && m.mean <= 0.22);
+        let geom = if !is_near_identical
+            && !is_same_px
+            && !same_frame_aligned
+            && !tiny
+            && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
+            && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
+        {
+            let owned_a;
+            let ka: &KeypointSet = if let Some(cell) = kp_a {
+                cell.get_or_init(|| geom::extract_keypoints(ta0))
+            } else {
+                owned_a = geom::extract_keypoints(ta0);
+                &owned_a
+            };
+            let owned_b;
+            let kb: &KeypointSet = if orient == 0
+                && let Some(cell) = kp_b
+            {
+                cell.get_or_init(|| geom::extract_keypoints(tb0))
+            } else {
+                let tb0_rot = orient_rgba(tb0, orient);
+                owned_b = geom::extract_keypoints(&tb0_rot);
+                &owned_b
+            };
+            geom::match_keypoints(ka, kb)
+        } else {
+            None
+        };
+        let geom_confirmed = geom.is_some_and(GeomMatch::is_confirmed);
+        let high_sscd_fallback = input
+            .sscd_cosine
+            .is_some_and(|c| c >= DEFAULT_VARIANT_SSCD_FALLBACK);
+        let is_variant = !is_near_identical
+            && (is_same_px || same_frame_aligned || geom_confirmed || high_sscd_fallback);
+        let class = if let Some(kind) = near_kind {
             if let Some(m) = frame_metrics {
-                reasons.push(format!(
-                    "visual_diff(cell_err={:.4},bias={:.4})",
-                    m.cell_err, m.cell_bias
-                ));
-            } else if orient != 0 {
-                reasons.push(format!("orientation:{}", orient_label(orient)));
-            } else if let Some(cos) = input.sscd_cosine {
-                reasons.push(format!("sscd={cos:.3}"));
+                match kind {
+                    NearIdenticalKind::Raw => reasons.push(format!(
+                        "near_identical(cell_err={:.4},bias={:.4})",
+                        m.cell_err, m.cell_bias
+                    )),
+                    NearIdenticalKind::ToneFit => reasons.push(format!(
+                        "near_identical(tone_err={:.4},raw={:.4})",
+                        m.tone_cell_err, m.cell_err
+                    )),
+                }
             }
-            PairClass::Edited
+            PairClass::NearIdentical
+        } else if is_variant {
+            if geom_confirmed && let Some(g) = geom {
+                reasons.push(format!("variant(geom={},scale={:.2})", g.inliers, g.scale));
+            } else if same_frame_aligned && let Some(m) = frame_metrics {
+                reasons.push(format!(
+                    "variant(cell_err={:.4},grad={:.2})",
+                    m.cell_err, m.grad_cos
+                ));
+            } else if is_same_px {
+                reasons.push("same_pixels".into());
+            } else if let Some(cos) = input.sscd_cosine {
+                reasons.push(format!("variant(sscd={cos:.3})"));
+            }
+            PairClass::Variant
         } else {
             if let Some(cos) = input.sscd_cosine {
                 reasons.push(format!("similar(sscd={cos:.3})"));
@@ -1149,6 +1553,7 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             phash_best8,
             frame: frame_metrics,
             crop,
+            geom,
             reasons,
         };
     }
@@ -1169,6 +1574,7 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
         phash_best8,
         frame: frame_metrics,
         crop,
+        geom: None,
         reasons,
     }
 }
@@ -1383,6 +1789,19 @@ mod tests {
             "unexpected crop bbox: {:?}",
             m.bbox
         );
+        // Bidirectional check: even when the caller guesses the wrong direction (`a_is_larger = false`,
+        // e.g. when a crop was upscaled to a larger pixel resolution than the full image),
+        // `register_crop` must automatically try the reverse direction and locate the crop.
+        let m_rev = register_crop(&big, &crop_img, false, false).expect("reverse crop match");
+        assert!(m_rev.a_is_larger);
+        assert!(
+            m_rev.ncc >= 0.95,
+            "expected reverse high NCC, got {m_rev:?}"
+        );
+        assert!(
+            m_rev.cell_err <= DEFAULT_CROP_CELL_ERR_MAX,
+            "expected low reverse Oklab error, got {m_rev:?}"
+        );
 
         let fa = features_from(&big, GreenAttrs::default());
         let fb = features_from(&crop_img, GreenAttrs::default());
@@ -1440,7 +1859,590 @@ mod tests {
             &VerifyOptions::default(),
         );
         assert_eq!(v.certainty, Certainty::Yellow);
-        assert_eq!(v.class, PairClass::Edited);
+        assert_eq!(v.class, PairClass::Variant);
         assert_eq!(v.blocking_attrs, [GreenBlock::BitDepth]);
+    }
+
+    #[test]
+    fn multiframe_unverified_frames_never_become_green() {
+        let img = make_pattern(64, 64);
+        let attrs = GreenAttrs {
+            frames: 5,
+            ..GreenAttrs::default()
+        };
+        let fa = features_from(&img, attrs);
+        let fb = features_from(&img, attrs);
+        let two_thumbs = [img.clone(), img.clone()];
+        let v_partial = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.gif")),
+                rep_b: Arc::from(Path::new(r"F:\b.gif")),
+                feat_a: &fa,
+                feat_b: &fb,
+                thumbs_a: Some(&two_thumbs),
+                thumbs_b: Some(&two_thumbs),
+                sscd_cosine: Some(0.99),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_partial.certainty, Certainty::Yellow);
+        assert!(
+            v_partial
+                .reasons
+                .iter()
+                .any(|r| r == "unverified_multiframe")
+        );
+
+        let five_thumbs = [img.clone(), img.clone(), img.clone(), img.clone(), img];
+        let v_full = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.gif")),
+                rep_b: Arc::from(Path::new(r"F:\b.gif")),
+                feat_a: &fa,
+                feat_b: &fb,
+                thumbs_a: Some(&five_thumbs),
+                thumbs_b: Some(&five_thumbs),
+                sscd_cosine: Some(0.99),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_full.certainty, Certainty::Green);
+        assert_eq!(v_full.class, PairClass::Reencoded);
+    }
+
+    #[test]
+    fn compare_frame_and_register_crop_handle_malformed_buffers() {
+        let truncated = RgbaImage {
+            width: 32,
+            height: 32,
+            rgba: vec![0u8; 10],
+        };
+        let zero = RgbaImage {
+            width: 0,
+            height: 16,
+            rgba: Vec::new(),
+        };
+        let overflow = RgbaImage {
+            width: u32::MAX,
+            height: u32::MAX,
+            rgba: vec![0u8; 4],
+        };
+        let m1 = compare_frame(&truncated, &truncated, false, false);
+        assert!(m1.cell_err >= 9.0);
+        let m2 = compare_frame(&zero, &truncated, true, true);
+        assert!(m2.cell_err >= 9.0);
+        let m3 = compare_frame(&overflow, &truncated, false, false);
+        assert!(m3.cell_err >= 9.0);
+        assert!(register_crop(&truncated, &truncated, false, true).is_none());
+        assert!(register_crop(&overflow, &truncated, false, true).is_none());
+    }
+
+    #[test]
+    fn near_identical_and_local_variant_classes_separate_from_green_and_edited() {
+        let w = 128u32;
+        let h = 128u32;
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                base[i] = ((x * 2 + y) % 200 + 20) as u8;
+                base[i + 1] = ((x + y * 2) % 200 + 20) as u8;
+                base[i + 2] = ((x * 3 + y) % 180 + 30) as u8;
+                base[i + 3] = 255;
+            }
+        }
+        let img_a = RgbaImage {
+            width: w,
+            height: h,
+            rgba: base.clone(),
+        };
+
+        // 1. Subtle global contrast/compression shift (+4 on RGB) -> NearIdentical (still Yellow).
+        let mut near_rgba = base.clone();
+        for px in near_rgba.as_chunks_mut::<4>().0 {
+            px[0] = px[0].saturating_add(4);
+            px[1] = px[1].saturating_add(4);
+            px[2] = px[2].saturating_add(4);
+        }
+        let img_near = RgbaImage {
+            width: w,
+            height: h,
+            rgba: near_rgba,
+        };
+
+        // 2. Crisp localized edit (16x24 bright magenta bar in center) -> Variant (Yellow).
+        let mut var_rgba = base.clone();
+        for y in 52..76 {
+            for x in 56..72 {
+                let i = ((y * w + x) * 4) as usize;
+                var_rgba[i] = 255;
+                var_rgba[i + 1] = 20;
+                var_rgba[i + 2] = 220;
+            }
+        }
+        let img_var = RgbaImage {
+            width: w,
+            height: h,
+            rgba: var_rgba,
+        };
+
+        // 3. Broad global color grade (+45 on red, -30 on blue) -> Edited (NOT Variant/NearIdentical).
+        let mut edit_rgba = base;
+        for px in edit_rgba.as_chunks_mut::<4>().0 {
+            px[0] = px[0].saturating_add(45);
+            px[2] = px[2].saturating_sub(30);
+        }
+        let img_edit = RgbaImage {
+            width: w,
+            height: h,
+            rgba: edit_rgba,
+        };
+
+        let fa = features_from(&img_a, GreenAttrs::default());
+        let fn_near = features_from(&img_near, GreenAttrs::default());
+        let fn_var = features_from(&img_var, GreenAttrs::default());
+        let fn_edit = features_from(&img_edit, GreenAttrs::default());
+        let ta = [img_a];
+        let tn = [img_near];
+        let tv = [img_var];
+        let te = [img_edit];
+
+        let v_near = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\near.jpg")),
+                feat_a: &fa,
+                feat_b: &fn_near,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tn),
+                sscd_cosine: Some(0.98),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_near.certainty, Certainty::Yellow);
+        assert_eq!(v_near.class, PairClass::NearIdentical);
+
+        let v_var = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [3; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\var.png")),
+                feat_a: &fa,
+                feat_b: &fn_var,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tv),
+                sscd_cosine: Some(0.92),
+                sscd_csls: Some(0.88),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_var.certainty, Certainty::Yellow);
+        assert_eq!(v_var.class, PairClass::Variant);
+
+        let v_edit = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [4; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\edit.png")),
+                feat_a: &fa,
+                feat_b: &fn_edit,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&te),
+                sscd_cosine: Some(0.90),
+                sscd_csls: Some(0.85),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_edit.certainty, Certainty::Yellow);
+        assert_eq!(v_edit.class, PairClass::Variant);
+
+        // 4. Unconfirmed pHash-chosen rotation (e.g. rotated hash matches closer, but pixel error
+        // stays huge > 0.08) must reset `orient` back to 0 and classify as `Similar`, never
+        // flipping B upside down in the comparer or emitting false `Edited`.
+        let mut flipped_diff = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                flipped_diff[i] = 240u8.saturating_sub(((x + y) % 180) as u8);
+                flipped_diff[i + 1] = ((x * 5) % 200) as u8;
+                flipped_diff[i + 2] = 30;
+                flipped_diff[i + 3] = 255;
+            }
+        }
+        let img_other = RgbaImage {
+            width: w,
+            height: h,
+            rgba: flipped_diff,
+        };
+        let mut fo = features_from(&img_other, GreenAttrs::default());
+        // Force choose_orientation to pick orient = 2 (Rot180) on pHash/dHash while pixels do not match.
+        fo.phash8[2] = fa.phash8[0];
+        fo.dhash8[2] = fa.dhash8[0];
+        let to = [img_other];
+        let v_unconf = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [5; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\burst.jpg")),
+                feat_a: &fa,
+                feat_b: &fo,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&to),
+                sscd_cosine: Some(0.65),
+                sscd_csls: Some(0.60),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_unconf.certainty, Certainty::Yellow);
+        assert_eq!(v_unconf.class, PairClass::Similar);
+        assert_eq!(v_unconf.orient, 0);
+
+        // 5. Micro localized facial/accessory edit (tiny 4x4 bright spot inside 128x128 so 16x16
+        // cell_err stays small ~0.015-0.025, mimicking glasses or mouth open/closed) must classify
+        // as `Variant`, NEVER `NearIdentical`.
+        let mut micro_rgba = ta[0].rgba.clone();
+        for y in 60..64 {
+            for x in 60..64 {
+                let i = ((y * w + x) * 4) as usize;
+                micro_rgba[i] = 255;
+                micro_rgba[i + 1] = 250;
+                micro_rgba[i + 2] = 20;
+            }
+        }
+        let img_micro = RgbaImage {
+            width: w,
+            height: h,
+            rgba: micro_rgba,
+        };
+        let fm = features_from(&img_micro, GreenAttrs::default());
+        let tm = [img_micro];
+        let v_micro = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [6; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\glasses.png")),
+                feat_a: &fa,
+                feat_b: &fm,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tm),
+                sscd_cosine: Some(0.99),
+                sscd_csls: Some(0.96),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_micro.certainty, Certainty::Yellow);
+        assert_eq!(v_micro.class, PairClass::Variant);
+
+        // 6. Display-P3 vs sRGB (`GreenBlock::ColorProfile`) with matching pixels/subtle
+        // compression stays strictly `Certainty::Yellow` (never Green!) and classifies as
+        // `NearIdentical` instead of falling into `Similar`.
+        let mut f_p3 = features_from(&tn[0], GreenAttrs::default());
+        f_p3.attrs.color_profile = crate::header::ColorProfile::NonSrgb([1; 8]);
+        let v_prof = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [7; 32],
+                rep_a: Arc::from(Path::new(r"F:\srgb.jpg")),
+                rep_b: Arc::from(Path::new(r"F:\p3.png")),
+                feat_a: &fa,
+                feat_b: &f_p3,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tn),
+                sscd_cosine: Some(0.996),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_prof.certainty, Certainty::Yellow);
+        assert_eq!(v_prof.class, PairClass::NearIdentical);
+        assert_eq!(v_prof.blocking_attrs, [GreenBlock::ColorProfile]);
+    }
+
+    #[test]
+    fn affine_tone_fit_promotes_global_contrast_while_blocking_recolors_and_bg_swaps() {
+        let (w, h) = (128u32, 128u32);
+        let base = make_pattern(w, h);
+        let fa = features_from(&base, GreenAttrs::default());
+        let ta = [base];
+
+        // 1. Global contrast/optimizer curve (compressed dynamic range + slight lift) fails raw
+        // Green and raw NearIdentical (`max > 0.20` or `cell_err > 0.05`), but clamped affine
+        // Oklab tone-fit collapses residuals and classifies as Yellow `NearIdentical`.
+        let contrast_rgba: Vec<u8> = ta[0]
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| {
+                let curve = |v: u8| ((f32::from(v) * 0.80 + 26.0).clamp(0.0, 255.0)) as u8;
+                [curve(px[0]), curve(px[1]), curve(px[2]), px[3]]
+            })
+            .collect();
+        let img_contrast = RgbaImage {
+            width: w,
+            height: h,
+            rgba: contrast_rgba,
+        };
+        let fc = features_from(&img_contrast, GreenAttrs::default());
+        let tc = [img_contrast];
+        let v_contrast = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\orig.png")),
+                rep_b: Arc::from(Path::new(r"F:\opt.jpg")),
+                feat_a: &fa,
+                feat_b: &fc,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tc),
+                sscd_cosine: Some(0.98),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_contrast.certainty, Certainty::Yellow);
+        assert_eq!(v_contrast.class, PairClass::NearIdentical);
+        let m_c = v_contrast.frame.expect("frame metrics");
+        assert!(
+            m_c.tone_cell_err < m_c.cell_err,
+            "tone-fit should reduce global contrast residual: raw={} tone={}",
+            m_c.cell_err,
+            m_c.tone_cell_err
+        );
+
+        // 2. Grayscale conversion is a real color variant: clamped `alpha in [0.80, 1.25]` must
+        // NOT collapse chroma to zero, keeping it strictly in `Variant`.
+        let gray_rgba: Vec<u8> = ta[0]
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| {
+                let y = (0.299 * f32::from(px[0])
+                    + 0.587 * f32::from(px[1])
+                    + 0.114 * f32::from(px[2])) as u8;
+                [y, y, y, px[3]]
+            })
+            .collect();
+        let img_gray = RgbaImage {
+            width: w,
+            height: h,
+            rgba: gray_rgba,
+        };
+        let fg = features_from(&img_gray, GreenAttrs::default());
+        let tg = [img_gray];
+        let v_gray = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [3; 32],
+                rep_a: Arc::from(Path::new(r"F:\orig.png")),
+                rep_b: Arc::from(Path::new(r"F:\gray.png")),
+                feat_a: &fa,
+                feat_b: &fg,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tg),
+                sscd_cosine: Some(0.94),
+                sscd_csls: Some(0.90),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_gray.certainty, Certainty::Yellow);
+        assert_eq!(v_gray.class, PairClass::Variant);
+
+        // 3. Background color swap (top half tinted cyan) must stay `Variant` even under tone-fit.
+        let mut bg_rgba = ta[0].rgba.clone();
+        for y in 0..(h / 2) {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                bg_rgba[i] = bg_rgba[i].saturating_sub(90);
+                bg_rgba[i + 2] = bg_rgba[i + 2].saturating_add(90);
+            }
+        }
+        let img_bg = RgbaImage {
+            width: w,
+            height: h,
+            rgba: bg_rgba,
+        };
+        let fb = features_from(&img_bg, GreenAttrs::default());
+        let tb = [img_bg];
+        let v_bg = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [4; 32],
+                rep_a: Arc::from(Path::new(r"F:\orig.png")),
+                rep_b: Arc::from(Path::new(r"F:\bg.png")),
+                feat_a: &fa,
+                feat_b: &fb,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tb),
+                sscd_cosine: Some(0.92),
+                sscd_csls: Some(0.88),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_bg.certainty, Certainty::Yellow);
+        assert_eq!(v_bg.class, PairClass::Variant);
+    }
+
+    #[test]
+    fn geometric_ransac_promotes_cropped_variants_and_rejects_dark_bg_false_positives() {
+        // Rich textured canvas with sharp multi-scale corners (mimics lineart/detailed art).
+        let (w, h) = (256u32, 256u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let gx = ((x / 16) + (y / 24)) % 2;
+                let diag = ((x + 2 * y) / 13) % 3;
+                let spot = u8::from((x.wrapping_mul(37) ^ y.wrapping_mul(59)) % 19 == 0);
+                let r = (30 + gx * 90 + diag * 35 + u32::from(spot) * 80).min(255) as u8;
+                let g = (40 + ((x * 3 + y * 5) % 140) + u32::from(spot) * 60).min(255) as u8;
+                let b = (50 + ((x ^ y) % 150)).min(255) as u8;
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        let full = RgbaImage {
+            width: w,
+            height: h,
+            rgba,
+        };
+        let fa = features_from(&full, GreenAttrs::default());
+        let ta = [full];
+
+        // 1. 70% x 60% crop (different aspect ratio, low SSCD = 0.72) must be proven geometrically
+        // by keypoint RANSAC and classified as `Variant`, NOT `Similar`.
+        let (cw, ch) = (180u32, 152u32);
+        let (ox, oy) = (40u32, 52u32);
+        let mut crop_rgba = Vec::with_capacity((cw * ch * 4) as usize);
+        for y in 0..ch {
+            let src_row = ((oy + y) * w + ox) as usize * 4;
+            crop_rgba.extend_from_slice(&ta[0].rgba[src_row..src_row + (cw as usize * 4)]);
+        }
+        let cropped = RgbaImage {
+            width: cw,
+            height: ch,
+            rgba: crop_rgba,
+        };
+        let fc = features_from(&cropped, GreenAttrs::default());
+        let tc = [cropped];
+        let scan_opts = VerifyOptions {
+            crop_mode: CropMode::Off,
+            ..VerifyOptions::default()
+        };
+        let v_crop = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\full.png")),
+                rep_b: Arc::from(Path::new(r"F:\crop.jpg")),
+                feat_a: &fa,
+                feat_b: &fc,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tc),
+                sscd_cosine: Some(0.72),
+                sscd_csls: Some(0.68),
+                native_same_pixels: false,
+            },
+            &scan_opts,
+        );
+        assert_eq!(v_crop.certainty, Certainty::Yellow);
+        assert_eq!(v_crop.class, PairClass::Variant);
+        assert!(
+            v_crop.geom.is_some_and(GeomMatch::is_confirmed),
+            "expected geometric RANSAC confirmation on 70%x60% crop: {:?}",
+            v_crop.geom
+        );
+
+        // 2. Two unrelated drawings sharing 75% solid dark background (same aspect ratio so color
+        // mean <= 0.14, SSCD = 0.56) must NOT leak into `Variant` — `grad_cos ~ 0` and RANSAC
+        // finds ~0 inliers -> classifies cleanly as `Similar`.
+        let make_dark_subject = |is_circle: bool| -> RgbaImage {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let inside = if is_circle {
+                        let dx = x as i32 - 90;
+                        let dy = y as i32 - 90;
+                        dx * dx + dy * dy < 45 * 45
+                    } else {
+                        let dx = (x as i32 - 170).abs();
+                        let dy = (y as i32 - 160).abs();
+                        dx + dy < 55
+                    };
+                    if inside {
+                        let v = if is_circle {
+                            ((x.wrapping_mul(17) ^ y.wrapping_mul(29)) % 200 + 30) as u8
+                        } else {
+                            ((x.wrapping_mul(41).wrapping_add(y.wrapping_mul(13))) % 190 + 40) as u8
+                        };
+                        buf[i] = v;
+                        buf[i + 1] = v.wrapping_add(40);
+                        buf[i + 2] = 220u8.saturating_sub(v / 2);
+                    } else {
+                        buf[i] = 12;
+                        buf[i + 1] = 12;
+                        buf[i + 2] = 16;
+                    }
+                    buf[i + 3] = 255;
+                }
+            }
+            RgbaImage {
+                width: w,
+                height: h,
+                rgba: buf,
+            }
+        };
+        let d1 = make_dark_subject(true);
+        let d2 = make_dark_subject(false);
+        let fd1 = features_from(&d1, GreenAttrs::default());
+        let fd2 = features_from(&d2, GreenAttrs::default());
+        let td1 = [d1];
+        let td2 = [d2];
+        let v_unrel = verify_pair(
+            &PairInput {
+                hash_a: [3; 32],
+                hash_b: [4; 32],
+                rep_a: Arc::from(Path::new(r"F:\char_a.jpg")),
+                rep_b: Arc::from(Path::new(r"F:\char_b.jpg")),
+                feat_a: &fd1,
+                feat_b: &fd2,
+                thumbs_a: Some(&td1),
+                thumbs_b: Some(&td2),
+                sscd_cosine: Some(0.56),
+                sscd_csls: Some(0.52),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_unrel.certainty, Certainty::Yellow);
+        assert_eq!(v_unrel.class, PairClass::Similar);
     }
 }

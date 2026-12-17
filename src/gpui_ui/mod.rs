@@ -1,0 +1,2529 @@
+//! GPUI Kit 1.0.0 desktop front end over [`crate::workspace::ReviewWorkspace`] (ADR 0002).
+//!
+//! All review state, safety invariants (`disposed_keys`, last-survivor guard, Folder A x Folder B
+//! downgrade gate), SQLite session persistence, metadata inspection, and scan-job validation live
+//! in UI-agnostic Rust modules (`workspace`, `engine`, `session`, `actions`, `comparer`, `header`,
+//! `i18n`). This module binds GPUI Kit components, keybindings, virtualized lists, and GPU
+//! `RenderImage` previews to [`ReviewWorkspace`].
+
+mod comparer;
+mod lists;
+mod settings;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress as UiProgress;
+use gpui_kit::component::sidebar::{
+    Sidebar, SidebarCollapsible, SidebarFooter, SidebarHeader, SidebarItem as _, SidebarMenu,
+    SidebarMenuItem, SidebarToggleButton,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Collapsible as _, Disableable as _, IconName, Side, Sizable as _,
+    StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Bounds, Context, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Point, Render, RenderImage,
+    ScrollStrategy, SharedString, Styled as _, Subscription, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, px, size,
+};
+use image::{Frame, RgbaImage as ImgRgba};
+
+use crate::actions::{self, ActionBackend as _, ActionKind, EntryStatus, RealActionBackend};
+use crate::comparer::{self as cmp, CompareMode};
+use crate::decode::RgbaImage;
+use crate::engine::{self, Progress as ScanProgress};
+use crate::groups::GreenGroup;
+use crate::header::{self, CopyMetadata};
+use crate::i18n::{self, Lang};
+use crate::paths::path_key;
+use crate::session::{Decision, YellowCategory};
+use crate::verify;
+use crate::workspace::{
+    self, CacheStats, FlatCopySlot, GITHUB_RELEASES_URL, GITHUB_REPO_URL, ReviewWorkspace,
+    UiOptions, WorkspaceConfig, open_external_url,
+};
+
+const KEY_CONTEXT: &str = "MediadiffWorkspace";
+
+actions!(
+    mediadiff,
+    [
+        SelectPrev,
+        SelectNext,
+        ToggleBlink,
+        ToggleDiffMap,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        ToggleReviewed
+    ]
+);
+
+/// Registers all workspace keyboard shortcuts in GPUI's global keymap.
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, Some(KEY_CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("b", ToggleBlink, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-b", ToggleBlink, Some(KEY_CONTEXT)),
+        KeyBinding::new("d", ToggleDiffMap, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-d", ToggleDiffMap, Some(KEY_CONTEXT)),
+        KeyBinding::new("=", ZoomIn, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-=", ZoomIn, Some(KEY_CONTEXT)),
+        KeyBinding::new("+", ZoomIn, Some(KEY_CONTEXT)),
+        KeyBinding::new("-", ZoomOut, Some(KEY_CONTEXT)),
+        KeyBinding::new("0", ZoomReset, Some(KEY_CONTEXT)),
+        KeyBinding::new("r", ToggleReviewed, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-r", ToggleReviewed, Some(KEY_CONTEXT)),
+    ]);
+}
+
+/// Active top-level navigation page (Windows 11 Fluent left `Sidebar` layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavTab {
+    Green = 0,
+    Yellow = 1,
+    Folders = 2,
+    History = 3,
+    Settings = 4,
+}
+
+/// Root GPUI view entity wrapping the UI-agnostic [`ReviewWorkspace`].
+pub(crate) struct WorkspaceView {
+    pub(crate) ws: ReviewWorkspace,
+    pub(crate) active_tab: NavTab,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) green_scroll: UniformListScrollHandle,
+    pub(crate) yellow_scroll: UniformListScrollHandle,
+    pub(crate) folder_scroll: UniformListScrollHandle,
+    pub(crate) member_scroll: UniformListScrollHandle,
+    pub(crate) status_text: String,
+    pub(crate) error_banner: Option<String>,
+    pub(crate) busy_action: bool,
+    pub(crate) dialog_open: bool,
+    pub(crate) busy_visible: bool,
+    pub(crate) busy_indeterminate: bool,
+    pub(crate) busy_progress: f32,
+    pub(crate) busy_percent: String,
+    pub(crate) preview_loading: bool,
+    pub(crate) preview_gen: Arc<AtomicU64>,
+    pub(crate) left_img: Option<Arc<RenderImage>>,
+    pub(crate) right_img: Option<Arc<RenderImage>>,
+    pub(crate) diff_img: Option<Arc<RenderImage>>,
+    pub(crate) left_caption: String,
+    pub(crate) right_caption: String,
+    pub(crate) compare_reason: String,
+    pub(crate) pan_dragging: bool,
+    pub(crate) pan_did_drag: bool,
+    pub(crate) pan_last_pos: Option<Point<Pixels>>,
+    pub(crate) cache_stats: CacheStats,
+    pub(crate) model_status: String,
+    pub(crate) update_status: String,
+    pub(crate) cached_extra_bytes: u64,
+    pub(crate) cached_pending: (u64, u64),
+    pub(crate) cached_yellow_pending: (u64, u64),
+    pub(crate) active_flat_copies: Vec<FlatCopySlot>,
+    pub(crate) active_yellow_flat: Vec<FlatCopySlot>,
+    pub(crate) _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for WorkspaceView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.ws.scan_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.preview_gen.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Focusable for WorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl WorkspaceView {
+    fn new(opts: &UiOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ws = ReviewWorkspace::new(&WorkspaceConfig {
+            cache_path: opts.cache_path.clone(),
+            model_path: opts.model_path.clone(),
+            session_path: opts.initial_session.clone(),
+            lang: opts.lang,
+        });
+        let cache_stats = CacheStats {
+            path: ws.cache_path.clone(),
+            exists: false,
+            size_bytes: 0,
+            file_rows: 0,
+            feature_rows: 0,
+        };
+        let model_status = ws.model_status_text();
+        let status_text = i18n::labels(opts.lang).status_ready.to_owned();
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let focus_sub = cx.on_focus_lost(window, |this, window, cx| {
+            if !this.dialog_open {
+                window.focus(&this.focus_handle, cx);
+            }
+        });
+
+        let mut view = Self {
+            ws,
+            active_tab: NavTab::Green,
+            sidebar_collapsed: false,
+            focus_handle,
+            green_scroll: UniformListScrollHandle::new(),
+            yellow_scroll: UniformListScrollHandle::new(),
+            folder_scroll: UniformListScrollHandle::new(),
+            member_scroll: UniformListScrollHandle::new(),
+            status_text,
+            error_banner: None,
+            busy_action: false,
+            dialog_open: false,
+            busy_visible: false,
+            busy_indeterminate: false,
+            busy_progress: 0.0,
+            busy_percent: String::new(),
+            preview_loading: false,
+            preview_gen: Arc::new(AtomicU64::new(0)),
+            left_img: None,
+            right_img: None,
+            diff_img: None,
+            left_caption: String::new(),
+            right_caption: String::new(),
+            compare_reason: String::new(),
+            pan_dragging: false,
+            pan_did_drag: false,
+            pan_last_pos: None,
+            cache_stats,
+            model_status,
+            update_status: String::new(),
+            cached_extra_bytes: 0,
+            cached_pending: (0, 0),
+            cached_yellow_pending: (0, 0),
+            active_flat_copies: Vec::new(),
+            active_yellow_flat: Vec::new(),
+            _subscriptions: vec![focus_sub],
+        };
+
+        view.refresh_settings_meta_async(cx);
+        if let Some(sess_path) = opts.initial_session.clone() {
+            view.start_session_load(sess_path, cx);
+        }
+        view
+    }
+
+    pub(crate) fn busy_active(&self) -> bool {
+        self.ws.loading_session
+            || self.ws.scan_cancel.is_some()
+            || self.busy_action
+            || self.dialog_open
+    }
+
+    pub(crate) fn refresh_cached_counts(&mut self) {
+        self.cached_extra_bytes = self
+            .ws
+            .green_groups
+            .iter()
+            .map(GreenGroup::extra_bytes)
+            .sum();
+        self.cached_pending = self.ws.pending_discard_counts();
+        self.cached_yellow_pending = self.ws.pending_yellow_discard_counts();
+    }
+
+    pub(crate) fn refresh_active_flat(&mut self) {
+        self.active_flat_copies = self.ws.flatten_active_group_copies();
+        self.active_yellow_flat = self.ws.flatten_active_yellow_copies();
+    }
+
+    fn set_error(&mut self, msg: String) {
+        self.status_text.clone_from(&msg);
+        self.error_banner = Some(msg);
+    }
+
+    fn clear_error(&mut self) {
+        self.error_banner = None;
+    }
+
+    fn summary_badge(&self) -> String {
+        if self.ws.green_groups.is_empty() && self.ws.yellow_groups.is_empty() {
+            return String::new();
+        }
+        if self.ws.lang == Lang::PtBr {
+            format!(
+                "{} verdes ({})  •  {} amarelos",
+                self.ws.green_groups.len(),
+                i18n::format_bytes(self.cached_extra_bytes),
+                self.ws.yellow_groups.len()
+            )
+        } else {
+            format!(
+                "{} green ({})  •  {} yellow",
+                self.ws.green_groups.len(),
+                i18n::format_bytes(self.cached_extra_bytes),
+                self.ws.yellow_groups.len()
+            )
+        }
+    }
+
+    fn refresh_settings_meta_async(&mut self, cx: &mut Context<Self>) {
+        self.model_status = self.ws.model_status_text();
+        let cache_path = self.ws.cache_path.clone();
+        cx.spawn(async move |this, cx| {
+            let stats = cx
+                .background_executor()
+                .spawn(async move { workspace::inspect_cache_stats_at(&cache_path) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.cache_stats = stats;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        self.ws.active_crop = None;
+        self.ws.zoom.reset();
+        match tab {
+            NavTab::Green | NavTab::Yellow => self.schedule_comparer_refresh(cx),
+            NavTab::Folders => {
+                self.preview_gen.fetch_add(1, Ordering::Relaxed);
+                self.preview_loading = false;
+                let _ = self.ws.recompute_folder_preview();
+            }
+            NavTab::Settings => {
+                self.preview_gen.fetch_add(1, Ordering::Relaxed);
+                self.preview_loading = false;
+                self.refresh_settings_meta_async(cx);
+            }
+            NavTab::History => {
+                self.preview_gen.fetch_add(1, Ordering::Relaxed);
+                self.preview_loading = false;
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_language(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.set_language_in_window(lang, None, cx);
+    }
+
+    pub(crate) fn set_language_in_window(
+        &mut self,
+        lang: Lang,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_ready = i18n::labels(self.ws.lang).status_ready;
+        self.ws.lang = lang;
+        if let Some(w) = window {
+            w.set_window_title(i18n::labels(lang).app_title);
+        }
+        if self.status_text == prev_ready {
+            i18n::labels(lang)
+                .status_ready
+                .clone_into(&mut self.status_text);
+        }
+        if !self.update_status.is_empty() {
+            self.update_status = Self::format_update_notice(lang);
+        }
+        self.refresh_active_flat();
+        self.refresh_settings_meta_async(cx);
+        if matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            self.schedule_comparer_refresh(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_green_group(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.ws.select_green(idx) {
+            self.green_scroll
+                .scroll_to_item(idx, ScrollStrategy::Nearest);
+            self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.refresh_active_flat();
+            self.schedule_comparer_refresh(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_yellow_filter(
+        &mut self,
+        filter: Option<YellowCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws.set_yellow_filter(filter);
+        self.yellow_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh_active_flat();
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn select_yellow_alert(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.ws.select_yellow(idx) {
+            self.yellow_scroll
+                .scroll_to_item(idx, ScrollStrategy::Nearest);
+            self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.refresh_active_flat();
+            self.schedule_comparer_refresh(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        match self.active_tab {
+            NavTab::Green => {
+                if let Some(next) = self.ws.step_green(delta) {
+                    self.green_scroll
+                        .scroll_to_item(next, ScrollStrategy::Nearest);
+                    self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    self.refresh_active_flat();
+                    self.schedule_comparer_refresh(cx);
+                    cx.notify();
+                }
+            }
+            NavTab::Yellow => {
+                if let Some(next) = self.ws.step_yellow(delta) {
+                    self.yellow_scroll
+                        .scroll_to_item(next, ScrollStrategy::Nearest);
+                    self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    self.refresh_active_flat();
+                    self.schedule_comparer_refresh(cx);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Left-click on member row `midx`: assigns it as `[B]` (swapping with `[A]` if clicked on
+    /// the current `[A]` row so the comparer never shows identical `A == B` slots).
+    pub(crate) fn select_member_compare(&mut self, midx: usize, cx: &mut Context<Self>) {
+        match self.active_tab {
+            NavTab::Green => {
+                let len = self.active_flat_copies.len();
+                if len < 2 {
+                    return;
+                }
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_left_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_left_member,
+                        &mut self.ws.selected_member,
+                    );
+                } else {
+                    self.ws.selected_member = clamped;
+                }
+            }
+            NavTab::Yellow => {
+                let len = self.active_yellow_flat.len();
+                if len < 2 {
+                    return;
+                }
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_yellow_left_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_yellow_left_member,
+                        &mut self.ws.selected_yellow_member,
+                    );
+                } else {
+                    self.ws.selected_yellow_member = clamped;
+                }
+            }
+            _ => return,
+        }
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
+    /// Right-click on member row `midx`: assigns it as `[A]` (swapping with `[B]` if clicked on
+    /// the current `[B]` row), letting users compare any two variants `B` vs `C` freely.
+    pub(crate) fn select_member_compare_a(&mut self, midx: usize, cx: &mut Context<Self>) {
+        match self.active_tab {
+            NavTab::Green => {
+                let len = self.active_flat_copies.len();
+                if len < 2 {
+                    return;
+                }
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_left_member,
+                        &mut self.ws.selected_member,
+                    );
+                } else {
+                    self.ws.selected_left_member = clamped;
+                }
+            }
+            NavTab::Yellow => {
+                let len = self.active_yellow_flat.len();
+                if len < 2 {
+                    return;
+                }
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_yellow_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_yellow_left_member,
+                        &mut self.ws.selected_yellow_member,
+                    );
+                } else {
+                    self.ws.selected_yellow_left_member = clamped;
+                }
+            }
+            _ => return,
+        }
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_member_decision(
+        &mut self,
+        midx: usize,
+        dec: Decision,
+        cx: &mut Context<Self>,
+    ) {
+        let res = match self.active_tab {
+            NavTab::Green => self.ws.set_member_decision(midx, dec),
+            NavTab::Yellow => self.ws.set_yellow_member_decision(midx, dec),
+            _ => return,
+        };
+        match res {
+            Ok(()) => {
+                self.clear_error();
+                self.refresh_cached_counts();
+            }
+            Err(msg) => self.set_error(msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_reviewed(&mut self, cx: &mut Context<Self>) {
+        let res = match self.active_tab {
+            NavTab::Green => self.ws.toggle_active_green_reviewed(),
+            NavTab::Yellow => self.ws.toggle_active_yellow_reviewed(),
+            _ => Ok(false),
+        };
+        match res {
+            Ok(true) => {
+                self.clear_error();
+                cx.notify();
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                self.set_error(msg);
+                cx.notify();
+            }
+        }
+    }
+
+    fn auto_select_best(&mut self, cx: &mut Context<Self>) {
+        match self.ws.auto_select_best() {
+            Ok(count) => {
+                self.clear_error();
+                self.refresh_cached_counts();
+                self.status_text = if self.ws.lang == Lang::PtBr {
+                    format!(
+                        "Seleção automática aplicada: {count} cópia(s) marcada(s) para descarte (melhor qualidade mantida)."
+                    )
+                } else {
+                    format!(
+                        "Auto-selection applied: {count} copy/copies marked for disposal (best quality kept)."
+                    )
+                };
+            }
+            Err(e) => self.set_error(e),
+        }
+        cx.notify();
+    }
+
+    fn auto_select_yellow_best(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() || self.active_tab != NavTab::Yellow {
+            return;
+        }
+        let target_cat = self
+            .ws
+            .yellow_filter
+            .unwrap_or(YellowCategory::NearIdentical);
+        let uncached = self.ws.uncached_yellow_category_paths(target_cat);
+        let lang = self.ws.lang;
+        let labels = i18n::labels(lang);
+        let cat_lbl = match target_cat {
+            YellowCategory::NearIdentical => labels.badge_near_identical,
+            YellowCategory::Variant => labels.badge_variant,
+            YellowCategory::Similar => labels.badge_similar,
+        };
+        if uncached.is_empty() {
+            match self.ws.apply_yellow_auto_select_best(target_cat) {
+                Ok((groups, disc)) => {
+                    self.clear_error();
+                    self.refresh_cached_counts();
+                    self.status_text = if lang == Lang::PtBr {
+                        format!(
+                            "Auto-seleção aplicada em {cat_lbl}: {disc} cópia(s) marcada(s) em {groups} grupo(s) (maior resolução/tamanho mantido)."
+                        )
+                    } else {
+                        format!(
+                            "Auto-selection applied in {cat_lbl}: {disc} copy/copies marked across {groups} group(s) (highest resolution/size kept)."
+                        )
+                    };
+                }
+                Err(e) => self.set_error(e),
+            }
+            cx.notify();
+            return;
+        }
+
+        self.clear_error();
+        self.busy_action = true;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!(
+                "Lendo resolução/tamanho de {} arquivo(s) em {cat_lbl}...",
+                uncached.len()
+            )
+        } else {
+            format!(
+                "Inspecting resolution/size of {} file(s) in {cat_lbl}...",
+                uncached.len()
+            )
+        };
+        cx.notify();
+
+        type MetaRow = (String, Option<u64>, Option<u64>, Option<CopyMetadata>);
+        cx.spawn(async move |this, cx| {
+            let rows: Vec<MetaRow> = cx
+                .background_executor()
+                .spawn(async move {
+                    uncached
+                        .into_iter()
+                        .map(|mp| {
+                            let mt = workspace::file_mtime_secs(&mp);
+                            let sz = std::fs::metadata(&mp).ok().map(|m| m.len());
+                            let cm = header::inspect_file_metadata(&mp);
+                            (path_key(&mp), mt, sz, cm)
+                        })
+                        .collect()
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                view.busy_visible = false;
+                for (k, mt, sz, cm) in rows {
+                    view.ws.mtime_cache.insert(k.clone(), mt);
+                    view.ws.file_size_cache.insert(k.clone(), sz);
+                    view.ws.metadata_cache.insert(k, cm);
+                }
+                match view.ws.apply_yellow_auto_select_best(target_cat) {
+                    Ok((groups, disc)) => {
+                        view.clear_error();
+                        view.refresh_cached_counts();
+                        view.refresh_active_flat();
+                        view.render_zoomed_from_cache();
+                        view.status_text = if lang == Lang::PtBr {
+                            format!(
+                                "Auto-seleção aplicada em {cat_lbl}: {disc} cópia(s) marcada(s) em {groups} grupo(s) (maior resolução/tamanho mantido)."
+                            )
+                        } else {
+                            format!(
+                                "Auto-selection applied in {cat_lbl}: {disc} copy/copies marked across {groups} group(s) (highest resolution/size kept)."
+                            )
+                        };
+                    }
+                    Err(e) => view.set_error(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_active_selection(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let lang = self.ws.lang;
+        let res = match self.active_tab {
+            NavTab::Green => self.ws.clear_green_decisions(),
+            NavTab::Yellow => self.ws.clear_yellow_decisions(self.ws.yellow_filter),
+            _ => return,
+        };
+        match res {
+            Ok(cleared) => {
+                self.clear_error();
+                self.refresh_cached_counts();
+                self.status_text = if lang == Lang::PtBr {
+                    format!("Seleção limpa ({cleared} marcação(ões) removida(s)).")
+                } else {
+                    format!("Selection cleared ({cleared} mark(s) removed).")
+                };
+            }
+            Err(e) => self.set_error(e),
+        }
+        cx.notify();
+    }
+
+    fn execute_action(&mut self, action: ActionKind, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let plan_res = if self.active_tab == NavTab::Yellow {
+            self.ws.prepare_yellow_action_plan(action)
+        } else {
+            self.ws.prepare_action_plan(action)
+        };
+        let plan = match plan_res {
+            Ok(p) => p,
+            Err(msg) => {
+                self.set_error(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let manifest_dir = self.ws.manifests_dir();
+        let lang = self.ws.lang;
+        self.clear_error();
+        self.busy_action = true;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!("Aplicando lote ({} arquivo(s))...", plan.items.len())
+        } else {
+            format!("Applying batch ({} file(s))...", plan.items.len())
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    actions::execute_plan(&RealActionBackend, &plan, Some(&manifest_dir))
+                        .map_err(|e| format!("Pre-flight failed: {e}"))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                view.busy_visible = false;
+                match res {
+                    Ok(outcome) => {
+                        let persist_warn = view.ws.apply_action_outcome(&outcome).err();
+                        view.refresh_cached_counts();
+                        view.refresh_active_flat();
+                        let summary_msg = if lang == Lang::PtBr {
+                            format!(
+                                "Lote {}: {} aplicado(s) ({}), {} alterado(s), {} abortado(s) por sobrevivente, {} falha(s).",
+                                outcome.manifest.batch_id,
+                                outcome.summary.applied,
+                                i18n::format_bytes(outcome.summary.bytes_freed),
+                                outcome.summary.skipped_changed,
+                                outcome.summary.aborted_survivor,
+                                outcome.summary.failed
+                            )
+                        } else {
+                            format!(
+                                "Batch {}: {} applied ({}), {} changed, {} survivor-aborted, {} failed.",
+                                outcome.manifest.batch_id,
+                                outcome.summary.applied,
+                                i18n::format_bytes(outcome.summary.bytes_freed),
+                                outcome.summary.skipped_changed,
+                                outcome.summary.aborted_survivor,
+                                outcome.summary.failed
+                            )
+                        };
+                        if let Some(w) = persist_warn {
+                            view.set_error(format!("{summary_msg} ({w})"));
+                        } else if outcome.summary.failed > 0 || outcome.summary.aborted_survivor > 0
+                        {
+                            view.set_error(summary_msg);
+                        } else {
+                            view.clear_error();
+                            view.status_text = summary_msg;
+                        }
+                    }
+                    Err(msg) => view.set_error(msg),
+                }
+                view.schedule_comparer_refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_folder_pair(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.ws.select_folder_pair(idx) {
+            self.folder_scroll
+                .scroll_to_item(idx, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_folder_keep_a(&mut self, keep_a: bool, cx: &mut Context<Self>) {
+        self.ws.set_folder_keep_a(keep_a);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_folder_downgrade(&mut self, cx: &mut Context<Self>) {
+        self.ws.confirm_folder_downgrade();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_folder_rule(&mut self, cx: &mut Context<Self>) {
+        let lang = self.ws.lang;
+        match self.ws.apply_folder_rule() {
+            Ok(applied) => {
+                self.clear_error();
+                self.refresh_cached_counts();
+                self.status_text = if lang == Lang::PtBr {
+                    format!(
+                        "Regra por pasta aplicada: {applied} arquivo(s) marcado(s) para descarte na aba Verde."
+                    )
+                } else {
+                    format!(
+                        "Folder rule applied: {applied} file(s) marked for disposal in the Green tab."
+                    )
+                };
+            }
+            Err(e) => self.set_error(e),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn undo_batch(&mut self, batch_id: &str, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let mpath = match self.ws.batch_manifest_path(batch_id) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_error(format!("Undo error: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let lang = self.ws.lang;
+        let bid = batch_id.to_owned();
+        self.clear_error();
+        self.busy_action = true;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!("Desfazendo lote {bid}...")
+        } else {
+            format!("Undoing batch {bid}...")
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let manifest = actions::read_manifest(&mpath).map_err(|e| e.to_string())?;
+                    let undo = actions::undo_manifest(&RealActionBackend, &manifest);
+                    let mut restored_keys = Vec::new();
+                    if undo.restored > 0 {
+                        for e in &manifest.entries {
+                            if e.status == EntryStatus::Moved
+                                && RealActionBackend
+                                    .verify_file_hash(&e.src)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                            {
+                                restored_keys.push(path_key(&e.src));
+                            }
+                        }
+                    }
+                    Ok::<_, String>((undo, restored_keys))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                view.busy_visible = false;
+                match res {
+                    Ok((undo, restored_keys)) => {
+                        let persist_warn = view
+                            .ws
+                            .apply_undo_outcome(&bid, &undo, &restored_keys)
+                            .err();
+                        view.refresh_cached_counts();
+                        view.refresh_active_flat();
+                        let summary_msg = if lang == Lang::PtBr {
+                            format!(
+                                "Desfazer {bid}: {} restaurado(s), {} já existente(s), {} ausente/alterado(s), {} erro(s).",
+                                undo.restored,
+                                undo.skipped_destination_exists,
+                                undo.skipped_missing_or_changed,
+                                undo.failed
+                            )
+                        } else {
+                            format!(
+                                "Undo {bid}: {} restored, {} destination existed, {} missing/changed, {} failed.",
+                                undo.restored,
+                                undo.skipped_destination_exists,
+                                undo.skipped_missing_or_changed,
+                                undo.failed
+                            )
+                        };
+                        if let Some(w) = persist_warn {
+                            view.set_error(format!("{summary_msg} ({w})"));
+                        } else if undo.failed > 0 {
+                            view.set_error(summary_msg);
+                        } else {
+                            view.clear_error();
+                            view.status_text = summary_msg;
+                        }
+                    }
+                    Err(e) => view.set_error(format!("Undo error: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let lang = self.ws.lang;
+        let cache_path = self.ws.cache_path.clone();
+        self.clear_error();
+        self.ws.reset_memory_caches();
+        self.left_img = None;
+        self.right_img = None;
+        self.diff_img = None;
+        self.busy_action = true;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            "Limpando cache SQLite...".into()
+        } else {
+            "Clearing SQLite cache...".into()
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let cleared = workspace::clear_cache_at(&cache_path)?;
+                    let stats = workspace::inspect_cache_stats_at(&cache_path);
+                    Ok::<_, String>((cleared, stats))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                view.busy_visible = false;
+                match res {
+                    Ok(((files, features), stats)) => {
+                        view.cache_stats = stats;
+                        view.clear_error();
+                        view.status_text = if lang == Lang::PtBr {
+                            format!(
+                                "Cache limpo: {files} arquivo(s) e {features} registro(s) de features removidos."
+                            )
+                        } else {
+                            format!(
+                                "Cache cleared: removed {files} file row(s) and {features} feature row(s)."
+                            )
+                        };
+                    }
+                    Err(e) => view.set_error(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn format_update_notice(lang: Lang) -> String {
+        if lang == Lang::PtBr {
+            format!(
+                "Versão atual: v{}. A verificação e atualização automática entra na próxima release; use Abrir Releases para conferir novas versões.",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            format!(
+                "Current version: v{}. Automatic update checking is planned for the next release; use Open Releases to check GitHub.",
+                env!("CARGO_PKG_VERSION")
+            )
+        }
+    }
+
+    pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        let msg = Self::format_update_notice(self.ws.lang);
+        self.update_status.clone_from(&msg);
+        self.clear_error();
+        self.status_text = msg;
+        cx.notify();
+    }
+
+    pub(crate) fn open_github(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = open_external_url(GITHUB_REPO_URL) {
+            self.set_error(format!("Error: {e}"));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_releases(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = open_external_url(GITHUB_RELEASES_URL) {
+            self.set_error(format!("Error: {e}"));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_compare_mode(&mut self, mode: CompareMode, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        self.ws.compare_mode = mode;
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_blink(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        self.ws.compare_mode = match self.ws.compare_mode {
+            CompareMode::BlinkA => CompareMode::BlinkB,
+            _ => CompareMode::BlinkA,
+        };
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_diff_map(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        let next = if self.ws.compare_mode == CompareMode::DiffMap {
+            CompareMode::SideBySide
+        } else {
+            CompareMode::DiffMap
+        };
+        self.set_compare_mode(next, cx);
+    }
+
+    pub(crate) fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        self.ws.zoom.zoom_in();
+        self.render_zoomed_from_cache();
+        cx.notify();
+    }
+
+    pub(crate) fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        self.ws.zoom.zoom_out();
+        self.render_zoomed_from_cache();
+        cx.notify();
+    }
+
+    pub(crate) fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        self.ws.zoom.reset();
+        self.render_zoomed_from_cache();
+        cx.notify();
+    }
+
+    pub(crate) fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if !matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            return;
+        }
+        self.ws.zoom.pan(dx, dy);
+        self.render_zoomed_from_cache();
+        cx.notify();
+    }
+
+    pub(crate) fn check_crop_active_alert(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() || self.active_tab != NavTab::Yellow {
+            return;
+        }
+        let Some((alert_id, rep_a, rep_b, orient)) = self.ws.active_yellow_crop_pair() else {
+            return;
+        };
+        let cached_a = self.ws.lru.get_cached(&rep_a);
+        let cached_b = self.ws.lru.get_cached(&rep_b);
+        let lang = self.ws.lang;
+        self.busy_action = true;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            "Verificando recorte (FFT/NCC)...".into()
+        } else {
+            "Checking crop (FFT/NCC)...".into()
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let img_a = cached_a
+                        .or_else(|| cmp::load_preview_from_disk(&rep_a))
+                        .ok_or_else(|| "could not load alert images".to_owned())?;
+                    let img_b = cached_b
+                        .or_else(|| cmp::load_preview_from_disk(&rep_b))
+                        .ok_or_else(|| "could not load alert images".to_owned())?;
+                    let b_rot = verify::orient_rgba(&img_b, orient);
+                    let a_larger = u64::from(img_a.width) * u64::from(img_a.height)
+                        >= u64::from(b_rot.width) * u64::from(b_rot.height);
+                    let crop = verify::register_crop(&img_a, &b_rot, true, a_larger);
+                    Ok::<_, String>((alert_id, rep_a, rep_b, img_a, img_b, crop))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                view.busy_visible = false;
+                match res {
+                    Ok((alert_id, rep_a, rep_b, img_a, img_b, Some(cm))) => {
+                        view.ws.lru.insert(&rep_a, img_a);
+                        view.ws.lru.insert(&rep_b, img_b);
+                        let is_still_selected = view
+                            .ws
+                            .active_yellow_crop_pair()
+                            .is_some_and(|(cur_id, _, _, _)| cur_id == alert_id);
+                        if is_still_selected {
+                            if let Err(e) = view.ws.record_alert_crop(alert_id, cm) {
+                                view.set_error(format!("Check crop: {e}"));
+                            } else {
+                                view.clear_error();
+                                view.status_text = if lang == Lang::PtBr {
+                                    format!(
+                                        "Recorte detectado: NCC={:.3}, cobertura={:.0}%, caixa ({}, {}, {}x{}).",
+                                        cm.ncc,
+                                        cm.cover * 100.0,
+                                        cm.bbox.0,
+                                        cm.bbox.1,
+                                        cm.bbox.2,
+                                        cm.bbox.3
+                                    )
+                                } else {
+                                    format!(
+                                        "Crop detected: NCC={:.3}, coverage={:.0}%, box ({}, {}, {}x{}).",
+                                        cm.ncc,
+                                        cm.cover * 100.0,
+                                        cm.bbox.0,
+                                        cm.bbox.1,
+                                        cm.bbox.2,
+                                        cm.bbox.3
+                                    )
+                                };
+                            }
+                            view.render_zoomed_from_cache();
+                        }
+                    }
+                    Ok((_, rep_a, rep_b, img_a, img_b, None)) => {
+                        view.ws.lru.insert(&rep_a, img_a);
+                        view.ws.lru.insert(&rep_b, img_b);
+                        view.clear_error();
+                        view.status_text = if lang == Lang::PtBr {
+                            "Nenhum recorte confirmado pela correlação 2D FFT/NCC.".into()
+                        } else {
+                            "No crop match confirmed by 2D FFT/NCC registration.".into()
+                        };
+                    }
+                    Err(e) => view.set_error(format!("Check crop: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_session_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        self.dialog_open = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("mediadiff session", &["sqlite", "db"])
+                        .pick_file()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dialog_open = false;
+                if let Some(path) = picked {
+                    view.start_session_load(path, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pick_scan_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        self.dialog_open = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dialog_open = false;
+                if let Some(folder) = picked {
+                    view.start_folder_scan(&folder, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pick_move_dest_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        self.dialog_open = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dialog_open = false;
+                if let Some(dest) = picked {
+                    view.execute_action(ActionKind::MoveTo { dest_root: dest }, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.ws.scan_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.status_text = if self.ws.lang == Lang::PtBr {
+                "Cancelando varredura...".into()
+            } else {
+                "Cancelling scan...".into()
+            };
+            cx.notify();
+        }
+    }
+
+    fn start_folder_scan(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let cfg = self.ws.build_scan_job_config(folder.to_path_buf());
+        if let Err(e) = engine::validate_scan_job(&cfg) {
+            self.set_error(format!("Refused: {e}"));
+            cx.notify();
+            return;
+        }
+        self.clear_error();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ws.scan_cancel = Some(Arc::clone(&cancel));
+        let lang = self.ws.lang;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!("Varrendo {}...", folder.display())
+        } else {
+            format!("Scanning {}...", folder.display())
+        };
+        cx.notify();
+
+        let progress = Arc::new(ScanProgress::default());
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let prog_poll = Arc::clone(&progress);
+        let done_poll = Arc::clone(&done_flag);
+
+        cx.spawn(async move |this, cx| {
+            while !done_poll.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                if done_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (msg, frac, indet, pct) = workspace::format_progress_bar(&prog_poll, lang);
+                let _ = this.update(cx, |view, cx| {
+                    view.status_text = msg;
+                    view.busy_progress = frac;
+                    view.busy_indeterminate = indet;
+                    view.busy_percent = pct;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let res: Result<(PathBuf, Vec<String>), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = match engine::run_scan_job(&cfg, &cancel, &progress) {
+                        Ok(outcome) if outcome.report.cancelled => Err(if lang == Lang::PtBr {
+                            "Varredura cancelada (progresso salvo no cache).".into()
+                        } else {
+                            "Scan cancelled (progress saved in cache).".into()
+                        }),
+                        Ok(outcome) => outcome
+                            .validated
+                            .session_path
+                            .ok_or_else(|| "missing session path".to_owned())
+                            .map(|sp| (sp, outcome.warnings)),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    done_flag.store(true, Ordering::Relaxed);
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.ws.scan_cancel = None;
+                match res {
+                    Ok((sp, warnings)) => {
+                        view.ws.pending_scan_warnings = warnings;
+                        view.start_session_load(sp, cx);
+                    }
+                    Err(msg) => {
+                        view.busy_visible = false;
+                        view.set_error(msg);
+                        view.refresh_settings_meta_async(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_session_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        self.ws.loading_session = true;
+        let lang = self.ws.lang;
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        self.busy_visible = true;
+        self.busy_indeterminate = false;
+        self.busy_progress = 0.15;
+        "15%".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!("Carregando sessão {name}...")
+        } else {
+            format!("Loading session {name}...")
+        };
+        cx.notify();
+
+        let load_prog: Arc<Mutex<(f32, &'static str, &'static str)>> = Arc::new(Mutex::new((
+            0.15,
+            "Abrindo banco SQLite da sessão...",
+            "Opening SQLite session database...",
+        )));
+        let load_done = Arc::new(AtomicBool::new(false));
+        let prog_poll = Arc::clone(&load_prog);
+        let done_poll = Arc::clone(&load_done);
+
+        cx.spawn(async move |this, cx| {
+            while !done_poll.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if done_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (frac, pt, en) = prog_poll.lock().map_or((0.15, "", ""), |g| *g);
+                let msg = if lang == Lang::PtBr { pt } else { en };
+                let pct = format!("{:.0}%", (frac * 100.0).clamp(0.0, 100.0));
+                let _ = this.update(cx, |view, cx| {
+                    view.busy_progress = frac;
+                    view.busy_percent = pct;
+                    if !msg.is_empty() {
+                        msg.clone_into(&mut view.status_text);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let load_path = path.clone();
+            let prog_cb = Arc::clone(&load_prog);
+            let done_cb = Arc::clone(&load_done);
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = workspace::load_session_snapshot(&load_path, |frac, pt, en| {
+                        if let Ok(mut g) = prog_cb.lock() {
+                            *g = (frac, pt, en);
+                        }
+                    })
+                    .map(Box::new);
+                    done_cb.store(true, Ordering::Relaxed);
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.ws.loading_session = false;
+                view.busy_visible = false;
+                let warnings = std::mem::take(&mut view.ws.pending_scan_warnings);
+                match result {
+                    Ok(data) => match view.ws.apply_loaded_session(*data) {
+                        Ok(()) => {
+                            view.green_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            view.yellow_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            view.folder_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            view.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            view.refresh_cached_counts();
+                            view.refresh_active_flat();
+                            let mut msg = if view.ws.lang == Lang::PtBr {
+                                format!("Sessão aberta: {}", path.display())
+                            } else {
+                                format!("Session loaded: {}", path.display())
+                            };
+                            if !warnings.is_empty() {
+                                msg.push_str("  [");
+                                msg.push_str(&warnings.join(" | "));
+                                msg.push(']');
+                            }
+                            view.clear_error();
+                            view.status_text = msg;
+                            view.refresh_settings_meta_async(cx);
+                            view.schedule_comparer_refresh(cx);
+                        }
+                        Err(e) => {
+                            view.set_error(format!("Error: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        view.set_error(format!("Error: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-slices the currently cached preview images under `ws.zoom` and `ws.active_crop`
+    /// without re-reading disk. Always assigns `left_img`, `right_img`, and `diff_img` so stale
+    /// pixels from a previous selection can never remain visible under new captions.
+    fn render_zoomed_from_cache(&mut self) {
+        let is_green = match self.active_tab {
+            NavTab::Green => true,
+            NavTab::Yellow => false,
+            _ => return,
+        };
+        let Some((info, _)) = self.ws.active_pair_info(is_green) else {
+            self.left_img = None;
+            self.right_img = None;
+            self.diff_img = None;
+            return;
+        };
+        self.left_caption = info.left_caption;
+        self.right_caption = info.right_caption;
+        self.compare_reason = info.reason;
+
+        self.left_img = self.ws.lru.get_cached(&info.left_path).and_then(|a| {
+            let base_a = if !is_green
+                && let Some(cm) = self.ws.active_crop
+                && cm.a_is_larger
+            {
+                cmp::draw_crop_box(&a, &cm)
+            } else {
+                (*a).clone()
+            };
+            let sliced = self.ws.zoom.slice_viewport(&base_a);
+            rgba_to_render_image(&sliced)
+        });
+        self.right_img = self.ws.lru.get_cached(&info.right_path).and_then(|b| {
+            let mut b_rot = verify::orient_rgba(&b, info.orient);
+            if !is_green
+                && let Some(cm) = self.ws.active_crop
+                && !cm.a_is_larger
+            {
+                b_rot = cmp::draw_crop_box(&b_rot, &cm);
+            }
+            let sliced = self.ws.zoom.slice_viewport(&b_rot);
+            rgba_to_render_image(&sliced)
+        });
+        self.diff_img = if self.ws.compare_mode == CompareMode::DiffMap {
+            let diff_key = (
+                path_key(&info.left_path),
+                path_key(&info.right_path),
+                info.orient,
+            );
+            self.ws
+                .diff_cache
+                .as_ref()
+                .filter(|(k, _)| *k == diff_key)
+                .map(|(_, d)| Arc::clone(d))
+                .and_then(|d| {
+                    let sliced = self.ws.zoom.slice_viewport(&d);
+                    rgba_to_render_image(&sliced)
+                })
+        } else {
+            None
+        };
+    }
+
+    fn schedule_comparer_refresh(&mut self, cx: &mut Context<Self>) {
+        // Always advance `preview_gen` first so any in-flight decode from a prior selection is
+        // immediately superseded even when this selection hits cache or is empty.
+        let req_id = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let is_green = match self.active_tab {
+            NavTab::Green => true,
+            NavTab::Yellow => false,
+            _ => {
+                self.preview_loading = false;
+                return;
+            }
+        };
+        let Some((info, uncached_meta_paths)) = self.ws.active_pair_info(is_green) else {
+            self.left_img = None;
+            self.right_img = None;
+            self.diff_img = None;
+            self.left_caption.clear();
+            self.right_caption.clear();
+            self.compare_reason.clear();
+            self.preview_loading = false;
+            return;
+        };
+
+        self.left_caption = info.left_caption;
+        self.right_caption = info.right_caption;
+        self.compare_reason = info.reason;
+
+        let img_a = self.ws.lru.get_cached(&info.left_path);
+        let img_b = self.ws.lru.get_cached(&info.right_path);
+        let mode = self.ws.compare_mode;
+        let diff_key = (
+            path_key(&info.left_path),
+            path_key(&info.right_path),
+            info.orient,
+        );
+        let cached_diff = self
+            .ws
+            .diff_cache
+            .as_ref()
+            .filter(|(k, _)| *k == diff_key)
+            .map(|(_, d)| Arc::clone(d));
+
+        let need_diff = mode == CompareMode::DiffMap && cached_diff.is_none();
+        let need_images = img_a.is_none() || img_b.is_none() || need_diff;
+        let need_meta = !uncached_meta_paths.is_empty();
+
+        self.render_zoomed_from_cache();
+
+        let neighbors: Vec<PathBuf> = self
+            .ws
+            .collect_neighbor_prefetch(is_green)
+            .into_iter()
+            .filter(|p| !self.ws.lru.contains(p))
+            .collect();
+
+        if !need_images && !need_meta && neighbors.is_empty() {
+            self.preview_loading = false;
+            return;
+        }
+
+        self.preview_loading = need_images;
+        let prev_gen = Arc::clone(&self.preview_gen);
+        let lp = info.left_path;
+        let rp = info.right_path;
+        let orient = info.orient;
+
+        cx.spawn(async move |this, cx| {
+            // Phase 1: decode active pair (+ diff heatmap if requested) and paint immediately.
+            if need_images {
+                let prev_gen_1 = Arc::clone(&prev_gen);
+                let lp1 = lp.clone();
+                let rp1 = rp.clone();
+                let active_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if prev_gen_1.load(Ordering::Relaxed) != req_id {
+                            return None;
+                        }
+                        let la = img_a.or_else(|| cmp::load_preview_from_disk(&lp1));
+                        if prev_gen_1.load(Ordering::Relaxed) != req_id {
+                            return None;
+                        }
+                        let lb = if let Some(b) = img_b {
+                            Some(b)
+                        } else if path_key(&lp1) == path_key(&rp1) {
+                            la.clone()
+                        } else {
+                            cmp::load_preview_from_disk(&rp1)
+                        };
+                        if prev_gen_1.load(Ordering::Relaxed) != req_id {
+                            return None;
+                        }
+                        let diff = if need_diff && let (Some(a), Some(b)) = (&la, &lb) {
+                            Some(Arc::new(cmp::diff_heatmap(a, b, orient)))
+                        } else {
+                            None
+                        };
+                        Some((lp1, rp1, la, lb, diff))
+                    })
+                    .await;
+
+                if let Some((lp1, rp1, la, lb, diff)) = active_res {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(a) = la {
+                            view.ws.lru.insert(&lp1, a);
+                        }
+                        if let Some(b) = lb {
+                            view.ws.lru.insert(&rp1, b);
+                        }
+                        if let Some(d) = diff {
+                            view.ws.diff_cache =
+                                Some(((path_key(&lp1), path_key(&rp1), orient), d));
+                        }
+                        if view.preview_gen.load(Ordering::Relaxed) == req_id {
+                            view.preview_loading = false;
+                            view.render_zoomed_from_cache();
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+
+            // Phase 2: inspect EXIF/ICC/XMP metadata and prefetch ±1 neighbor thumbnails.
+            if !need_meta && neighbors.is_empty() {
+                return;
+            }
+            type MetaRow = (String, Option<u64>, Option<u64>, Option<CopyMetadata>);
+            let bg_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut meta_rows: Vec<MetaRow> = Vec::with_capacity(uncached_meta_paths.len());
+                    for mp in uncached_meta_paths {
+                        if prev_gen.load(Ordering::Relaxed) != req_id {
+                            break;
+                        }
+                        let mt = workspace::file_mtime_secs(&mp);
+                        let sz = std::fs::metadata(&mp).ok().map(|m| m.len());
+                        let cm = header::inspect_file_metadata(&mp);
+                        meta_rows.push((path_key(&mp), mt, sz, cm));
+                    }
+                    let mut prefetched: Vec<(PathBuf, Arc<RgbaImage>)> = Vec::new();
+                    for np in neighbors {
+                        if prev_gen.load(Ordering::Relaxed) != req_id {
+                            break;
+                        }
+                        if let Some(img) = cmp::load_preview_from_disk(&np) {
+                            prefetched.push((np, img));
+                        }
+                    }
+                    (meta_rows, prefetched)
+                })
+                .await;
+
+            let (meta_rows, prefetched) = bg_res;
+            let _ = this.update(cx, |view, cx| {
+                let had_meta = !meta_rows.is_empty();
+                for (k, mt, sz, cm) in meta_rows {
+                    view.ws.mtime_cache.insert(k.clone(), mt);
+                    view.ws.file_size_cache.insert(k.clone(), sz);
+                    view.ws.metadata_cache.insert(k, cm);
+                }
+                for (np, nimg) in prefetched {
+                    view.ws.lru.insert(&np, nimg);
+                }
+                if had_meta && view.preview_gen.load(Ordering::Relaxed) == req_id {
+                    view.refresh_cached_counts();
+                    view.refresh_active_flat();
+                    view.render_zoomed_from_cache();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let labels = i18n::labels(self.ws.lang);
+        let tab = self.active_tab;
+        let collapsed = self.sidebar_collapsed;
+
+        let main_menu = SidebarMenu::new()
+            .child(
+                SidebarMenuItem::new(labels.tab_green)
+                    .id("nav-green")
+                    .icon(IconName::Copy)
+                    .active(tab == NavTab::Green)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_tab(NavTab::Green, cx);
+                    })),
+            )
+            .child(
+                SidebarMenuItem::new(labels.tab_yellow)
+                    .id("nav-yellow")
+                    .icon(IconName::TriangleAlert)
+                    .active(tab == NavTab::Yellow)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_tab(NavTab::Yellow, cx);
+                    })),
+            )
+            .child(
+                SidebarMenuItem::new(labels.tab_folders)
+                    .id("nav-folders")
+                    .icon(IconName::Folder)
+                    .active(tab == NavTab::Folders)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_tab(NavTab::Folders, cx);
+                    })),
+            );
+
+        let footer_menu = SidebarMenu::new()
+            .child(
+                SidebarMenuItem::new(labels.tab_history)
+                    .id("nav-history")
+                    .icon(IconName::Undo2)
+                    .active(tab == NavTab::History)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_tab(NavTab::History, cx);
+                    })),
+            )
+            .child(
+                SidebarMenuItem::new(labels.tab_settings)
+                    .id("nav-settings")
+                    .icon(IconName::Settings)
+                    .active(tab == NavTab::Settings)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_tab(NavTab::Settings, cx);
+                    })),
+            );
+
+        let sidebar_fg = cx.theme().sidebar_foreground;
+        let toggle_btn = SidebarToggleButton::new()
+            .side(Side::Left)
+            .collapsed(collapsed)
+            .accessibility_label(labels.toggle_sidebar)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
+        let footer_el = footer_menu
+            .collapsed(collapsed)
+            .render("nav-footer-menu", window, cx)
+            .into_any_element();
+
+        Sidebar::new("main-sidebar")
+            .side(Side::Left)
+            .collapsible(SidebarCollapsible::Icon)
+            .collapsed(collapsed)
+            .header(
+                SidebarHeader::new().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(toggle_btn)
+                        .children((!collapsed).then(|| {
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(sidebar_fg)
+                                .child("mediadiff")
+                        })),
+                ),
+            )
+            .child(main_menu)
+            .footer(SidebarFooter::new().child(v_flex().w_full().child(footer_el)))
+    }
+
+    fn render_command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let labels = i18n::labels(self.ws.lang);
+        let theme = cx.theme();
+        let busy = self.busy_active();
+        let scanning = self.ws.scan_cancel.is_some();
+        let has_greens = !self.ws.green_groups.is_empty();
+        let (pending_files, _) = if self.active_tab == NavTab::Yellow {
+            self.cached_yellow_pending
+        } else {
+            self.cached_pending
+        };
+        let badge = self.summary_badge();
+        let empty = badge.is_empty();
+
+        let mut left = h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("cmd-scan")
+                    .small()
+                    .label(labels.btn_scan_folder)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_scan_folder_dialog(cx);
+                    })),
+            )
+            .child(
+                Button::new("cmd-open")
+                    .small()
+                    .label(labels.btn_open_session)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_session_dialog(cx);
+                    })),
+            );
+
+        if scanning {
+            left = left.child(
+                Button::new("cmd-cancel")
+                    .small()
+                    .danger()
+                    .label(labels.btn_cancel)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_scan(cx);
+                    })),
+            );
+        }
+
+        if matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            left = left.child(div().w(px(1.0)).h(px(20.0)).bg(theme.border));
+            if self.active_tab == NavTab::Green {
+                left = left.child(
+                    Button::new("cmd-auto-best")
+                        .small()
+                        .label(labels.btn_auto_best)
+                        .disabled(busy || !has_greens)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.auto_select_best(cx);
+                        })),
+                );
+            } else {
+                let target_cat = self
+                    .ws
+                    .yellow_filter
+                    .unwrap_or(YellowCategory::NearIdentical);
+                let cat_counts = self.ws.yellow_category_counts();
+                let (cat_lbl, cat_count) = match target_cat {
+                    YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
+                    YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
+                    YellowCategory::Similar => (labels.badge_similar, cat_counts[2]),
+                };
+                left = left.child(
+                    Button::new("cmd-auto-yellow-best")
+                        .small()
+                        .label(format!("{} ({cat_lbl})", labels.btn_auto_best))
+                        .disabled(busy || cat_count == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.auto_select_yellow_best(cx);
+                        })),
+                );
+            }
+            if pending_files > 0 {
+                left = left.child(
+                    Button::new("cmd-clear-selection")
+                        .small()
+                        .label(labels.btn_clear_selection)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_active_selection(cx);
+                        })),
+                );
+            }
+            left = left
+                .child(
+                    Button::new("cmd-recycle")
+                        .small()
+                        .label(labels.btn_recycle_bin)
+                        .disabled(busy || pending_files == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.execute_action(ActionKind::RecycleBin, cx);
+                        })),
+                )
+                .child(
+                    Button::new("cmd-move")
+                        .small()
+                        .label(labels.btn_move_folder)
+                        .disabled(busy || pending_files == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_move_dest_dialog(cx);
+                        })),
+                );
+        }
+
+        h_flex()
+            .justify_between()
+            .items_center()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.group_box)
+            .border_1()
+            .border_color(theme.border)
+            .child(left)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if empty {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .child(if empty {
+                        SharedString::from(labels.top_empty_hint)
+                    } else {
+                        SharedString::from(badge)
+                    }),
+            )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let labels = i18n::labels(self.ws.lang);
+        let theme = cx.theme();
+        let (pending_files, pending_bytes) = if self.active_tab == NavTab::Yellow {
+            self.cached_yellow_pending
+        } else {
+            self.cached_pending
+        };
+        let right_text = if self.busy_visible {
+            self.busy_percent.clone()
+        } else if pending_files > 0 {
+            if self.ws.lang == Lang::PtBr {
+                format!(
+                    "Selecionado para descarte: {pending_files} arquivo(s) ({})",
+                    i18n::format_bytes(pending_bytes)
+                )
+            } else {
+                format!(
+                    "Selected for disposal: {pending_files} file(s) ({})",
+                    i18n::format_bytes(pending_bytes)
+                )
+            }
+        } else {
+            labels.shortcuts_hint.to_owned()
+        };
+
+        let left_text = if self.status_text.is_empty() {
+            labels.safety_note
+        } else {
+            self.status_text.as_str()
+        };
+
+        let danger_fg = theme.danger;
+        let muted_bg = theme.muted;
+
+        v_flex()
+            .gap_1()
+            .children(self.error_banner.clone().map(|err_msg| {
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(muted_bg)
+                    .border_1()
+                    .border_color(danger_fg)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(danger_fg)
+                            .child(err_msg),
+                    )
+                    .child(
+                        Button::new("dismiss-error-banner")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_error();
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .child(
+                v_flex()
+                    .px_3()
+                    .py_1p5()
+                    .gap_1()
+                    .rounded_md()
+                    .bg(theme.sidebar)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if self.error_banner.is_some() {
+                                        danger_fg
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .truncate()
+                                    .child(left_text.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if self.busy_visible {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(right_text),
+                            ),
+                    )
+                    .children(self.busy_visible.then(|| {
+                        UiProgress::new("footer-busy-progress")
+                            .xsmall()
+                            .loading(self.busy_indeterminate)
+                            .value((self.busy_progress * 100.0).clamp(0.0, 100.0))
+                    })),
+            )
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let content = match self.active_tab {
+            NavTab::Green => h_flex()
+                .items_stretch()
+                .flex_1()
+                .min_h_0()
+                .gap_2()
+                .child(lists::render_green_list(self, cx))
+                .child(comparer::render_comparer_pane(self, cx))
+                .into_any_element(),
+            NavTab::Yellow => h_flex()
+                .items_stretch()
+                .flex_1()
+                .min_h_0()
+                .gap_2()
+                .child(lists::render_yellow_list(self, cx))
+                .child(comparer::render_comparer_pane(self, cx))
+                .into_any_element(),
+            NavTab::Folders => lists::render_folders_page(self, cx).into_any_element(),
+            NavTab::History => lists::render_history_page(self, cx).into_any_element(),
+            NavTab::Settings => settings::render_settings_page(self, cx).into_any_element(),
+        };
+
+        h_flex()
+            .items_stretch()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                this.step_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                this.step_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBlink, _, cx| {
+                this.toggle_blink(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffMap, _, cx| {
+                this.toggle_diff_map(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.zoom_in(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.zoom_out(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.zoom_reset(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleReviewed, _, cx| {
+                this.toggle_reviewed(cx);
+            }))
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .child(self.render_sidebar(window, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .p_3()
+                    .gap_2()
+                    .child(self.render_command_bar(cx))
+                    .child(content)
+                    .child(self.render_footer(cx)),
+            )
+    }
+}
+
+fn rgba_to_render_image(img: &RgbaImage) -> Option<Arc<RenderImage>> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let expected = (img.width as usize)
+        .saturating_mul(img.height as usize)
+        .saturating_mul(4);
+    if img.rgba.len() < expected {
+        return None;
+    }
+    // GPUI RenderImage expects BGRA pixels in `image::RgbaImage`.
+    let mut bgra = img.rgba[..expected].to_vec();
+    for px_chunk in bgra.as_chunks_mut::<4>().0 {
+        px_chunk.swap(0, 2);
+    }
+    let buf = ImgRgba::from_raw(img.width, img.height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(buf)])))
+}
+
+/// Launches the GPUI Kit 1.0.0 desktop review window (blocks until the user closes it).
+///
+/// # Errors
+/// Returns an error if the window fails to initialize.
+pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let launch = opts.clone();
+    let init_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let init_err_cb = Arc::clone(&init_err);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            theme::apply_dark_theme(cx);
+            bind_keys(cx);
+
+            let bounds = Bounds::centered(None, size(px(1380.0), px(840.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(980.0), px(640.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(i18n::labels(launch.lang).app_title)),
+                    ..TitlebarOptions::default()
+                }),
+                ..WindowOptions::default()
+            };
+            let opts_for_window = launch;
+            let err_slot = Arc::clone(&init_err_cb);
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| WorkspaceView::new(&opts_for_window, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = open_task.await {
+                    if let Ok(mut g) = err_slot.lock() {
+                        *g = Some(e.to_string());
+                    }
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
+    if let Ok(mut g) = init_err.lock()
+        && let Some(msg) = g.take()
+    {
+        return Err(msg.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+    use crate::exact::Copy;
+    use crate::features::GreenAttrs;
+    use crate::format::Kind;
+    use crate::groups::{GreenGroupKind, GreenMember, GreenRelation};
+    use crate::session::{ReviewSession, StoredGreenGroup, StoredYellowAlert};
+    use crate::workspace::LoadedSessionData;
+
+    fn make_group(id: u64, a_path: &str, b_path: &str) -> GreenGroup {
+        GreenGroup {
+            id,
+            kind: GreenGroupKind::Reencoded,
+            members: vec![
+                GreenMember {
+                    content_hash: [id as u8; 32],
+                    kind: Kind::Png,
+                    width: 3840,
+                    height: 2160,
+                    attrs: GreenAttrs::default(),
+                    relation: GreenRelation::Reference,
+                    copies: vec![Copy {
+                        paths: vec![PathBuf::from(a_path)],
+                        size: 2_000_000,
+                        file_key: None,
+                    }],
+                    frame: None,
+                    sscd_cosine: None,
+                },
+                GreenMember {
+                    content_hash: [id as u8 + 100; 32],
+                    kind: Kind::Jpeg,
+                    width: 1920,
+                    height: 1080,
+                    attrs: GreenAttrs::default(),
+                    relation: GreenRelation::Reencoded,
+                    copies: vec![Copy {
+                        paths: vec![PathBuf::from(b_path)],
+                        size: 350_000,
+                        file_key: None,
+                    }],
+                    frame: None,
+                    sscd_cosine: Some(0.98),
+                },
+            ],
+        }
+    }
+
+    #[gpui_kit::test]
+    fn headless_gpui_workspace_navigation_survivor_downgrade_and_settings(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "mediadiff-gpui-headless-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sess_path = dir.join("session.sqlite");
+        drop(ReviewSession::open(&sess_path).unwrap());
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::apply_dark_theme(cx);
+            bind_keys(cx);
+        });
+
+        let opts = UiOptions {
+            initial_session: None,
+            cache_path: dir.join("cache.sqlite"),
+            model_path: None,
+            lang: Lang::En,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(&opts, window, cx));
+
+        let g1 = make_group(1, r"F:\lib\A\one.png", r"F:\lib\B\one.jpg");
+        let g2 = make_group(2, r"F:\lib\A\two.png", r"F:\lib\B\two.jpg");
+        let green_groups = vec![g1, g2];
+        let folder_pairs = crate::session::folder_pair_summaries(&green_groups);
+        let stored_greens = vec![
+            StoredGreenGroup {
+                id: 1,
+                kind: "reencoded".into(),
+                extra_copies: 1,
+                extra_bytes: 350_000,
+                reviewed: false,
+                members: Vec::new(),
+            },
+            StoredGreenGroup {
+                id: 2,
+                kind: "reencoded".into(),
+                extra_copies: 1,
+                extra_bytes: 350_000,
+                reviewed: false,
+                members: Vec::new(),
+            },
+        ];
+        let yellow_alerts = vec![
+            StoredYellowAlert {
+                id: 10,
+                class: "near_identical".into(),
+                hash_a_hex: "00".repeat(32),
+                hash_b_hex: "11".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\A\near_a.png"),
+                rep_b: PathBuf::from(r"F:\lib\B\near_b.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.96),
+                phash_best8: 2,
+                cell_err: Some(0.0050),
+                cell_bias: Some(0.0048),
+                frame_mean: Some(0.003),
+                frame_p99: Some(0.02),
+                frame_max: Some(0.05),
+                frame_glob_bias: Some(0.002),
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 11,
+                class: "variant".into(),
+                hash_a_hex: "22".repeat(32),
+                hash_b_hex: "33".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\A\var_v1.png"),
+                rep_b: PathBuf::from(r"F:\lib\B\var_v2.png"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.92),
+                phash_best8: 6,
+                cell_err: Some(0.1681),
+                cell_bias: Some(0.1588),
+                frame_mean: Some(0.012),
+                frame_p99: Some(0.35),
+                frame_max: Some(0.60),
+                frame_glob_bias: Some(0.010),
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["local_variant(cell_err=0.1681,mean=0.0120)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 12,
+                class: "variant".into(),
+                hash_a_hex: "22".repeat(32),
+                hash_b_hex: "44".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\A\var_v1.png"),
+                rep_b: PathBuf::from(r"F:\lib\B\var_v3.png"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.91),
+                phash_best8: 7,
+                cell_err: Some(0.1900),
+                cell_bias: Some(0.0400),
+                frame_mean: Some(0.015),
+                frame_p99: Some(0.40),
+                frame_max: Some(0.65),
+                frame_glob_bias: Some(0.012),
+                tone_mean: None,
+                tone_p99: None,
+                tone_max: None,
+                tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["local_variant(cell_err=0.1900,mean=0.0150)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+        ];
+
+        // Load synthetic session directly into the GPUI view entity and render a frame.
+        view.update(cx, |this, cx| {
+            this.ws
+                .apply_loaded_session(LoadedSessionData {
+                    path: sess_path.clone(),
+                    roots: vec![PathBuf::from(r"F:\lib")],
+                    stored_greens,
+                    green_groups,
+                    yellow_alerts,
+                    decisions: HashMap::new(),
+                    disposed_keys: HashSet::new(),
+                    folder_pairs,
+                    batches: Vec::new(),
+                })
+                .unwrap();
+            this.refresh_cached_counts();
+            this.refresh_active_flat();
+            assert_eq!(this.ws.selected_green, Some(0));
+
+            // 1. Step navigation & reviewed toggle.
+            this.step_selection(1, cx);
+            assert_eq!(this.ws.selected_green, Some(1));
+            this.toggle_reviewed(cx);
+            assert!(this.ws.stored_greens[1].reviewed);
+            this.step_selection(-1, cx);
+            assert_eq!(this.ws.selected_green, Some(0));
+
+            // 2. Survivor guard: discarding member 1 succeeds; discarding member 0 too is refused.
+            this.set_member_decision(1, Decision::Discard, cx);
+            assert_eq!(this.ws.pending_discard_counts().0, 1);
+            this.set_member_decision(0, Decision::Discard, cx);
+            assert_eq!(this.ws.pending_discard_counts().0, 1);
+
+            // 3. Comparer modes & zoom/pan.
+            this.toggle_blink(cx);
+            assert_eq!(this.ws.compare_mode, CompareMode::BlinkA);
+            this.toggle_blink(cx);
+            assert_eq!(this.ws.compare_mode, CompareMode::BlinkB);
+            this.toggle_diff_map(cx);
+            assert_eq!(this.ws.compare_mode, CompareMode::DiffMap);
+            this.zoom_in(cx);
+            assert!(this.ws.zoom.zoom > 1.0);
+            this.pan_by(0.1, 0.1, cx);
+            this.zoom_reset(cx);
+            assert!((this.ws.zoom.zoom - 1.0).abs() < 0.01);
+
+            // 4. Yellow alerts tab: category filters, multi-image grouping, member decisions,
+            // survivor guard, and strict isolation from Green decisions.
+            this.select_tab(NavTab::Yellow, cx);
+            assert_eq!(this.ws.yellow_groups.len(), 2);
+            assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0]);
+            this.set_yellow_filter(Some(YellowCategory::Variant), cx);
+            assert_eq!(this.ws.filtered_yellow_indices.len(), 1);
+            assert_eq!(this.active_yellow_flat.len(), 3);
+            this.select_member_compare(2, cx);
+            assert_eq!(this.ws.selected_yellow_member, 2);
+            // Right-click sets `[A]` freely (`B` vs `C`), and left-clicking the current `[A]`
+            // swaps `[A]` and `[B]` so the comparer never collapses onto `A == B`.
+            this.select_member_compare_a(1, cx);
+            assert_eq!(this.ws.selected_yellow_left_member, 1);
+            assert_eq!(this.ws.selected_yellow_member, 2);
+            this.select_member_compare(1, cx);
+            assert_eq!(this.ws.selected_yellow_left_member, 2);
+            assert_eq!(this.ws.selected_yellow_member, 1);
+            this.set_member_decision(1, Decision::Discard, cx);
+            this.set_member_decision(2, Decision::Discard, cx);
+            assert_eq!(this.ws.pending_yellow_discard_counts().0, 2);
+            // Discarding the last survivor in the Yellow group must be blocked.
+            this.set_member_decision(0, Decision::Discard, cx);
+            assert_eq!(this.ws.pending_yellow_discard_counts().0, 2);
+            // Green pending count remains untouched by Yellow decisions.
+            assert_eq!(this.ws.pending_discard_counts().0, 1);
+            this.set_yellow_filter(None, cx);
+            this.select_yellow_alert(0, cx);
+            this.toggle_reviewed(cx);
+            assert!(this.ws.yellow_alerts[0].reviewed);
+
+            // 5. Folder A x B tab: downgrade warning blocks apply until confirmed.
+            this.select_tab(NavTab::Folders, cx);
+            this.select_folder_pair(0, cx);
+            this.set_folder_keep_a(false, cx);
+            assert!(
+                !this
+                    .ws
+                    .folder_preview
+                    .as_ref()
+                    .unwrap()
+                    .downgrades
+                    .is_empty()
+            );
+            this.apply_folder_rule(cx);
+            assert!(!this.ws.folder_downgrade_confirmed);
+            this.confirm_folder_downgrade(cx);
+            assert!(this.ws.folder_downgrade_confirmed);
+            this.apply_folder_rule(cx);
+
+            // 6. History & Settings tabs: language switch, cache clear, update notice.
+            this.select_tab(NavTab::History, cx);
+            this.select_tab(NavTab::Settings, cx);
+            this.set_language(Lang::PtBr, cx);
+            assert_eq!(this.ws.lang, Lang::PtBr);
+            this.set_language(Lang::En, cx);
+            assert_eq!(this.ws.lang, Lang::En);
+            this.clear_cache(cx);
+            this.check_updates(cx);
+            assert!(!this.update_status.is_empty());
+        });
+
+        // Verify rendering across all 5 tabs never panics in headless GPUI.
+        for tab in [
+            NavTab::Green,
+            NavTab::Yellow,
+            NavTab::Folders,
+            NavTab::History,
+            NavTab::Settings,
+        ] {
+            view.update(cx, |this, cx| this.select_tab(tab, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        // Verify stale preview images are cleared on cache miss and comparer actions are guarded
+        // off Green/Yellow tabs, plus downgrade confirmation resets when recomputing folder preview.
+        view.update(cx, |this, cx| {
+            this.select_tab(NavTab::Green, cx);
+            let dummy = Arc::new(RgbaImage {
+                width: 4,
+                height: 4,
+                rgba: vec![255u8; 4 * 4 * 4],
+            });
+            this.ws.lru.insert(Path::new(r"F:\lib\A\one.png"), dummy);
+            this.select_green_group(0, cx);
+            this.render_zoomed_from_cache();
+            assert!(this.left_img.is_some());
+            assert!(this.right_img.is_none());
+
+            // Switching to group 1 (uncached) must clear `left_img` instead of keeping group 0's image.
+            this.select_green_group(1, cx);
+            this.render_zoomed_from_cache();
+            assert!(this.left_img.is_none());
+            assert!(this.right_img.is_none());
+
+            // Comparer shortcuts must be ignored when on non-comparer tabs (Settings).
+            let mode_before = this.ws.compare_mode;
+            this.select_tab(NavTab::Settings, cx);
+            this.toggle_blink(cx);
+            assert_eq!(this.ws.compare_mode, mode_before);
+
+            // Recomputing folder preview must reset `folder_downgrade_confirmed`.
+            this.select_tab(NavTab::Folders, cx);
+            this.select_folder_pair(0, cx);
+            this.set_folder_keep_a(false, cx);
+            this.confirm_folder_downgrade(cx);
+            assert!(this.ws.folder_downgrade_confirmed);
+            let _ = this.ws.recompute_folder_preview();
+            assert!(!this.ws.folder_downgrade_confirmed);
+        });
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test cleanup of its own temporary folder"
+        )]
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

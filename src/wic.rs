@@ -8,6 +8,7 @@
     reason = "Windows Imaging Component (WIC) is a COM API with no safe Rust binding"
 )]
 
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat16bppGray, GUID_WICPixelFormat16bppGrayHalf,
     GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppRGBA,
@@ -19,7 +20,7 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 
 /// Pixel output of a WIC decode (tightly packed RGBA8).
@@ -64,19 +65,16 @@ impl std::fmt::Display for WicError {
     }
 }
 
-thread_local! {
-    static FACTORY: Result<IWICImagingFactory, String> = {
-        // SAFETY: `CoInitializeEx` with `COINIT_MULTITHREADED` initializes COM once for this
-        // thread (kept active until thread exit, matching the thread-local lifetime of `FACTORY`).
-        // If COM was already initialized in STA (`RPC_E_CHANGED_MODE`), `IWICImagingFactory` is
-        // still creatable; if COM failed to initialize, `CoCreateInstance` returns an error that
-        // propagates safely as `Err(String)`.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| e.to_string())
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: `_guard` is declared before `factory` and every WIC COM object in `decode`;
+            // Rust drops locals in reverse declaration order so all COM interfaces release before
+            // `CoUninitialize` runs on the same thread (never during TLS teardown).
+            unsafe { CoUninitialize() };
         }
-    };
+    }
 }
 
 /// `WINCODEC_ERR_COMPONENTNOTFOUND` (0x88982F50).
@@ -118,95 +116,119 @@ pub fn decode(
     full_decode_limit: u64,
     thumb_max: u32,
 ) -> Result<WicDecoded, WicError> {
-    FACTORY.with(|fac| {
-        let f = fac
-            .as_ref()
-            .map_err(|e| WicError::CodecUnavailable(e.clone()))?;
-        // SAFETY: `FACTORY` initialized COM on this thread before returning `f`. `data` is
-        // borrowed for the entire call and strictly outlives `stream`, `dec`, `frame`,
-        // `converted`, and `source` (all local COM objects drop before `decode` returns, so
-        // `InitializeFromMemory` never reads dangling memory). All output pointers (`&mut w`,
-        // `&mut h`, `&mut rgba`) point to live, properly sized local storage; `stride` and
-        // `total` are checked against overflow via `checked_mul`.
-        unsafe {
-            let stream = f
-                .CreateStream()
-                .map_err(|e| WicError::Decode(e.to_string()))?;
-            stream
-                .InitializeFromMemory(data)
-                .map_err(|e| WicError::Decode(e.to_string()))?;
-            let dec = f
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .map_err(|e| map_open_err(&e))?;
-            let frames = dec.GetFrameCount().unwrap_or(1).max(1);
-            let frame = dec
-                .GetFrame(0)
-                .map_err(|e| WicError::Decode(e.to_string()))?;
-            let (mut w, mut h) = (0u32, 0u32);
-            frame
-                .GetSize(&mut w, &mut h)
-                .map_err(|e| WicError::Decode(e.to_string()))?;
-            let pixels = u64::from(w) * u64::from(h);
-            if w == 0 || h == 0 || pixels > max_pixels {
-                return Err(WicError::TooLarge {
-                    width: w,
-                    height: h,
-                });
-            }
-            let high_bit_depth = frame
-                .GetPixelFormat()
-                .is_ok_and(|g| is_high_bit_depth_guid(&g));
+    if u32::try_from(data.len()).is_err() {
+        return Err(WicError::Decode(
+            "input exceeds 4 GiB WIC buffer limit".into(),
+        ));
+    }
+    // SAFETY: Initializes COM MTA for this call when not already initialized on this thread.
+    // `ComGuard` drops after `f` and all local WIC interfaces, balancing `CoInitializeEx`.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = if hr.is_ok() {
+        true
+    } else if hr == RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return Err(WicError::CodecUnavailable(format!(
+            "CoInitializeEx failed: {hr:?}"
+        )));
+    };
+    let _com_guard = ComGuard(need_uninit);
 
-            // Convert to 32bppRGBA (or fallback 32bppBGRA) BEFORE scaling: some HEIF codecs expose
-            // pixel formats that IWICBitmapScaler rejects with E_INVALIDARG if scaled directly.
-            let (converted, is_bgra) = convert_to_32bpp(f, &frame.into())?;
+    // SAFETY: COM is initialized on this thread; `f` drops before `_com_guard`.
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| WicError::CodecUnavailable(e.to_string()))?;
+    let f = &factory;
 
-            let (out_w, out_h, scaled, source) = if pixels > full_decode_limit {
-                let (tw, th) = fit_max_side(w, h, thumb_max);
-                let scaler = f
-                    .CreateBitmapScaler()
-                    .map_err(|e| WicError::Decode(e.to_string()))?;
-                scaler
-                    .Initialize(&converted, tw, th, WICBitmapInterpolationModeFant)
-                    .map_err(|e| WicError::Decode(e.to_string()))?;
-                (tw, th, true, IWICBitmapSource::from(scaler))
-            } else {
-                (w, h, false, converted)
-            };
+    // SAFETY: COM is active for this call. `data` is borrowed for the entire call and strictly
+    // outlives `stream`, `dec`, `frame`, `converted`, and `source` (all local COM objects drop
+    // before `decode` returns, so `InitializeFromMemory` never reads dangling memory). All
+    // output pointers (`&mut w`, `&mut h`, `&mut rgba`) point to live, properly sized local
+    // storage; `stride` and `total` are checked against `u32` and `usize` overflow.
+    unsafe {
+        let stream = f
+            .CreateStream()
+            .map_err(|e| WicError::Decode(e.to_string()))?;
+        stream
+            .InitializeFromMemory(data)
+            .map_err(|e| WicError::Decode(e.to_string()))?;
+        let dec = f
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| map_open_err(&e))?;
+        let frames = dec.GetFrameCount().unwrap_or(1).max(1);
+        let frame = dec
+            .GetFrame(0)
+            .map_err(|e| WicError::Decode(e.to_string()))?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame
+            .GetSize(&mut w, &mut h)
+            .map_err(|e| WicError::Decode(e.to_string()))?;
+        let pixels = u64::from(w) * u64::from(h);
+        if w == 0 || h == 0 || pixels > max_pixels {
+            return Err(WicError::TooLarge {
+                width: w,
+                height: h,
+            });
+        }
+        let high_bit_depth = frame
+            .GetPixelFormat()
+            .is_ok_and(|g| is_high_bit_depth_guid(&g));
 
-            let stride = out_w.checked_mul(4).ok_or(WicError::TooLarge {
+        // Convert to 32bppRGBA (or fallback 32bppBGRA) BEFORE scaling: some HEIF codecs expose
+        // pixel formats that IWICBitmapScaler rejects with E_INVALIDARG if scaled directly.
+        let (converted, is_bgra) = convert_to_32bpp(f, &frame.into())?;
+
+        let (out_w, out_h, scaled, source) = if pixels > full_decode_limit {
+            let (tw, th) = fit_max_side(w, h, thumb_max);
+            let scaler = f
+                .CreateBitmapScaler()
+                .map_err(|e| WicError::Decode(e.to_string()))?;
+            scaler
+                .Initialize(&converted, tw, th, WICBitmapInterpolationModeFant)
+                .map_err(|e| WicError::Decode(e.to_string()))?;
+            (tw, th, true, IWICBitmapSource::from(scaler))
+        } else {
+            (w, h, false, converted)
+        };
+
+        let stride = out_w.checked_mul(4).ok_or(WicError::TooLarge {
+            width: out_w,
+            height: out_h,
+        })?;
+        let total = (stride as usize)
+            .checked_mul(out_h as usize)
+            .ok_or(WicError::TooLarge {
                 width: out_w,
                 height: out_h,
             })?;
-            let total =
-                (stride as usize)
-                    .checked_mul(out_h as usize)
-                    .ok_or(WicError::TooLarge {
-                        width: out_w,
-                        height: out_h,
-                    })?;
-            let mut rgba = vec![0u8; total];
-            source
-                .CopyPixels(std::ptr::null(), stride, &mut rgba)
-                .map_err(|e| WicError::Decode(e.to_string()))?;
-            if is_bgra {
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    px.swap(0, 2);
-                }
-            }
-
-            Ok(WicDecoded {
+        if u32::try_from(total).is_err() {
+            return Err(WicError::TooLarge {
                 width: out_w,
                 height: out_h,
-                native_width: w,
-                native_height: h,
-                scaled,
-                frames,
-                high_bit_depth,
-                rgba,
-            })
+            });
         }
-    })
+        let mut rgba = vec![0u8; total];
+        source
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .map_err(|e| WicError::Decode(e.to_string()))?;
+        if is_bgra {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+
+        Ok(WicDecoded {
+            width: out_w,
+            height: out_h,
+            native_width: w,
+            native_height: h,
+            scaled,
+            frames,
+            high_bit_depth,
+            rgba,
+        })
+    }
 }
 
 /// Converts `src` to `32bppRGBA`, falling back to `32bppBGRA` if the codec/converter requires it.

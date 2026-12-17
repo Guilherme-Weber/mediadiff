@@ -1,7 +1,7 @@
 //! UI-agnostic internationalization catalog (American English default + Brazilian Portuguese).
 //!
-//! Kept framework-free so both the Stage 5 Slint UI and any future UI front end (e.g. GPUI)
-//! share the exact same strings and formatting helpers.
+//! Kept framework-free so the desktop UI and domain workspace share the exact same strings and
+//! formatting helpers.
 
 /// Supported UI languages (English is the default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -51,6 +51,7 @@ pub struct Labels {
     pub btn_open_session: &'static str,
     pub btn_cancel: &'static str,
     pub btn_auto_best: &'static str,
+    pub btn_clear_selection: &'static str,
     pub btn_recycle_bin: &'static str,
     pub btn_move_folder: &'static str,
     pub btn_undo_batch: &'static str,
@@ -83,8 +84,14 @@ pub struct Labels {
     pub badge_exact: &'static str,
     pub badge_same_pixels: &'static str,
     pub badge_reencoded: &'static str,
+    pub badge_near_identical: &'static str,
+    pub badge_variant: &'static str,
     pub badge_edited: &'static str,
     pub badge_similar: &'static str,
+    pub filter_all: &'static str,
+    pub pill_keep: &'static str,
+    pub pill_discard: &'static str,
+    pub pill_disposed: &'static str,
     pub safety_note: &'static str,
     pub yellow_isolation_note: &'static str,
     pub downgrade_warning_title: &'static str,
@@ -99,6 +106,8 @@ pub struct Labels {
     pub settings_about_desc: &'static str,
     pub settings_shortcuts_title: &'static str,
     pub top_empty_hint: &'static str,
+    pub toggle_sidebar: &'static str,
+    pub action_move_prefix: &'static str,
 }
 
 const PT_BR: Labels = Labels {
@@ -112,6 +121,7 @@ const PT_BR: Labels = Labels {
     btn_open_session: "Abrir sessão...",
     btn_cancel: "Cancelar",
     btn_auto_best: "Auto: manter melhor",
+    btn_clear_selection: "Limpar seleção",
     btn_recycle_bin: "Enviar à Lixeira",
     btn_move_folder: "Mover para pasta...",
     btn_undo_batch: "Desfazer lote",
@@ -144,10 +154,16 @@ const PT_BR: Labels = Labels {
     badge_exact: "Exata",
     badge_same_pixels: "Mesmos pixels",
     badge_reencoded: "Re-codificada",
-    badge_edited: "Editada",
+    badge_near_identical: "Quase idêntica",
+    badge_variant: "Variante",
+    badge_edited: "Recorte / Rotação",
     badge_similar: "Parecida",
+    filter_all: "Todos",
+    pill_keep: "MANTER",
+    pill_discard: "DESCARTAR",
+    pill_disposed: "MOVIDO",
     safety_note: "Nada é apagado em definitivo. Ao menos 1 cópia física sempre sobrevive.",
-    yellow_isolation_note: "Alertas amarelos nunca entram em ações em massa de grupos verdes.",
+    yellow_isolation_note: "Isolado das regras em lote dos Verdes. Auto-seleção aqui aplica só à categoria amarela ativa.",
     downgrade_warning_title: "Atenção: a cópia mantida tem qualidade inferior à descartada.",
     keep_a_discard_b: "Manter Pasta A, descartar B",
     keep_b_discard_a: "Manter Pasta B, descartar A",
@@ -160,6 +176,8 @@ const PT_BR: Labels = Labels {
     settings_about_desc: "Localizador de imagens duplicadas para Windows com busca na GPU, verificação Oklab em camadas e ações reversíveis. Licença MIT.",
     settings_shortcuts_title: "Atalhos de teclado",
     top_empty_hint: "Escolha uma pasta para varrer ou abra uma sessão salva.",
+    toggle_sidebar: "Alternar barra lateral",
+    action_move_prefix: "Mover ->",
 };
 
 const EN: Labels = Labels {
@@ -173,6 +191,7 @@ const EN: Labels = Labels {
     btn_open_session: "Open session...",
     btn_cancel: "Cancel",
     btn_auto_best: "Auto: keep best",
+    btn_clear_selection: "Clear selection",
     btn_recycle_bin: "Send to Recycle Bin",
     btn_move_folder: "Move to folder...",
     btn_undo_batch: "Undo batch",
@@ -205,10 +224,16 @@ const EN: Labels = Labels {
     badge_exact: "Exact",
     badge_same_pixels: "Same pixels",
     badge_reencoded: "Re-encoded",
-    badge_edited: "Edited",
+    badge_near_identical: "Near-identical",
+    badge_variant: "Variant",
+    badge_edited: "Crop / Rotate",
     badge_similar: "Similar",
+    filter_all: "All",
+    pill_keep: "KEEP",
+    pill_discard: "DISCARD",
+    pill_disposed: "MOVED",
     safety_note: "Never permanently deletes. At least 1 physical copy always survives.",
-    yellow_isolation_note: "Yellow alerts never enter bulk actions on green groups.",
+    yellow_isolation_note: "Isolated from Green bulk rules. Auto-select here applies only to the active Yellow category.",
     downgrade_warning_title: "Warning: kept copy has lower quality than discarded copy.",
     keep_a_discard_b: "Keep Folder A, discard B",
     keep_b_discard_a: "Keep Folder B, discard A",
@@ -221,6 +246,8 @@ const EN: Labels = Labels {
     settings_about_desc: "Precision-first duplicate image finder for Windows with GPU search, layered Oklab verification, and reversible actions. MIT License.",
     settings_shortcuts_title: "Keyboard shortcuts",
     top_empty_hint: "Pick a folder to scan or open a saved session.",
+    toggle_sidebar: "Toggle sidebar",
+    action_move_prefix: "Move ->",
 };
 
 /// Returns the static label table for `lang`.

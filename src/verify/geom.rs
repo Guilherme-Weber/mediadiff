@@ -1,0 +1,502 @@
+//! Pure-Rust local keypoint extraction and deterministic 2D similarity RANSAC for geometric
+//! variant/crop verification.
+//!
+//! Proves whether two images share aligned artwork geometry (crops, zooms, borders, speech
+//! bubbles, signatures, watermarks, outfit or background swaps) without relying on brittle
+//! global color or SSCD thresholds.
+
+use crate::decode::RgbaImage;
+
+/// Maximum longer side used for multi-scale keypoint extraction.
+const KP_MAX_SIDE: u32 = 384;
+/// Minimum RANSAC inlier count required for a confirmed geometric match.
+pub const MIN_GEOM_INLIERS: u32 = 16;
+/// Minimum 2D spatial span (`max(min_span_a, min_span_b)`) rejecting 1D corner logos/watermarks.
+const MIN_GEOM_SPAN_2D: f32 = 0.18;
+/// Minimum diagonal spread in both images (`min(diag_a, diag_b)`).
+const MIN_GEOM_DIAG: f32 = 0.20;
+
+/// One local multi-scale corner keypoint with a 64-D normalized gradient-grid descriptor.
+#[derive(Debug, Clone)]
+pub struct Keypoint {
+    /// Isotropic coordinates normalized by `max(width, height)` (`0.0..=1.0`).
+    pub x: f32,
+    pub y: f32,
+    /// Clamped, L2-normalized 4x4 cell x 4-orientation (`+x, -x, +y, -y`) gradient descriptor.
+    pub desc: [f32; 64],
+}
+
+/// Multi-scale local keypoints extracted once per image thumbnail.
+#[derive(Debug, Clone, Default)]
+pub struct KeypointSet {
+    pub points: Vec<Keypoint>,
+}
+
+/// Geometric correspondence found by deterministic 2D scale+translation RANSAC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeomMatch {
+    /// Mutual nearest-neighbor keypoints consistent with the winning 2D similarity model.
+    pub inliers: u32,
+    /// Larger of the two images' `min(x_span, y_span)` over inliers (blocks thin 1D corner logos).
+    pub min_span: f32,
+    /// Smaller of the two images' diagonal inlier bounding-box span.
+    pub diag_span: f32,
+    /// Estimated isotropic scale ratio `scale_b / scale_a`.
+    pub scale: f32,
+}
+
+impl GeomMatch {
+    /// True when the geometric match has enough spatially distributed inliers to prove that
+    /// image A and image B share the same underlying artwork/crop.
+    #[must_use]
+    pub fn is_confirmed(self) -> bool {
+        self.inliers >= MIN_GEOM_INLIERS
+            && self.min_span >= MIN_GEOM_SPAN_2D
+            && self.diag_span >= MIN_GEOM_DIAG
+    }
+}
+
+/// Converts an RGBA thumbnail to bilinear-resized `[0.0, 1.0]` luma with max side `KP_MAX_SIDE`.
+fn rgba_to_luma(img: &RgbaImage) -> Option<(Vec<f32>, usize, usize)> {
+    let w0 = img.width as usize;
+    let h0 = img.height as usize;
+    let need = w0.checked_mul(h0)?.checked_mul(4)?;
+    if w0 < 16 || h0 < 16 || img.rgba.len() < need {
+        return None;
+    }
+    let long = w0.max(h0);
+    let (w, h) = if long > KP_MAX_SIDE as usize {
+        let s = f64::from(KP_MAX_SIDE) / long as f64;
+        (
+            ((w0 as f64 * s).round() as usize).max(16),
+            ((h0 as f64 * s).round() as usize).max(16),
+        )
+    } else {
+        (w0, h0)
+    };
+    let mut out = vec![0.0f32; w * h];
+    let sx = w0 as f32 / w as f32;
+    let sy = h0 as f32 / h as f32;
+    for y in 0..h {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (h0 - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h0 - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * w0;
+        let row1 = y1 * w0;
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (w0 - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(w0 - 1);
+            let wx = fx - x0 as f32;
+            let luma = |idx: usize| -> f32 {
+                let p = idx * 4;
+                // Composite premultiplied/straight alpha over mid-gray so transparent borders stay neutral.
+                let a = f32::from(img.rgba[p + 3]) * (1.0 / 255.0);
+                let l = (0.299 * f32::from(img.rgba[p])
+                    + 0.587 * f32::from(img.rgba[p + 1])
+                    + 0.114 * f32::from(img.rgba[p + 2]))
+                    * (1.0 / 255.0);
+                l * a + 0.5 * (1.0 - a)
+            };
+            let v00 = luma(row0 + x0);
+            let v10 = luma(row0 + x1);
+            let v01 = luma(row1 + x0);
+            let v11 = luma(row1 + x1);
+            let top = v00 + (v10 - v00) * wx;
+            let bot = v01 + (v11 - v01) * wx;
+            out[y * w + x] = top + (bot - top) * wy;
+        }
+    }
+    Some((out, w, h))
+}
+
+fn resize_luma(src: &[f32], w0: usize, h0: usize, w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; w * h];
+    let sx = w0 as f32 / w as f32;
+    let sy = h0 as f32 / h as f32;
+    for y in 0..h {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (h0 - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h0 - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * w0;
+        let row1 = y1 * w0;
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (w0 - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(w0 - 1);
+            let wx = fx - x0 as f32;
+            let v00 = src[row0 + x0];
+            let v10 = src[row0 + x1];
+            let v01 = src[row1 + x0];
+            let v11 = src[row1 + x1];
+            let top = v00 + (v10 - v00) * wx;
+            let bot = v01 + (v11 - v01) * wx;
+            out[y * w + x] = top + (bot - top) * wy;
+        }
+    }
+    out
+}
+
+fn box_blur_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let s = src[ym + xm]
+                + src[ym + x]
+                + src[ym + xp]
+                + src[yc + xm]
+                + src[yc + x]
+                + src[yc + xp]
+                + src[yp + xm]
+                + src[yp + x]
+                + src[yp + xp];
+            out[yc + x] = s * (1.0 / 9.0);
+        }
+    }
+    out
+}
+
+/// Extracts up to ~485 multi-scale Harris corner keypoints with 64-D gradient-grid descriptors.
+#[must_use]
+pub fn extract_keypoints(img: &RgbaImage) -> KeypointSet {
+    let Some((base, w0, h0)) = rgba_to_luma(img) else {
+        return KeypointSet::default();
+    };
+    let max_side = w0.max(h0) as f32;
+    let scales: [(f32, usize); 3] = [(1.0, 220), (0.707_106_77, 155), (0.5, 110)];
+    let mut points = Vec::with_capacity(485);
+
+    for (sc, max_k) in scales {
+        let sw = ((w0 as f32 * sc).round() as usize).max(1);
+        let sh = ((h0 as f32 * sc).round() as usize).max(1);
+        if sw < 32 || sh < 32 {
+            continue;
+        }
+        let owned;
+        let plane: &[f32] = if (sc - 1.0).abs() < f32::EPSILON {
+            &base
+        } else {
+            owned = resize_luma(&base, w0, h0, sw, sh);
+            &owned
+        };
+
+        let n = sw * sh;
+        let mut gx = vec![0.0f32; n];
+        let mut gy = vec![0.0f32; n];
+        let mut gxx = vec![0.0f32; n];
+        let mut gyy = vec![0.0f32; n];
+        let mut gxy = vec![0.0f32; n];
+        for y in 1..(sh - 1) {
+            let r = y * sw;
+            let rm = (y - 1) * sw;
+            let rp = (y + 1) * sw;
+            for x in 1..(sw - 1) {
+                let dx = plane[r + x + 1] - plane[r + x - 1];
+                let dy = plane[rp + x] - plane[rm + x];
+                let i = r + x;
+                gx[i] = dx;
+                gy[i] = dy;
+                gxx[i] = dx * dx;
+                gyy[i] = dy * dy;
+                gxy[i] = dx * dy;
+            }
+        }
+
+        let ixx = box_blur_3x3(&gxx, sw, sh);
+        let iyy = box_blur_3x3(&gyy, sw, sh);
+        let ixy = box_blur_3x3(&gxy, sw, sh);
+
+        let mut resp = vec![0.0f32; n];
+        for i in 0..n {
+            let det = ixx[i] * iyy[i] - ixy[i] * ixy[i];
+            let tr = ixx[i] + iyy[i] + 1e-8;
+            resp[i] = det / tr;
+        }
+
+        // 5x5 non-maximum suppression with 9 px border margin for the 16x16 descriptor patch.
+        let mut peaks: Vec<(f32, usize, usize)> = Vec::new();
+        for y in 9..(sh - 9) {
+            let r = y * sw;
+            for x in 9..(sw - 9) {
+                let v = resp[r + x];
+                if v <= 1e-4 {
+                    continue;
+                }
+                let mut is_max = true;
+                'nms: for dy in -2isize..=2 {
+                    let nr = (y as isize + dy) as usize * sw;
+                    for dx in -2isize..=2 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if resp[nr + (x as isize + dx) as usize] > v {
+                            is_max = false;
+                            break 'nms;
+                        }
+                    }
+                }
+                if is_max {
+                    peaks.push((v, y, x));
+                }
+            }
+        }
+        // Deterministic ordering: descending corner response, then (y, x) tie-break.
+        peaks.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        peaks.truncate(max_k);
+
+        let inv_sc_max = 1.0 / (sc * max_side);
+        for (_, y, x) in peaks {
+            let mut desc = [0.0f32; 64];
+            let mut di = 0usize;
+            for cy in 0..4 {
+                let y0 = y - 8 + cy * 4;
+                for cx in 0..4 {
+                    let x0 = x - 8 + cx * 4;
+                    let mut px = 0.0f32;
+                    let mut nx = 0.0f32;
+                    let mut py = 0.0f32;
+                    let mut ny = 0.0f32;
+                    for yy in y0..(y0 + 4) {
+                        let rr = yy * sw;
+                        for xx in x0..(x0 + 4) {
+                            let dx = gx[rr + xx];
+                            let dy = gy[rr + xx];
+                            if dx > 0.0 {
+                                px += dx;
+                            } else {
+                                nx -= dx;
+                            }
+                            if dy > 0.0 {
+                                py += dy;
+                            } else {
+                                ny -= dy;
+                            }
+                        }
+                    }
+                    desc[di] = px;
+                    desc[di + 1] = nx;
+                    desc[di + 2] = py;
+                    desc[di + 3] = ny;
+                    di += 4;
+                }
+            }
+            let norm_sq: f32 = desc.iter().map(|v| v * v).sum();
+            if norm_sq <= 1e-10 {
+                continue;
+            }
+            let inv_n = norm_sq.sqrt().recip();
+            let mut clamp_sq = 0.0f32;
+            for v in &mut desc {
+                let c = (*v * inv_n).min(0.25);
+                *v = c;
+                clamp_sq += c * c;
+            }
+            let inv_c = clamp_sq.sqrt().max(1e-8).recip();
+            for v in &mut desc {
+                *v *= inv_c;
+            }
+            points.push(Keypoint {
+                x: x as f32 * inv_sc_max,
+                y: y as f32 * inv_sc_max,
+                desc,
+            });
+        }
+    }
+
+    KeypointSet { points }
+}
+
+#[inline]
+fn dot64(a: &[f32; 64], b: &[f32; 64]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..64 {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+/// Deterministic PRNG (splitmix64) for reproducible RANSAC sampling.
+#[inline]
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Matches two [`KeypointSet`]s via mutual nearest neighbors + Lowe ratio test, then verifies
+/// geometric alignment with deterministic 2-point upright scale+translation RANSAC.
+#[must_use]
+pub fn match_keypoints(a: &KeypointSet, b: &KeypointSet) -> Option<GeomMatch> {
+    let na = a.points.len();
+    let nb = b.points.len();
+    if na < 8 || nb < 8 {
+        return None;
+    }
+
+    let mut row_best: Vec<(usize, f32, f32)> = vec![(0, -2.0, -2.0); na];
+    let mut col_best: Vec<(usize, f32)> = vec![(0, -2.0); nb];
+
+    for (i, pa) in a.points.iter().enumerate() {
+        let mut bj = 0usize;
+        let mut s1 = -2.0f32;
+        let mut s2 = -2.0f32;
+        for (j, pb) in b.points.iter().enumerate() {
+            let s = dot64(&pa.desc, &pb.desc);
+            if s > s1 {
+                s2 = s1;
+                s1 = s;
+                bj = j;
+            } else if s > s2 {
+                s2 = s;
+            }
+            if s > col_best[j].1 {
+                col_best[j] = (i, s);
+            }
+        }
+        row_best[i] = (bj, s1, s2);
+    }
+
+    let mut ma: Vec<(f32, f32)> = Vec::new();
+    let mut mb: Vec<(f32, f32)> = Vec::new();
+    for (i, &(j, s1, s2)) in row_best.iter().enumerate() {
+        if col_best[j].0 == i && s1 > 0.72 {
+            let d1 = (2.0 - 2.0 * s1).max(0.0).sqrt();
+            let d2 = (2.0 - 2.0 * s2).max(1e-8).sqrt();
+            if d1 / d2 < 0.85 {
+                ma.push((a.points[i].x, a.points[i].y));
+                mb.push((b.points[j].x, b.points[j].y));
+            }
+        }
+    }
+
+    let nm = ma.len();
+    if nm < 8 {
+        return None;
+    }
+
+    let tol_sq = 0.025f32 * 0.025f32;
+    let mut best_inl = 0u32;
+    let mut best_model: Option<(f32, f32, f32)> = None;
+
+    let mut eval_pair = |i1: usize, i2: usize| {
+        let dax = ma[i2].0 - ma[i1].0;
+        let day = ma[i2].1 - ma[i1].1;
+        let dbx = mb[i2].0 - mb[i1].0;
+        let dby = mb[i2].1 - mb[i1].1;
+        let la = dax.hypot(day);
+        let lb = dbx.hypot(dby);
+        if la < 0.03 || lb < 0.03 {
+            return;
+        }
+        let s = lb / la;
+        if !(0.20..=5.0).contains(&s) {
+            return;
+        }
+        // Upright direction consistency (rejects random non-aligned reflections/rotations).
+        let dir_cos = (dax * dbx + day * dby) / (la * lb);
+        if dir_cos < 0.96 {
+            return;
+        }
+        let tx = mb[i1].0 - s * ma[i1].0;
+        let ty = mb[i1].1 - s * ma[i1].1;
+        let mut cnt = 0u32;
+        for k in 0..nm {
+            let ex = s * ma[k].0 + tx - mb[k].0;
+            let ey = s * ma[k].1 + ty - mb[k].1;
+            if ex * ex + ey * ey < tol_sq {
+                cnt += 1;
+            }
+        }
+        if cnt > best_inl {
+            best_inl = cnt;
+            best_model = Some((s, tx, ty));
+        }
+    };
+
+    if nm <= 28 {
+        for i1 in 0..nm {
+            for i2 in (i1 + 1)..nm {
+                eval_pair(i1, i2);
+            }
+        }
+    } else {
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        for _ in 0..400 {
+            let i1 = (next_u64(&mut rng) as usize) % nm;
+            let mut i2 = (next_u64(&mut rng) as usize) % (nm - 1);
+            if i2 >= i1 {
+                i2 += 1;
+            }
+            eval_pair(i1, i2);
+        }
+    }
+
+    let (s, tx, ty) = best_model?;
+    if best_inl < 4 {
+        return Some(GeomMatch {
+            inliers: best_inl,
+            min_span: 0.0,
+            diag_span: 0.0,
+            scale: s,
+        });
+    }
+
+    let mut min_xa = f32::INFINITY;
+    let mut max_xa = f32::NEG_INFINITY;
+    let mut min_ya = f32::INFINITY;
+    let mut max_ya = f32::NEG_INFINITY;
+    let mut min_xb = f32::INFINITY;
+    let mut max_xb = f32::NEG_INFINITY;
+    let mut min_yb = f32::INFINITY;
+    let mut max_yb = f32::NEG_INFINITY;
+
+    for k in 0..nm {
+        let ex = s * ma[k].0 + tx - mb[k].0;
+        let ey = s * ma[k].1 + ty - mb[k].1;
+        if ex * ex + ey * ey < tol_sq {
+            min_xa = min_xa.min(ma[k].0);
+            max_xa = max_xa.max(ma[k].0);
+            min_ya = min_ya.min(ma[k].1);
+            max_ya = max_ya.max(ma[k].1);
+            min_xb = min_xb.min(mb[k].0);
+            max_xb = max_xb.max(mb[k].0);
+            min_yb = min_yb.min(mb[k].1);
+            max_yb = max_yb.max(mb[k].1);
+        }
+    }
+
+    let sx_a = (max_xa - min_xa).max(0.0);
+    let sy_a = (max_ya - min_ya).max(0.0);
+    let sx_b = (max_xb - min_xb).max(0.0);
+    let sy_b = (max_yb - min_yb).max(0.0);
+    let min_span = sx_a.min(sy_a).max(sx_b.min(sy_b));
+    let diag_span = sx_a.hypot(sy_a).min(sx_b.hypot(sy_b));
+
+    Some(GeomMatch {
+        inliers: best_inl,
+        min_span,
+        diag_span,
+        scale: s,
+    })
+}
+
+/// Convenience helper extracting keypoints for both thumbnails and matching them directly.
+#[must_use]
+pub fn verify_geometry(a: &RgbaImage, b: &RgbaImage) -> Option<GeomMatch> {
+    let ka = extract_keypoints(a);
+    let kb = extract_keypoints(b);
+    match_keypoints(&ka, &kb)
+}

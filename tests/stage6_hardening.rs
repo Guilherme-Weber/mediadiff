@@ -642,6 +642,7 @@ proptest! {
                 phash_best8: 4,
                 frame: None,
                 crop: None,
+                geom: None,
                 reasons: Vec::new(),
             });
         }

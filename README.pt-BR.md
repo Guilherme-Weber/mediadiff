@@ -17,7 +17,7 @@
 
 O `mediadiff` é um aplicativo desktop e CLI em Rust para Windows que encontra imagens duplicadas em bibliotecas grandes sem misturar fotos editadas, recortadas ou apenas parecidas em lotes de remoção. Ele combina hash exato de bytes (`BLAKE3`), hash de pixels nativos, embeddings na GPU (`SSCD` em DirectML ou CUDA), hashes perceptuais nas 8 orientações e verificação em camadas no espaço Oklab em duas filas separadas: duplicatas confirmadas (**Verde**) e alertas visuais (**Amarelo**).
 
-**Situação:** `v0.1.1` (em desenvolvimento ativo para Windows 10 e 11 x64). A interface abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR`, pelo botão superior que exibe o idioma ativo ou na aba **Opções**).
+**Situação:** `v0.2.0` (em desenvolvimento ativo para Windows 10 e 11 x64). A interface desktop usa GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR` ou na aba **Opções**).
 
 ## Por que usar o mediadiff
 
@@ -46,7 +46,7 @@ As medições abaixo vêm de um corpus rotulado de 9.315 pares (8.719 imagens, 7
 - **Velocidade de varredura:** varredura fria das Etapas 1 a 3 em 8.719 imagens em `25,8 s` (embeddings DirectML + kNN CUDA `f16`); reexecução quente do cache SQLite em `1,2 s` com 0 leituras de disco. Verificação Oklab (Etapa 4) de 67.306 candidatos com teto de 512 MiB em `148,4 s` (`1,01x` decodificações por componente conexa). Em 1,32 milhão de arquivos (1,17 milhão de imagens) em HDDs, a Etapa 1 levou 118 min a frio e 126 s do cache.
 - **Sem remoção permanente:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create` e `fs::write` são bloqueados pelo compilador via [clippy.toml](clippy.toml). Arquivos só saem das pastas varridas pela Lixeira do Windows (`IFileOperation` com `FOFX_RECYCLEONDELETE`, após checar cota por volume e `NukeOnDelete`) ou por movimentação sem sobrescrita (`MoveFileW` no mesmo volume; cópia `create_new` + `sync_all` + verificação `BLAKE3` entre volumes).
 - **Ao menos uma cópia física sempre sobrevive:** `actions::plan_actions` recusa qualquer lote que deixe zero cópias físicas sobreviventes em um grupo, e `execute_plan` refaz o hash `BLAKE3` tanto de um sobrevivente quanto do alvo imediatamente antes de agir (proteção TOCTOU). Cada lote grava um manifesto JSON durável validado no `mediadiff undo`.
-- **Compilações verificadas:** 132 testes unitários, de integração em disco real e `proptest` (incluindo hard links NTFS, colisão de nomes, invariante multi-grupo e testes headless dos callbacks Slint), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
+- **Compilações verificadas:** 146 testes unitários, de integração em disco real, de UI GPUI headless e `proptest` (incluindo hard links NTFS, colisão de nomes, invariante multi-grupo, leitura de metadados EXIF, RANSAC geométrico de pontos-chave, ajuste afim de tom em Oklab, sincronia de descarte entre grupos e navegação/rebaixamento no GPUI headless), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
 
 ## Instalação
 
@@ -74,7 +74,7 @@ gh attestation verify mediadiff-<versao>-x86_64-pc-windows-msvc.zip --repo Guilh
 
 | Componente | Requisito | Observações |
 | --- | --- | --- |
-| Sistema | Windows 10 ou 11 (64 bits) | App nativo Win32 + Slint; não exige privilégios de administrador. |
+| Sistema | Windows 10 ou 11 (64 bits) | App nativo Win32 + GPUI (Direct3D 11); não exige privilégios de administrador. |
 | GPU (opcional) | GPU DirectX 12 (DirectML) ou NVIDIA (CUDA) | `DirectML.dll` vai empacotada; fallback em CPU funciona sem GPU. |
 | Formatos | `jpg`/`jpeg`, `png` (incl. APNG), `gif` (estático e animado), `webp` (estático e animado), `bmp`, `tif`/`tiff`, `ico`, `heic`/`heif`, `avif` | HEIF e AVIF decodificam via Windows WIC com limite de pixels e fallback de alfa `auxC`. |
 
@@ -116,7 +116,7 @@ Atalhos do comparador: `Seta para cima`/`Seta para baixo` navegam entre grupos o
 | [docs/architecture.md](docs/architecture.md) | Pipeline de 4 etapas, `ReviewWorkspace`, `ScanJob`, bancos SQLite WAL e regras de segurança |
 | [docs/adr/](docs/adr/README.md) | Registros de decisões arquiteturais (ADRs) com medições e gatilhos de revisão |
 | [docs/spikes/](docs/spikes/) | Spikes da Etapa 0 (leitura em HDD, decodificação, kNN na GPU, corpus de 9.315 pares) |
-| [docs/gpui-migration-plan.md](docs/gpui-migration-plan.md) | Plano de migração futura da interface Slint para GPUI sobre o `ReviewWorkspace` |
+| [docs/gpui-migration-plan.md](docs/gpui-migration-plan.md) | Migração concluída do Slint para GPUI Kit sobre o `ReviewWorkspace` (`ADR 0002`) |
 | [GLOSSARY.md](GLOSSARY.md) | Termos de domínio usados no código e na documentação |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Ambiente, verificações antes do commit, regras de código e fluxo de PRs |
 | [SECURITY.md](SECURITY.md) | Versões suportadas, modelo de confiança e reporte privado de vulnerabilidades |
@@ -139,4 +139,4 @@ pwsh -File scripts/package-release.ps1 -OutDir dist
 
 ## Licença
 
-O `mediadiff` é distribuído sob a [Licença MIT](LICENSE). Aviso: a versão `0.1.1` usa Slint 1.19.1 (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) na interface desktop e empacota DLLs de provedores do ONNX Runtime sob suas licenças originais.
+O `mediadiff` é distribuído sob a [Licença MIT](LICENSE). A interface desktop usa GPUI Kit (`Apache-2.0`), formando uma stack Rust permissiva MIT/Apache-2.0, e as releases portáteis empacotam DLLs de provedores do ONNX Runtime sob suas licenças originais.

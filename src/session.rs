@@ -143,6 +143,16 @@ pub struct StoredGreenMember {
     pub frame_glob_bias: Option<f32>,
     #[serde(default)]
     pub frame_shift: Option<(i8, i8)>,
+    #[serde(default)]
+    pub frame_tone_mean: Option<f32>,
+    #[serde(default)]
+    pub frame_tone_p99: Option<f32>,
+    #[serde(default)]
+    pub frame_tone_max: Option<f32>,
+    #[serde(default)]
+    pub frame_tone_cell_err: Option<f32>,
+    #[serde(default)]
+    pub frame_grad_cos: Option<f32>,
     pub sscd_cosine: Option<f32>,
 }
 
@@ -154,6 +164,30 @@ pub struct StoredCopy {
     pub volume: Option<u64>,
     #[serde(default)]
     pub file_id_hex: Option<String>,
+}
+
+/// High-bit tag applied to Yellow review group IDs stored in SQLite's `decisions` table so
+/// Yellow manual selections stay structurally disjoint from Green `group_id`s (`1..N`).
+pub const YELLOW_DECISION_TAG: u64 = 1_u64 << 62;
+
+/// User-facing Yellow alert category (supports filtering and multi-image Yellow grouping on both
+/// newly scanned and legacy saved `.sqlite` sessions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum YellowCategory {
+    NearIdentical,
+    Variant,
+    Similar,
+}
+
+impl YellowCategory {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NearIdentical => "near_identical",
+            Self::Variant => "variant",
+            Self::Similar => "similar",
+        }
+    }
 }
 
 /// Serializable snapshot of a [`YellowAlert`] inside the SQLite session.
@@ -171,11 +205,138 @@ pub struct StoredYellowAlert {
     pub phash_best8: u32,
     pub cell_err: Option<f32>,
     pub cell_bias: Option<f32>,
+    #[serde(default)]
+    pub frame_mean: Option<f32>,
+    #[serde(default)]
+    pub frame_p99: Option<f32>,
+    #[serde(default)]
+    pub frame_max: Option<f32>,
+    #[serde(default)]
+    pub frame_glob_bias: Option<f32>,
+    #[serde(default)]
+    pub tone_mean: Option<f32>,
+    #[serde(default)]
+    pub tone_p99: Option<f32>,
+    #[serde(default)]
+    pub tone_max: Option<f32>,
+    #[serde(default)]
+    pub tone_cell_err: Option<f32>,
+    #[serde(default)]
+    pub frame_grad_cos: Option<f32>,
+    #[serde(default)]
+    pub geom_inliers: Option<u32>,
     pub crop_ncc: Option<f32>,
     pub crop_cover: Option<f32>,
     pub reasons: Vec<String>,
     pub from_unmerged_green: bool,
     pub reviewed: bool,
+}
+
+impl StoredYellowAlert {
+    /// Classifies this alert into one of the three Yellow review categories:
+    /// - `NearIdentical`: same frame with uniform compression / resolution / subtle contrast only.
+    /// - `Variant`: same artwork in another version (outfit, background, color grade, watermark,
+    ///   signature, text, glasses/mouth, rotation/mirror, crop/zoom, or `sscd >= 0.78`).
+    /// - `Similar`: different pose/scene, burst, or looser visual similarity (`sscd < 0.78`).
+    ///
+    /// Re-evaluates persisted records so previously saved SQLite sessions benefit immediately
+    /// without re-scanning.
+    #[must_use]
+    pub fn category(&self) -> YellowCategory {
+        let has_geom_signals = self.frame_grad_cos.is_some() || self.geom_inliers.is_some();
+        let geom_confirmed = self
+            .geom_inliers
+            .is_some_and(|n| n >= crate::verify::geom::MIN_GEOM_INLIERS);
+        let high_sscd = if has_geom_signals {
+            self.sscd_cosine
+                .is_some_and(|c| c >= crate::verify::DEFAULT_VARIANT_SSCD_FALLBACK)
+        } else {
+            self.sscd_cosine
+                .is_some_and(|c| c >= crate::verify::DEFAULT_VARIANT_SSCD_MIN)
+        };
+        match self.class.as_str() {
+            "similar" => {
+                if geom_confirmed || high_sscd {
+                    YellowCategory::Variant
+                } else {
+                    YellowCategory::Similar
+                }
+            }
+            cls => {
+                if self.crop_ncc.is_some() {
+                    return YellowCategory::Variant;
+                }
+                if self.orient != 0 {
+                    return if cls == "variant"
+                        || geom_confirmed
+                        || self.cell_err.is_some_and(|ce| ce <= 0.08)
+                        || high_sscd
+                    {
+                        YellowCategory::Variant
+                    } else {
+                        YellowCategory::Similar
+                    };
+                }
+                let has_hard_block = self
+                    .blocking_attrs
+                    .iter()
+                    .any(|b| b != "profile" && b != "alpha");
+                if !has_hard_block && let Some(ce) = self.cell_err {
+                    if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
+                        let metrics = FrameMetrics {
+                            mean: mn,
+                            p99: self.frame_p99.unwrap_or(0.0),
+                            max: self.frame_max.unwrap_or(0.0),
+                            cell_err: ce,
+                            cell_bias: self.cell_bias.unwrap_or(ce),
+                            glob_bias: gb,
+                            shift: (0, 0),
+                            tone_mean: self.tone_mean.unwrap_or(9.0),
+                            tone_p99: self.tone_p99.unwrap_or(9.0),
+                            tone_max: self.tone_max.unwrap_or(9.0),
+                            tone_cell_err: self.tone_cell_err.unwrap_or(9.0),
+                            grad_cos: self.frame_grad_cos.unwrap_or(0.0),
+                        };
+                        if crate::verify::classify_near_identical(&metrics).is_some() {
+                            return YellowCategory::NearIdentical;
+                        }
+                        if has_geom_signals {
+                            let aligned = self.frame_grad_cos.is_some_and(|g| {
+                                g >= crate::verify::DEFAULT_VARIANT_GRAD_COS_MIN && mn <= 0.22
+                            });
+                            if aligned || geom_confirmed {
+                                return YellowCategory::Variant;
+                            }
+                        } else if mn <= 0.15 {
+                            return YellowCategory::Variant;
+                        }
+                    } else {
+                        // Legacy session without persisted `frame_mean`/`frame_max`.
+                        if cls == "near_identical" || (cls != "variant" && ce <= 0.025) {
+                            return YellowCategory::NearIdentical;
+                        }
+                        if cls == "variant"
+                            || self.reasons.iter().any(|r| r.starts_with("visual_diff("))
+                        {
+                            return YellowCategory::Variant;
+                        }
+                    }
+                }
+                if geom_confirmed
+                    || (!has_geom_signals && cls == "variant")
+                    || high_sscd
+                    || self.reasons.iter().any(|r| r == "same_pixels")
+                    || (!has_geom_signals
+                        && self
+                            .cell_err
+                            .is_some_and(|_| self.frame_mean.is_some_and(|mn| mn <= 0.15)))
+                {
+                    return YellowCategory::Variant;
+                }
+                YellowCategory::Similar
+            }
+        }
+    }
 }
 
 const SESSION_SCHEMA: &str = "
@@ -719,6 +880,11 @@ impl StoredGreenGroup {
                         cell_bias,
                         glob_bias: m.frame_glob_bias.unwrap_or(0.0),
                         shift: m.frame_shift.unwrap_or((0, 0)),
+                        tone_mean: m.frame_tone_mean.unwrap_or(0.0),
+                        tone_p99: m.frame_tone_p99.unwrap_or(0.0),
+                        tone_max: m.frame_tone_max.unwrap_or(0.0),
+                        tone_cell_err: m.frame_tone_cell_err.unwrap_or(0.0),
+                        grad_cos: m.frame_grad_cos.unwrap_or(0.0),
                     }),
                     _ => None,
                 };
@@ -825,6 +991,11 @@ fn stored_from_green(g: &GreenGroup) -> StoredGreenGroup {
                     frame_max: m.frame.map(|f| f.max),
                     frame_glob_bias: m.frame.map(|f| f.glob_bias),
                     frame_shift: m.frame.map(|f| f.shift),
+                    frame_tone_mean: m.frame.map(|f| f.tone_mean),
+                    frame_tone_p99: m.frame.map(|f| f.tone_p99),
+                    frame_tone_max: m.frame.map(|f| f.tone_max),
+                    frame_tone_cell_err: m.frame.map(|f| f.tone_cell_err),
+                    frame_grad_cos: m.frame.map(|f| f.grad_cos),
                     sscd_cosine: m.sscd_cosine,
                 }
             })
@@ -850,6 +1021,16 @@ fn stored_from_yellow(y: &YellowAlert) -> StoredYellowAlert {
         phash_best8: y.phash_best8,
         cell_err: y.frame.map(|f| f.cell_err),
         cell_bias: y.frame.map(|f| f.cell_bias),
+        frame_mean: y.frame.map(|f| f.mean),
+        frame_p99: y.frame.map(|f| f.p99),
+        frame_max: y.frame.map(|f| f.max),
+        frame_glob_bias: y.frame.map(|f| f.glob_bias),
+        tone_mean: y.frame.map(|f| f.tone_mean),
+        tone_p99: y.frame.map(|f| f.tone_p99),
+        tone_max: y.frame.map(|f| f.tone_max),
+        tone_cell_err: y.frame.map(|f| f.tone_cell_err),
+        frame_grad_cos: y.frame.map(|f| f.grad_cos),
+        geom_inliers: y.geom.filter(|g| g.is_confirmed()).map(|g| g.inliers),
         crop_ncc: y.crop.map(|c| c.ncc),
         crop_cover: y.crop.map(|c| c.cover),
         reasons: y.reasons.clone(),
@@ -1279,6 +1460,11 @@ mod tests {
             cell_bias: 0.0011,
             glob_bias: 0.0004,
             shift: (-1, 1),
+            tone_mean: 0.0018,
+            tone_p99: 0.013,
+            tone_max: 0.028,
+            tone_cell_err: 0.008,
+            grad_cos: 0.995,
         });
 
         let stored = stored_from_green(&g);

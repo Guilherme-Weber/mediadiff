@@ -121,69 +121,89 @@ fn ncc_search(
 
     let wmax = (bw as f64).min(bh as f64 * sw as f64 / sh as f64);
     let mut pad = vec![[0.0f64; 2]; fh * fw];
-    // 16 geometrically spaced scales from 0.45 to 1.0 (matches `np.geomspace(0.45, 1.0, 16)`).
-    let ratio = (1.0f64 / 0.45f64).powf(1.0 / 15.0);
-    let mut scale = 0.45f64;
-    for step in 0..16 {
-        let f = if step == 15 { 1.0 } else { scale };
-        scale *= ratio;
-        let tw = (wmax * f).round() as usize;
-        let th = ((tw as f64 * sh as f64) / sw as f64).round() as usize;
-        if th > bh || tw > bw || th < 8 || tw < 8 {
-            continue;
-        }
-        let tpl = phash::box_resize(small, sw, sh, tw, th);
-        let n = (tw * th) as f64;
-        let mean = tpl.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-        let mut norm_sq = 0.0f64;
-        pad.fill([0.0, 0.0]);
-        for y in 0..th {
-            for x in 0..tw {
-                let d = f64::from(tpl[y * tw + x]) - mean;
-                norm_sq += d * d;
-                pad[y * fw + x][0] = d;
+    let mut eval_scale =
+        |f: f64, best: &mut (f64, (usize, usize, usize, usize)), best_f: &mut f64| {
+            let tw = (wmax * f).round() as usize;
+            let th = ((tw as f64 * sh as f64) / sw as f64).round() as usize;
+            if th > bh || tw > bw || th < 8 || tw < 8 {
+                return;
             }
-        }
-        let tn = norm_sq.sqrt();
-        if tn < 1e-3 {
-            continue;
-        }
-
-        fft_2d(&mut pad, fw, fh, false);
-        // Cross-correlation in frequency domain: F(big) * conj(F(tpl)).
-        for (p, fb) in pad.iter_mut().zip(&f_big) {
-            let re = fb[0] * p[0] + fb[1] * p[1];
-            let im = fb[1] * p[0] - fb[0] * p[1];
-            *p = [re, im];
-        }
-        fft_2d(&mut pad, fw, fh, true);
-
-        let max_y = bh - th;
-        let max_x = bw - tw;
-        for y in 0..=max_y {
-            let r0 = y * stride;
-            let r1 = (y + th) * stride;
-            let p_row = y * fw;
-            for x in 0..=max_x {
-                let x1 = x + tw;
-                let win = s1[r1 + x1] - s1[r0 + x1] - s1[r1 + x] + s1[r0 + x];
-                let win2 = s2[r1 + x1] - s2[r0 + x1] - s2[r1 + x] + s2[r0 + x];
-                let var = (win2 - win * win / n).max(1e-6);
-                let ncc = pad[p_row + x][0] / (var.sqrt() * tn);
-                if ncc > best.0 {
-                    best = (ncc, (x, y, tw, th));
+            let tpl = phash::box_resize(small, sw, sh, tw, th);
+            let n = (tw * th) as f64;
+            let mean = tpl.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+            let mut norm_sq = 0.0f64;
+            pad.fill([0.0, 0.0]);
+            for y in 0..th {
+                for x in 0..tw {
+                    let d = f64::from(tpl[y * tw + x]) - mean;
+                    norm_sq += d * d;
+                    pad[y * fw + x][0] = d;
                 }
+            }
+            let tn = norm_sq.sqrt();
+            if tn < 1e-3 {
+                return;
+            }
+
+            fft_2d(&mut pad, fw, fh, false);
+            // Cross-correlation in frequency domain: F(big) * conj(F(tpl)).
+            for (p, fb) in pad.iter_mut().zip(&f_big) {
+                let re = fb[0] * p[0] + fb[1] * p[1];
+                let im = fb[1] * p[0] - fb[0] * p[1];
+                *p = [re, im];
+            }
+            fft_2d(&mut pad, fw, fh, true);
+
+            let max_y = bh - th;
+            let max_x = bw - tw;
+            for y in 0..=max_y {
+                let r0 = y * stride;
+                let r1 = (y + th) * stride;
+                let p_row = y * fw;
+                for x in 0..=max_x {
+                    let x1 = x + tw;
+                    let win = s1[r1 + x1] - s1[r0 + x1] - s1[r1 + x] + s1[r0 + x];
+                    let win2 = s2[r1 + x1] - s2[r0 + x1] - s2[r1 + x] + s2[r0 + x];
+                    let var = (win2 - win * win / n).max(1e-6);
+                    let ncc = pad[p_row + x][0] / (var.sqrt() * tn);
+                    if ncc > best.0 {
+                        *best = (ncc, (x, y, tw, th));
+                        *best_f = f;
+                    }
+                }
+            }
+        };
+
+    // Coarse pass: 18 geometrically spaced scales from 0.25 to 1.0 (handles close-up crops/zooms).
+    let mut best_f = 1.0f64;
+    let ratio = (1.0f64 / 0.25f64).powf(1.0 / 17.0);
+    let mut scale = 0.25f64;
+    for step in 0..18 {
+        let f = if step == 17 { 1.0 } else { scale };
+        scale *= ratio;
+        eval_scale(f, &mut best, &mut best_f);
+    }
+
+    // Fine pass: refine scale around the winning coarse peak (±6%) to eliminate 2-3 px drift.
+    if best.0 > 0.5 {
+        let center = best_f;
+        for mult in [0.94, 0.97, 1.03, 1.06] {
+            let f = (center * mult).clamp(0.25, 1.0);
+            if (f - center).abs() > 1e-4 {
+                eval_scale(f, &mut best, &mut best_f);
             }
         }
     }
     best
 }
 
-/// Checks whether one image is a (possibly rescaled) crop of the other via multi-scale FFT NCC
-/// at 160 px followed by Oklab `compare_frame` on the matched region.
+/// Checks whether one image is a (possibly rescaled) crop of the other via bidirectional
+/// multi-scale FFT NCC at 160 px (scales `0.25..=1.0` + fine refinement) followed by Oklab
+/// `compare_frame` on the matched region.
 ///
-/// `a_is_larger` comes from native pixel counts (`wa * ha >= wb * hb`), since 512 px thumbnails
-/// can make a squarer crop appear larger than a wide source.
+/// Tries `a_is_larger` first (from native pixel counts); if that direction does not confirm a
+/// strong crop match, tries the reverse direction as well so higher-resolution upscaled crops are
+/// still located inside a lower-resolution full image.
 #[must_use]
 pub fn register_crop(
     a: &RgbaImage,
@@ -191,8 +211,40 @@ pub fn register_crop(
     alpha: bool,
     a_is_larger: bool,
 ) -> Option<CropMatch> {
+    let first = register_crop_one_dir(a, b, alpha, a_is_larger)?;
+    let confirmed = |c: &CropMatch| {
+        c.ncc >= super::DEFAULT_CROP_NCC_MIN
+            && c.cell_err <= super::DEFAULT_CROP_CELL_ERR_MAX
+            && c.cover < 0.96
+    };
+    if confirmed(&first) {
+        return Some(first);
+    }
+    if let Some(second) = register_crop_one_dir(a, b, alpha, !a_is_larger)
+        && (confirmed(&second) || second.ncc > first.ncc)
+    {
+        return Some(second);
+    }
+    Some(first)
+}
+
+fn register_crop_one_dir(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    alpha: bool,
+    a_is_larger: bool,
+) -> Option<CropMatch> {
     let (big_img, small_img) = if a_is_larger { (a, b) } else { (b, a) };
     if big_img.width < 8 || big_img.height < 8 || small_img.width < 4 || small_img.height < 4 {
+        return None;
+    }
+    let big_need = (big_img.width as usize)
+        .checked_mul(big_img.height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    let small_need = (small_img.width as usize)
+        .checked_mul(small_img.height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if big_img.rgba.len() < big_need || small_img.rgba.len() < small_need {
         return None;
     }
     let g_big_full = phash::rgba_to_luma_on_mid_gray(&big_img.rgba, big_img.width, big_img.height);
@@ -243,7 +295,10 @@ pub fn register_crop(
             bbox: (x0, y0, x1, y1),
         });
     }
-    let mut reg_rgba = Vec::with_capacity((rw * rh * 4) as usize);
+    let cap = (rw as usize)
+        .checked_mul(rh as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    let mut reg_rgba = Vec::with_capacity(cap);
     let big_stride = big_img.width as usize * 4;
     for row in y0..y1 {
         let start = row as usize * big_stride + x0 as usize * 4;

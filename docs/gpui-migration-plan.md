@@ -1,9 +1,10 @@
-# GPUI Migration Plan (Post-v0.1.0)
+# GPUI Migration Plan (Completed in v0.2.0)
 
-Status: planned (not started). All domain logic is already decoupled from Slint in pure Rust
-modules (`workspace`, `engine`, `verify`, `groups`, `actions`, `recycle`, `session`, `comparer`,
-`i18n`). Migrating the desktop UI from Slint 1.19.1 to GPUI replaces only the thin adapter
-(`src/gui.rs`, `ui/app.slint`, and `build.rs`).
+Status: completed on 2026-12-16 (recorded in [ADR 0002](adr/0002-ui-gpui.md)). All domain logic
+remained untouched in UI-agnostic Rust modules (`workspace`, `engine`, `verify`, `groups`,
+`actions`, `recycle`, `session`, `comparer`, `header`, `i18n`), while Slint (`src/gui.rs`,
+`ui/app.slint`, `build.rs`, `slint`, `slint-build`) was replaced by `src/gpui_ui/` on
+`gpui-kit 1.0.0`.
 
 ## 1. Go / No-Go Spike (Entry Gate)
 
@@ -29,9 +30,9 @@ Before removing Slint, validate on an isolated feature flag (`--features ui-gpui
 | `src/workspace.rs` (`ReviewWorkspace`, `load_session_snapshot`, `spawn_preview_worker`, `flatten_group_copies`) | Held directly inside `Entity<WorkspaceView>` | 100% reused |
 | `src/engine.rs` (`ScanJobConfig`, `validate_scan_job`, `run_scan_job`) | Invoked from GPUI background task | 100% reused |
 | `src/comparer.rs`, `src/i18n.rs`, `src/actions.rs`, `src/session.rs`, `src/recycle.rs` | Unchanged | 100% reused |
-| `src/gui.rs` + `ui/app.slint` + `build.rs` | `src/gpui_ui/` (`mod.rs`, `theme.rs`, `lists.rs`, `comparer.rs`, `folders.rs`, `history.rs`) | Replaced |
+| `src/gui.rs` + `ui/app.slint` + `build.rs` | `src/gpui_ui/` (`mod.rs`, `theme.rs`, `lists.rs`, `comparer.rs`, `settings.rs`) | Replaced |
 | `VecModel<GroupRow>` / `VecModel<AlertRow>` clones | `uniform_list` reading directly from `ws.green_groups` and `ws.yellow_alerts` | Lower RAM, instant session open |
-| CPU `ZoomState::slice_viewport` + `SharedPixelBuffer` per pan frame | GPU `RenderImage` texture with GPU-accelerated cursor-centered zoom and pan | Smooth 120 FPS zoom/pan |
+| CPU `ZoomState::slice_viewport` + `SharedPixelBuffer` per pan frame | GPUI `RenderImage` (re-sliced via `ZoomState::slice_viewport`; GPU UV transform deferred post-`v0.2.0`) | GPU texture presentation, lower RAM |
 | `upgrade_in_event_loop` + `on_poll_async_results` | `cx.spawn` + async channel calling `cx.notify()` | Zero polling bridge |
 
 ## 3. Execution Phases
@@ -64,7 +65,8 @@ Before removing Slint, validate on an isolated feature flag (`--features ui-gpui
 
 - Add GPUI headless UI tests exercising navigation, survivor guards, downgrade confirmation, and
   batch undo.
-- Remove `slint`, `slint-build`, `build.rs`, `ui/app.slint`, and the 7 Slint transitive entries in
-  `.cargo/audit.toml`.
+- Remove `slint`, `slint-build`, `build.rs`, `ui/app.slint`, and Slint's 7 transitive entries in
+  `.cargo/audit.toml` (replaced by GPUI's 5 non-security `unmaintained` ignores in root `Cargo.lock`
+  and 0 in `fuzz/Cargo.lock` via default `ui` feature gate).
 - Update `README.md` (pure permissive MIT/Apache-2.0 stack without Slint's GPL-3.0 / Royalty-free
   dual license), `CHANGELOG.md`, and `scripts/package-release.ps1` for `v0.2.0`.
