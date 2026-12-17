@@ -22,9 +22,8 @@ Updated: 2026-12-16 (branch `spike/ui-gpui`, commit `726c9ee` + uncommitted Phas
 
 ## Pending before shipping `v0.2.0`
 
-- [ ] **Build local `v0.2.0` package and run live UI smoke test.** Run `pwsh -NoProfile -File scripts/package-release.ps1 -OutDir D:\mediadiff-test\release-0.2.0`, record final GPUI-only binary size and LTO time, and run a live smoke test against `D:\mediadiff-test\gpui-bench-61k.sqlite` (`stderr_len=0`).
+- [x] **Build local `v0.2.0` package and run live UI smoke test.** Packaged `D:\mediadiff-test\release-0.2.0\mediadiff-0.2.0-x86_64-pc-windows-msvc.zip` (`85.43 MiB`, `mediadiff.exe` `48.12 MiB`, full LTO `8m 12s`, all DLLs + `THIRD_PARTY_NOTICES.txt` verified) and ran live smoke test on `D:\mediadiff-test\gpui-bench-61k.sqlite` (`133.2 MiB` WS, `200.8 MiB` Private Bytes, title `'mediadiff: Duplicate Image Review'`, clean close, `stderr_len=0`, `orphans=0`).
 - [ ] **User visual review of the local `v0.2.0` GPUI executable.** Open `D:\mediadiff-test\release-0.2.0\mediadiff-0.2.0-x86_64-pc-windows-msvc\mediadiff.exe` and verify the GPUI Kit dark `Sidebar`, scrollbars, keyboard shortcuts (`Up`/`Down`, `B`, `D`, `+`/`-`/`0`, `R`), mouse-wheel zoom and drag pan, **Check crop**, EXIF/ICC/XMP metadata tags, error banner, and **Settings** (**Clear cache**, language switch, GitHub links).
-- [ ] **Run fuzz regression on `header_parse`, `manifest_json`, and `verify_compare` before release.**
 - [ ] **Open PR for `spike/ui-gpui` and publish `v0.2.0` (after user approval).** Push branch, verify green CI on `windows-2025`, merge into `main` via merge commit, dry-run `release.yml`, tag and push `v0.2.0`, verify `SHA256SUMS.txt` + `gh attestation verify`, and publish `v0.2.0` as `latest`.
 
 ## Post-`v0.2.0` backlog

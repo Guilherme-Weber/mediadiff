@@ -18,11 +18,40 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$fuzzToolchainFile = Join-Path $repoRoot 'fuzz\rust-toolchain.toml'
+$toolchain = if ((Test-Path $fuzzToolchainFile) -and ((Get-Content -Raw $fuzzToolchainFile) -match 'channel\s*=\s*"([^"]+)"')) {
+    $Matches[1]
+} else {
+    'nightly'
+}
+$targetList = $Targets | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+
+# Match MSVC C++ STL ASan annotation flags to prebuilt non-ASan ort-sys static libraries (avoids LNK2038).
+if ($env:CXXFLAGS -notmatch '_DISABLE_STRING_ANNOTATION') {
+    $env:CXXFLAGS = ("$env:CXXFLAGS /D_DISABLE_STRING_ANNOTATION /D_DISABLE_VECTOR_ANNOTATION").Trim()
+}
+
+# Add MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$asanDir = $null
+if (Test-Path $vswhere) {
+    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($vsPath) {
+        $dll = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Filter 'clang_rt.asan_dynamic-x86_64.dll' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+            Select-Object -First 1
+        if ($dll) { $asanDir = $dll.DirectoryName }
+    }
+}
+if ($asanDir -and ($env:PATH -notlike "*$asanDir*")) {
+    $env:PATH = "$asanDir;$env:PATH"
+}
+
 Push-Location $repoRoot
 try {
-    foreach ($target in $Targets) {
-        Write-Host "=== Fuzzing $target ($Seconds s) ==="
-        cargo fuzz run $target -- "-max_total_time=$Seconds"
+    foreach ($target in $targetList) {
+        Write-Host "=== Fuzzing $target ($Seconds s, toolchain $toolchain) ==="
+        cargo "+$toolchain" fuzz run $target -- "-max_total_time=$Seconds"
         if ($LASTEXITCODE -ne 0) {
             throw "cargo fuzz failed on target '$target'"
         }
