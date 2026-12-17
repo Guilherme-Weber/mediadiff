@@ -238,9 +238,11 @@ impl StoredYellowAlert {
                         YellowCategory::Similar
                     };
                 }
-                if self.blocking_attrs.is_empty()
-                    && let Some(ce) = self.cell_err
-                {
+                let has_hard_block = self
+                    .blocking_attrs
+                    .iter()
+                    .any(|b| b != "profile" && b != "alpha");
+                if !has_hard_block && let Some(ce) = self.cell_err {
                     if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
                         let rat = ce / mn.max(1e-4);
                         let gb_r = gb / ce.max(1e-4);
