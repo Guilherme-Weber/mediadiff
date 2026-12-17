@@ -406,23 +406,79 @@ impl WorkspaceView {
         }
     }
 
+    /// Left-click on member row `midx`: assigns it as `[B]` (swapping with `[A]` if clicked on
+    /// the current `[A]` row so the comparer never shows identical `A == B` slots).
     pub(crate) fn select_member_compare(&mut self, midx: usize, cx: &mut Context<Self>) {
         match self.active_tab {
             NavTab::Green => {
                 let len = self.active_flat_copies.len();
-                if len >= 2 && midx == 0 {
+                if len < 2 {
                     return;
                 }
-                let clamped = midx.min(len.saturating_sub(1));
-                self.ws.selected_member = clamped;
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_left_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_left_member,
+                        &mut self.ws.selected_member,
+                    );
+                } else {
+                    self.ws.selected_member = clamped;
+                }
             }
             NavTab::Yellow => {
                 let len = self.active_yellow_flat.len();
-                if len >= 2 && midx == 0 {
+                if len < 2 {
                     return;
                 }
-                let clamped = midx.min(len.saturating_sub(1));
-                self.ws.selected_yellow_member = clamped;
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_yellow_left_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_yellow_left_member,
+                        &mut self.ws.selected_yellow_member,
+                    );
+                } else {
+                    self.ws.selected_yellow_member = clamped;
+                }
+            }
+            _ => return,
+        }
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
+    /// Right-click on member row `midx`: assigns it as `[A]` (swapping with `[B]` if clicked on
+    /// the current `[B]` row), letting users compare any two variants `B` vs `C` freely.
+    pub(crate) fn select_member_compare_a(&mut self, midx: usize, cx: &mut Context<Self>) {
+        match self.active_tab {
+            NavTab::Green => {
+                let len = self.active_flat_copies.len();
+                if len < 2 {
+                    return;
+                }
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_left_member,
+                        &mut self.ws.selected_member,
+                    );
+                } else {
+                    self.ws.selected_left_member = clamped;
+                }
+            }
+            NavTab::Yellow => {
+                let len = self.active_yellow_flat.len();
+                if len < 2 {
+                    return;
+                }
+                let clamped = midx.min(len - 1);
+                if clamped == self.ws.selected_yellow_member {
+                    std::mem::swap(
+                        &mut self.ws.selected_yellow_left_member,
+                        &mut self.ws.selected_yellow_member,
+                    );
+                } else {
+                    self.ws.selected_yellow_left_member = clamped;
+                }
             }
             _ => return,
         }
@@ -2239,6 +2295,8 @@ mod tests {
                 tone_p99: None,
                 tone_max: None,
                 tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
@@ -2266,6 +2324,8 @@ mod tests {
                 tone_p99: None,
                 tone_max: None,
                 tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["local_variant(cell_err=0.1681,mean=0.0120)".into()],
@@ -2293,6 +2353,8 @@ mod tests {
                 tone_p99: None,
                 tone_max: None,
                 tone_cell_err: None,
+                frame_grad_cos: None,
+                geom_inliers: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["local_variant(cell_err=0.1900,mean=0.0150)".into()],
@@ -2357,10 +2419,14 @@ mod tests {
             assert_eq!(this.active_yellow_flat.len(), 3);
             this.select_member_compare(2, cx);
             assert_eq!(this.ws.selected_yellow_member, 2);
-            // Attempting to select anchor [A] (index 0) as [B] must be ignored so diff map
-            // never compares an image against itself.
-            this.select_member_compare(0, cx);
+            // Right-click sets `[A]` freely (`B` vs `C`), and left-clicking the current `[A]`
+            // swaps `[A]` and `[B]` so the comparer never collapses onto `A == B`.
+            this.select_member_compare_a(1, cx);
+            assert_eq!(this.ws.selected_yellow_left_member, 1);
             assert_eq!(this.ws.selected_yellow_member, 2);
+            this.select_member_compare(1, cx);
+            assert_eq!(this.ws.selected_yellow_left_member, 2);
+            assert_eq!(this.ws.selected_yellow_member, 1);
             this.set_member_decision(1, Decision::Discard, cx);
             this.set_member_decision(2, Decision::Discard, cx);
             assert_eq!(this.ws.pending_yellow_discard_counts().0, 2);

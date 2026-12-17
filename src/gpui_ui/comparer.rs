@@ -82,6 +82,11 @@ pub fn render_comparer_pane(
         );
     }
 
+    let ab_hint = if view.ws.lang == crate::i18n::Lang::PtBr {
+        "Esq.: B · Dir.: A"
+    } else {
+        "Left: B · Right: A"
+    };
     let toolbar = h_flex()
         .justify_between()
         .items_center()
@@ -89,38 +94,44 @@ pub fn render_comparer_pane(
         .child(left_tools)
         .child(
             h_flex()
-                .gap_1()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(muted_fg).child(ab_hint))
                 .child(
-                    Button::new("zoom-out")
-                        .small()
-                        .label(labels.zoom_out)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zoom_out(cx);
-                        })),
-                )
-                .child(
-                    Button::new("zoom-reset")
-                        .small()
-                        .label(zoom_label)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zoom_reset(cx);
-                        })),
-                )
-                .child(
-                    Button::new("zoom-in")
-                        .small()
-                        .label(labels.zoom_in)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.zoom_in(cx);
-                        })),
-                )
-                .child(
-                    Button::new("btn-reviewed")
-                        .small()
-                        .label(labels.btn_reviewed)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_reviewed(cx);
-                        })),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("zoom-out")
+                                .small()
+                                .label(labels.zoom_out)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.zoom_out(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("zoom-reset")
+                                .small()
+                                .label(zoom_label)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.zoom_reset(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("zoom-in")
+                                .small()
+                                .label(labels.zoom_in)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.zoom_in(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-reviewed")
+                                .small()
+                                .label(labels.btn_reviewed)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_reviewed(cx);
+                                })),
+                        ),
                 ),
         );
 
@@ -369,10 +380,13 @@ pub fn render_comparer_pane(
                         } else {
                             &this.active_yellow_flat
                         };
-                        let active_sel = if is_green_tab {
-                            this.ws.selected_member
+                        let (active_left, active_sel) = if is_green_tab {
+                            (this.ws.selected_left_member, this.ws.selected_member)
                         } else {
-                            this.ws.selected_yellow_member
+                            (
+                                this.ws.selected_yellow_left_member,
+                                this.ws.selected_yellow_member,
+                            )
                         };
                         let l = i18n::labels(this.ws.lang);
                         let theme = cx.theme();
@@ -383,7 +397,6 @@ pub fn render_comparer_pane(
                         let success = theme.success;
                         let danger = theme.danger;
                         let card_bg = theme.group_box;
-                        let border_c = theme.border;
                         let fg = theme.foreground;
                         let muted = theme.muted_foreground;
 
@@ -400,8 +413,13 @@ pub fn render_comparer_pane(
                                 this.ws.yellow_decisions.get(&(gid, pk.clone())).copied()
                             }
                             .unwrap_or(Decision::Undecided);
+                            let other_tab_discard = if is_green_tab {
+                                this.ws.is_discarded_in_yellow(&pk)
+                            } else {
+                                this.ws.is_discarded_in_green(&pk)
+                            };
                             let is_sel = midx == active_sel;
-                            let is_left = midx == 0;
+                            let is_left = midx == active_left;
                             let prefix = if is_green_tab { "g" } else { "y" };
                             let row_id =
                                 SharedString::from(format!("member-row-{prefix}-{gid}-{pk}"));
@@ -425,6 +443,9 @@ pub fn render_comparer_pane(
                                 match dec {
                                     Decision::Keep => Some((l.pill_keep, success)),
                                     Decision::Discard => Some((l.pill_discard, danger)),
+                                    Decision::Undecided if other_tab_discard => {
+                                        Some((l.pill_discard, warn_c))
+                                    }
                                     Decision::Undecided => None,
                                 }
                             };
@@ -468,7 +489,7 @@ pub fn render_comparer_pane(
                                 disc_btn = disc_btn.danger();
                             }
 
-                            let mut info_area = h_flex()
+                            let info_area = h_flex()
                                 .id(row_id)
                                 .flex_1()
                                 .h_full()
@@ -514,13 +535,16 @@ pub fn render_comparer_pane(
                                         .truncate()
                                         .child(slot.path.display().to_string()),
                                 )
-                                .child(div().text_xs().text_color(muted).child(slot.meta.clone()));
-                            if !is_left {
-                                info_area =
-                                    info_area.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_member_compare(midx, cx);
-                                    }));
-                            }
+                                .child(div().text_xs().text_color(muted).child(slot.meta.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_member_compare(midx, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_member_compare_a(midx, cx);
+                                    }),
+                                );
 
                             rows.push(
                                 h_flex()
@@ -530,9 +554,19 @@ pub fn render_comparer_pane(
                                     .px_2()
                                     .gap_2()
                                     .rounded_sm()
-                                    .bg(if is_sel { active_bg } else { transparent })
+                                    .bg(if is_sel || is_left {
+                                        active_bg
+                                    } else {
+                                        transparent
+                                    })
                                     .border_1()
-                                    .border_color(if is_sel { border_c } else { transparent })
+                                    .border_color(if is_left {
+                                        accent
+                                    } else if is_sel {
+                                        warn_c
+                                    } else {
+                                        transparent
+                                    })
                                     .child(info_area)
                                     .child(
                                         h_flex()
