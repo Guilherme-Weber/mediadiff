@@ -5,7 +5,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
-## [0.2.0] - 2026-12-16
+## [0.2.0] - 2026-12-17
 
 ### Alterado
 
