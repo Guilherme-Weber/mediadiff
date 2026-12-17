@@ -21,7 +21,7 @@ jobs:
   check:
     # Pinned image and actions pinned by commit SHA.
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,10 +40,10 @@ jobs:
         run: cargo clippy -p mediadiff-spikes --all-targets --locked -- -D warnings
       - name: Check fuzz crate
         run: cargo check --manifest-path fuzz/Cargo.toml --locked
-      - name: Tests
-        run: cargo test --locked
       # Coverage summary only, no fixed target: a drop in a module a change touches is a reason
       # to look at that change. Official release ZIP with a pinned SHA-256.
+      # Runs the full test suite under llvm-cov in one build (avoiding a duplicate cold compile
+      # of 900 crates between separate `cargo test` and `cargo llvm-cov` target dirs).
       - name: Install cargo-llvm-cov
         shell: pwsh
         env:
@@ -59,7 +59,7 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dest
           $dest | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           & (Join-Path $dest 'cargo-llvm-cov.exe') llvm-cov --version
-      - name: Coverage
+      - name: Tests and coverage
         shell: pwsh
         run: |
           cargo llvm-cov --locked --no-report
