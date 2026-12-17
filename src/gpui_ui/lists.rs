@@ -19,7 +19,7 @@ use crate::actions::ActionKind;
 use crate::groups::GreenGroupKind;
 use crate::i18n::{self, Lang};
 use crate::paths::path_key;
-use crate::session::Decision;
+use crate::session::{Decision, YellowCategory};
 
 use super::WorkspaceView;
 
@@ -62,7 +62,8 @@ pub fn render_green_list(
                         let item_bg = theme.colors.list;
                         let border_c = theme.border;
                         let accent = theme.primary;
-                        let warn = theme.warning;
+                        let success = theme.success;
+                        let danger = theme.danger;
                         let fg = theme.foreground;
                         let muted = theme.muted_foreground;
                         let sel = this.ws.selected_green;
@@ -82,13 +83,18 @@ pub fn render_green_list(
                                 .and_then(|p| p.file_name())
                                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                             let mut disc = 0usize;
+                            let mut kept = 0usize;
                             for m in &g.members {
                                 for c in &m.copies {
-                                    if let Some(p) = c.paths.first()
-                                        && this.ws.decisions.get(&(g.id, path_key(p)))
-                                            == Some(&Decision::Discard)
-                                    {
-                                        disc += 1;
+                                    if let Some(p) = c.paths.first() {
+                                        let pk = path_key(p);
+                                        if !this.ws.disposed_keys.contains(&pk) {
+                                            match this.ws.decisions.get(&(g.id, pk)) {
+                                                Some(Decision::Discard) => disc += 1,
+                                                Some(Decision::Keep) => kept += 1,
+                                                _ => {}
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -97,7 +103,19 @@ pub fn render_green_list(
                                 GreenGroupKind::SamePixels => l.badge_same_pixels,
                                 GreenGroupKind::Reencoded => l.badge_reencoded,
                             };
-                            let subtitle = if this.ws.lang == Lang::PtBr {
+                            let subtitle = if disc > 0 {
+                                if this.ws.lang == Lang::PtBr {
+                                    format!(
+                                        "{} cópias  •  {kept} manter / {disc} descartar",
+                                        g.physical_copies()
+                                    )
+                                } else {
+                                    format!(
+                                        "{} copies  •  {kept} keep / {disc} discard",
+                                        g.physical_copies()
+                                    )
+                                }
+                            } else if this.ws.lang == Lang::PtBr {
                                 format!("{} cópias físicas", g.physical_copies())
                             } else {
                                 format!("{} physical copies", g.physical_copies())
@@ -112,9 +130,9 @@ pub fn render_green_list(
                             out.push(
                                 div()
                                     .id(("green-group", g.id))
-                                    .h(px(58.0))
+                                    .h(px(68.0))
                                     .px_2()
-                                    .py_1()
+                                    .py_1p5()
                                     .mb_1()
                                     .rounded_sm()
                                     .bg(if is_sel { active_bg } else { item_bg })
@@ -143,7 +161,9 @@ pub fn render_green_list(
                                                         div()
                                                             .text_xs()
                                                             .text_color(if disc > 0 {
-                                                                warn
+                                                                danger
+                                                            } else if reviewed {
+                                                                success
                                                             } else {
                                                                 muted
                                                             })
@@ -160,7 +180,11 @@ pub fn render_green_list(
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(muted)
+                                                    .text_color(if disc > 0 {
+                                                        danger
+                                                    } else {
+                                                        muted
+                                                    })
                                                     .truncate()
                                                     .child(subtitle),
                                             ),
@@ -188,12 +212,15 @@ pub fn render_green_list(
         .child(body)
 }
 
-/// Virtualized left list of isolated Yellow visual alerts (tab 1).
+/// Virtualized left list of isolated Yellow visual alert groups with category filters (tab 1).
 pub fn render_yellow_list(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
-    let count = view.ws.yellow_alerts.len();
+    let count = view.ws.filtered_yellow_indices.len();
+    let total_groups = view.ws.yellow_groups.len();
+    let cat_counts = view.ws.yellow_category_counts();
+    let active_filter = view.ws.yellow_filter;
     let labels = i18n::labels(view.ws.lang);
     let theme = cx.theme();
     let card_bg = theme.group_box;
@@ -201,6 +228,58 @@ pub fn render_yellow_list(
     let warn = theme.warning;
     let muted_bg = theme.muted;
     let muted_fg = theme.muted_foreground;
+
+    let filter_bar = h_flex()
+        .flex_wrap()
+        .gap_1()
+        .child(
+            Button::new("yellow-filter-all")
+                .xsmall()
+                .label(format!("{} ({total_groups})", labels.filter_all))
+                .selected(active_filter.is_none())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_yellow_filter(None, cx);
+                })),
+        )
+        .child(
+            Button::new("yellow-filter-near")
+                .xsmall()
+                .label(format!(
+                    "{} ({})",
+                    labels.badge_near_identical, cat_counts[0]
+                ))
+                .selected(active_filter == Some(YellowCategory::NearIdentical))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_yellow_filter(Some(YellowCategory::NearIdentical), cx);
+                })),
+        )
+        .child(
+            Button::new("yellow-filter-variant")
+                .xsmall()
+                .label(format!("{} ({})", labels.badge_variant, cat_counts[1]))
+                .selected(active_filter == Some(YellowCategory::Variant))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_yellow_filter(Some(YellowCategory::Variant), cx);
+                })),
+        )
+        .child(
+            Button::new("yellow-filter-edited")
+                .xsmall()
+                .label(format!("{} ({})", labels.badge_edited, cat_counts[2]))
+                .selected(active_filter == Some(YellowCategory::Edited))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_yellow_filter(Some(YellowCategory::Edited), cx);
+                })),
+        )
+        .child(
+            Button::new("yellow-filter-similar")
+                .xsmall()
+                .label(format!("{} ({})", labels.badge_similar, cat_counts[3]))
+                .selected(active_filter == Some(YellowCategory::Similar))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_yellow_filter(Some(YellowCategory::Similar), cx);
+                })),
+        );
 
     let body = if count == 0 {
         div()
@@ -230,36 +309,81 @@ pub fn render_yellow_list(
                         let border_c = theme.border;
                         let warn_c = theme.warning;
                         let accent = theme.primary;
+                        let success = theme.success;
+                        let danger = theme.danger;
                         let fg = theme.foreground;
                         let muted = theme.muted_foreground;
                         let sel = this.ws.selected_yellow;
 
                         let mut out = Vec::with_capacity(range.len());
                         for ix in range {
-                            let Some(al) = this.ws.yellow_alerts.get(ix) else {
+                            let Some(&gi) = this.ws.filtered_yellow_indices.get(ix) else {
                                 continue;
                             };
-                            let na = al
-                                .rep_a
-                                .file_name()
+                            let Some(g) = this.ws.yellow_groups.get(gi) else {
+                                continue;
+                            };
+                            let na = g
+                                .members
+                                .first()
+                                .and_then(|m| m.path.file_name())
                                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                            let nb = al
-                                .rep_b
-                                .file_name()
+                            let nb = g
+                                .members
+                                .get(1)
+                                .and_then(|m| m.path.file_name())
                                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                            let cls = if al.class == "edited" {
-                                l.badge_edited
+                            let extra_count = g.members.len().saturating_sub(1);
+                            let headline = if g.members.len() > 2 {
+                                if this.ws.lang == Lang::PtBr {
+                                    format!("{na}  (+{extra_count} imagens)")
+                                } else {
+                                    format!("{na}  (+{extra_count} images)")
+                                }
                             } else {
-                                l.badge_similar
+                                format!("{na}  ↔  {nb}")
+                            };
+                            let mut disc = 0usize;
+                            for m in &g.members {
+                                let pk = path_key(&m.path);
+                                if !this.ws.disposed_keys.contains(&pk)
+                                    && this.ws.yellow_decisions.get(&(g.id, pk))
+                                        == Some(&Decision::Discard)
+                                {
+                                    disc += 1;
+                                }
+                            }
+                            let (cls, cls_color) = match g.category {
+                                YellowCategory::NearIdentical => (l.badge_near_identical, accent),
+                                YellowCategory::Variant => (l.badge_variant, danger),
+                                YellowCategory::Edited => (l.badge_edited, warn_c),
+                                YellowCategory::Similar => (l.badge_similar, muted),
+                            };
+                            let reason = g
+                                .members
+                                .get(1)
+                                .map_or_else(String::new, |m| m.reasons.join(", "));
+                            let right_meta = if disc > 0 {
+                                format!("-{disc}{}", if g.reviewed { " ✓" } else { "" })
+                            } else if g.members.len() > 2 {
+                                format!(
+                                    "{}×{}",
+                                    g.members.len(),
+                                    if g.reviewed { " ✓" } else { "" }
+                                )
+                            } else if g.reviewed {
+                                "✓".to_owned()
+                            } else {
+                                String::new()
                             };
                             let is_sel = sel == Some(ix);
 
                             out.push(
                                 div()
-                                    .id(("yellow-alert", al.id))
-                                    .h(px(58.0))
+                                    .id(("yellow-group", g.id))
+                                    .h(px(68.0))
                                     .px_2()
-                                    .py_1()
+                                    .py_1p5()
                                     .mb_1()
                                     .rounded_sm()
                                     .bg(if is_sel { active_bg } else { item_bg })
@@ -278,13 +402,21 @@ pub fn render_yellow_list(
                                                         div()
                                                             .text_xs()
                                                             .font_semibold()
-                                                            .text_color(warn_c)
-                                                            .child(format!("#{}  [{cls}]", al.id)),
+                                                            .text_color(cls_color)
+                                                            .child(format!("#{}  [{cls}]", g.id)),
                                                     )
                                                     .child(
-                                                        div().text_xs().text_color(accent).child(
-                                                            if al.reviewed { "✓" } else { "" },
-                                                        ),
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(if disc > 0 {
+                                                                danger
+                                                            } else if g.reviewed {
+                                                                success
+                                                            } else {
+                                                                muted
+                                                            })
+                                                            .child(right_meta),
                                                     ),
                                             )
                                             .child(
@@ -292,14 +424,14 @@ pub fn render_yellow_list(
                                                     .text_xs()
                                                     .text_color(fg)
                                                     .truncate()
-                                                    .child(format!("{na}  ↔  {nb}")),
+                                                    .child(headline),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
                                                     .truncate()
-                                                    .child(al.reasons.join(", ")),
+                                                    .child(reason),
                                             ),
                                     ),
                             );
@@ -335,6 +467,7 @@ pub fn render_yellow_list(
                 .text_color(warn)
                 .child(labels.yellow_isolation_note),
         )
+        .child(filter_bar)
         .child(div().flex_1().min_h_0().child(body))
 }
 
@@ -409,9 +542,9 @@ pub fn render_folders_page(
                             out.push(
                                 div()
                                     .id(pair_id)
-                                    .h(px(64.0))
+                                    .h(px(72.0))
                                     .px_2()
-                                    .py_1()
+                                    .py_1p5()
                                     .mb_1()
                                     .rounded_sm()
                                     .bg(if is_sel { active_bg } else { item_bg })

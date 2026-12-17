@@ -1,6 +1,6 @@
 # Pending items
 
-Updated: 2026-12-16 (branch `spike/ui-gpui`, commit `726c9ee` + uncommitted Phases B/C/D working tree; `v0.1.1` is published as `latest` on GitHub).
+Updated: 2026-12-16 (branch `spike/ui-gpui`; `v0.1.1` is published as `latest` on GitHub).
 
 ## Published in `v0.1.1`
 

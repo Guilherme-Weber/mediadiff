@@ -182,6 +182,12 @@ pub enum PairClass {
     Exact,
     SamePixels,
     Reencoded,
+    /// Same-frame pair with very low Oklab error (subtle compression/contrast/subsampling diff)
+    /// that did not pass Green's strict bias gate.
+    NearIdentical,
+    /// Same-frame artwork variant with localized visual edits (censor bar, text/watermark, outfit
+    /// or prop swap) while most of the image remains identical.
+    Variant,
     Edited,
     Similar,
     Different,
@@ -192,7 +198,7 @@ impl PairClass {
     pub const fn certainty(self) -> Certainty {
         match self {
             Self::Exact | Self::SamePixels | Self::Reencoded => Certainty::Green,
-            Self::Edited | Self::Similar => Certainty::Yellow,
+            Self::NearIdentical | Self::Variant | Self::Edited | Self::Similar => Certainty::Yellow,
             Self::Different => Certainty::Different,
         }
     }
@@ -203,6 +209,8 @@ impl PairClass {
             Self::Exact => "exact",
             Self::SamePixels => "same_pixels",
             Self::Reencoded => "reencoded",
+            Self::NearIdentical => "near_identical",
+            Self::Variant => "variant",
             Self::Edited => "edited",
             Self::Similar => "similar",
             Self::Different => "different",
@@ -1139,11 +1147,43 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
     }
 
     if sim_yellow {
+        let same_frame = f64::from(ar_log) <= FRAME_AR_LOG_TOL && orient == 0;
+        let is_near_identical = same_frame
+            && blocking.is_empty()
+            && !tiny
+            && frame_metrics.is_some_and(|m| m.cell_err <= 0.025 && m.max <= 0.15);
+        // Localized artwork variant (censor bar, watermark, text/prop/outfit swap): most of the
+        // image stays identical (low global mean & bias) while a localized cell has strong error.
+        let is_local_variant = same_frame
+            && blocking.is_empty()
+            && !tiny
+            && frame_metrics.is_some_and(|m| {
+                m.cell_err >= 0.04
+                    && m.mean <= 0.05
+                    && (m.cell_err / m.mean.max(1e-4)) >= 4.0
+                    && (m.glob_bias / m.cell_err) <= 0.25
+            });
         let same_frame_edit = !blocking.is_empty()
             || is_same_px
             || orient != 0
             || frame_metrics.is_some_and(|m| m.mean <= 0.10 && m.cell_err <= 0.30);
-        let class = if same_frame_edit {
+        let class = if is_near_identical {
+            if let Some(m) = frame_metrics {
+                reasons.push(format!(
+                    "near_identical(cell_err={:.4},bias={:.4})",
+                    m.cell_err, m.cell_bias
+                ));
+            }
+            PairClass::NearIdentical
+        } else if is_local_variant {
+            if let Some(m) = frame_metrics {
+                reasons.push(format!(
+                    "local_variant(cell_err={:.4},mean={:.4})",
+                    m.cell_err, m.mean
+                ));
+            }
+            PairClass::Variant
+        } else if same_frame_edit {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(
                     "visual_diff(cell_err={:.4},bias={:.4})",
@@ -1554,5 +1594,133 @@ mod tests {
         assert!(m3.cell_err >= 9.0);
         assert!(register_crop(&truncated, &truncated, false, true).is_none());
         assert!(register_crop(&overflow, &truncated, false, true).is_none());
+    }
+
+    #[test]
+    fn near_identical_and_local_variant_classes_separate_from_green_and_edited() {
+        let w = 128u32;
+        let h = 128u32;
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                base[i] = ((x * 2 + y) % 200 + 20) as u8;
+                base[i + 1] = ((x + y * 2) % 200 + 20) as u8;
+                base[i + 2] = ((x * 3 + y) % 180 + 30) as u8;
+                base[i + 3] = 255;
+            }
+        }
+        let img_a = RgbaImage {
+            width: w,
+            height: h,
+            rgba: base.clone(),
+        };
+
+        // 1. Subtle global contrast/compression shift (+4 on RGB) -> NearIdentical (still Yellow).
+        let mut near_rgba = base.clone();
+        for px in near_rgba.as_chunks_mut::<4>().0 {
+            px[0] = px[0].saturating_add(4);
+            px[1] = px[1].saturating_add(4);
+            px[2] = px[2].saturating_add(4);
+        }
+        let img_near = RgbaImage {
+            width: w,
+            height: h,
+            rgba: near_rgba,
+        };
+
+        // 2. Crisp localized edit (16x24 bright magenta bar in center) -> Variant (Yellow).
+        let mut var_rgba = base.clone();
+        for y in 52..76 {
+            for x in 56..72 {
+                let i = ((y * w + x) * 4) as usize;
+                var_rgba[i] = 255;
+                var_rgba[i + 1] = 20;
+                var_rgba[i + 2] = 220;
+            }
+        }
+        let img_var = RgbaImage {
+            width: w,
+            height: h,
+            rgba: var_rgba,
+        };
+
+        // 3. Broad global color grade (+45 on red, -30 on blue) -> Edited (NOT Variant/NearIdentical).
+        let mut edit_rgba = base;
+        for px in edit_rgba.as_chunks_mut::<4>().0 {
+            px[0] = px[0].saturating_add(45);
+            px[2] = px[2].saturating_sub(30);
+        }
+        let img_edit = RgbaImage {
+            width: w,
+            height: h,
+            rgba: edit_rgba,
+        };
+
+        let fa = features_from(&img_a, GreenAttrs::default());
+        let fn_near = features_from(&img_near, GreenAttrs::default());
+        let fn_var = features_from(&img_var, GreenAttrs::default());
+        let fn_edit = features_from(&img_edit, GreenAttrs::default());
+        let ta = [img_a];
+        let tn = [img_near];
+        let tv = [img_var];
+        let te = [img_edit];
+
+        let v_near = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [2; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\near.jpg")),
+                feat_a: &fa,
+                feat_b: &fn_near,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tn),
+                sscd_cosine: Some(0.98),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_near.certainty, Certainty::Yellow);
+        assert_eq!(v_near.class, PairClass::NearIdentical);
+
+        let v_var = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [3; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\var.png")),
+                feat_a: &fa,
+                feat_b: &fn_var,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tv),
+                sscd_cosine: Some(0.92),
+                sscd_csls: Some(0.88),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_var.certainty, Certainty::Yellow);
+        assert_eq!(v_var.class, PairClass::Variant);
+
+        let v_edit = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [4; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\edit.png")),
+                feat_a: &fa,
+                feat_b: &fn_edit,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&te),
+                sscd_cosine: Some(0.90),
+                sscd_csls: Some(0.85),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_edit.certainty, Certainty::Yellow);
+        assert_eq!(v_edit.class, PairClass::Edited);
     }
 }

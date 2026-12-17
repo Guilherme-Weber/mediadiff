@@ -392,7 +392,9 @@ pub fn verify_candidates<F: FsView + Opener>(
         match v.class {
             PairClass::Exact | PairClass::SamePixels => outcome.stats.green_same_pixels += 1,
             PairClass::Reencoded => outcome.stats.green_reencoded += 1,
-            PairClass::Edited => outcome.stats.yellow_edited += 1,
+            PairClass::NearIdentical | PairClass::Variant | PairClass::Edited => {
+                outcome.stats.yellow_edited += 1;
+            }
             PairClass::Similar => outcome.stats.yellow_similar += 1,
             PairClass::Different => outcome.stats.different += 1,
         }

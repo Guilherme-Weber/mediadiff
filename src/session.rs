@@ -156,6 +156,32 @@ pub struct StoredCopy {
     pub file_id_hex: Option<String>,
 }
 
+/// High-bit tag applied to Yellow review group IDs stored in SQLite's `decisions` table so
+/// Yellow manual selections stay structurally disjoint from Green `group_id`s (`1..N`).
+pub const YELLOW_DECISION_TAG: u64 = 1_u64 << 62;
+
+/// User-facing Yellow alert category (supports filtering and multi-image Yellow grouping on both
+/// newly scanned and legacy saved `.sqlite` sessions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum YellowCategory {
+    NearIdentical,
+    Variant,
+    Edited,
+    Similar,
+}
+
+impl YellowCategory {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NearIdentical => "near_identical",
+            Self::Variant => "variant",
+            Self::Edited => "edited",
+            Self::Similar => "similar",
+        }
+    }
+}
+
 /// Serializable snapshot of a [`YellowAlert`] inside the SQLite session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredYellowAlert {
@@ -171,11 +197,61 @@ pub struct StoredYellowAlert {
     pub phash_best8: u32,
     pub cell_err: Option<f32>,
     pub cell_bias: Option<f32>,
+    #[serde(default)]
+    pub frame_mean: Option<f32>,
+    #[serde(default)]
+    pub frame_p99: Option<f32>,
+    #[serde(default)]
+    pub frame_max: Option<f32>,
+    #[serde(default)]
+    pub frame_glob_bias: Option<f32>,
     pub crop_ncc: Option<f32>,
     pub crop_cover: Option<f32>,
     pub reasons: Vec<String>,
     pub from_unmerged_green: bool,
     pub reviewed: bool,
+}
+
+impl StoredYellowAlert {
+    /// Classifies this alert into one of the four Yellow review categories, honoring explicit
+    /// persisted classes (`near_identical`, `variant`, `edited`, `similar`) and inferring
+    /// `NearIdentical` / `Variant` cleanly on legacy sessions that predate the split.
+    #[must_use]
+    pub fn category(&self) -> YellowCategory {
+        match self.class.as_str() {
+            "near_identical" => YellowCategory::NearIdentical,
+            "variant" => YellowCategory::Variant,
+            "similar" => YellowCategory::Similar,
+            _ => {
+                if self.blocking_attrs.is_empty()
+                    && self.orient == 0
+                    && self.crop_ncc.is_none()
+                    && let Some(ce) = self.cell_err
+                {
+                    if ce <= 0.025 && self.frame_max.is_none_or(|mx| mx <= 0.15) {
+                        return YellowCategory::NearIdentical;
+                    }
+                    if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
+                        if ce >= 0.04
+                            && mn <= 0.05
+                            && (ce / mn.max(1e-4)) >= 4.0
+                            && (gb / ce) <= 0.25
+                        {
+                            return YellowCategory::Variant;
+                        }
+                    } else if ce >= 0.04
+                        && self.reasons.iter().any(|r| r.starts_with("visual_diff("))
+                    {
+                        // Legacy session fallback: `visual_diff` was emitted only for same-frame
+                        // pairs with `mean <= 0.10`, so high `cell_err >= 0.04` indicates a
+                        // localized visual variant.
+                        return YellowCategory::Variant;
+                    }
+                }
+                YellowCategory::Edited
+            }
+        }
+    }
 }
 
 const SESSION_SCHEMA: &str = "
@@ -850,6 +926,10 @@ fn stored_from_yellow(y: &YellowAlert) -> StoredYellowAlert {
         phash_best8: y.phash_best8,
         cell_err: y.frame.map(|f| f.cell_err),
         cell_bias: y.frame.map(|f| f.cell_bias),
+        frame_mean: y.frame.map(|f| f.mean),
+        frame_p99: y.frame.map(|f| f.p99),
+        frame_max: y.frame.map(|f| f.max),
+        frame_glob_bias: y.frame.map(|f| f.glob_bias),
         crop_ncc: y.crop.map(|c| c.ncc),
         crop_cover: y.crop.map(|c| c.cover),
         reasons: y.reasons.clone(),

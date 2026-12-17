@@ -42,7 +42,7 @@ use crate::groups::GreenGroup;
 use crate::header::{self, CopyMetadata};
 use crate::i18n::{self, Lang};
 use crate::paths::path_key;
-use crate::session::Decision;
+use crate::session::{Decision, YellowCategory};
 use crate::verify;
 use crate::workspace::{
     self, CacheStats, FlatCopySlot, GITHUB_RELEASES_URL, GITHUB_REPO_URL, ReviewWorkspace,
@@ -128,7 +128,9 @@ pub(crate) struct WorkspaceView {
     pub(crate) update_status: String,
     pub(crate) cached_extra_bytes: u64,
     pub(crate) cached_pending: (u64, u64),
+    pub(crate) cached_yellow_pending: (u64, u64),
     pub(crate) active_flat_copies: Vec<FlatCopySlot>,
+    pub(crate) active_yellow_flat: Vec<FlatCopySlot>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -205,7 +207,9 @@ impl WorkspaceView {
             update_status: String::new(),
             cached_extra_bytes: 0,
             cached_pending: (0, 0),
+            cached_yellow_pending: (0, 0),
             active_flat_copies: Vec::new(),
+            active_yellow_flat: Vec::new(),
             _subscriptions: vec![focus_sub],
         };
 
@@ -231,10 +235,12 @@ impl WorkspaceView {
             .map(GreenGroup::extra_bytes)
             .sum();
         self.cached_pending = self.ws.pending_discard_counts();
+        self.cached_yellow_pending = self.ws.pending_yellow_discard_counts();
     }
 
     pub(crate) fn refresh_active_flat(&mut self) {
         self.active_flat_copies = self.ws.flatten_active_group_copies();
+        self.active_yellow_flat = self.ws.flatten_active_yellow_copies();
     }
 
     fn set_error(&mut self, msg: String) {
@@ -247,7 +253,7 @@ impl WorkspaceView {
     }
 
     fn summary_badge(&self) -> String {
-        if self.ws.green_groups.is_empty() && self.ws.yellow_alerts.is_empty() {
+        if self.ws.green_groups.is_empty() && self.ws.yellow_groups.is_empty() {
             return String::new();
         }
         if self.ws.lang == Lang::PtBr {
@@ -255,14 +261,14 @@ impl WorkspaceView {
                 "{} verdes ({})  •  {} amarelos",
                 self.ws.green_groups.len(),
                 i18n::format_bytes(self.cached_extra_bytes),
-                self.ws.yellow_alerts.len()
+                self.ws.yellow_groups.len()
             )
         } else {
             format!(
                 "{} green ({})  •  {} yellow",
                 self.ws.green_groups.len(),
                 i18n::format_bytes(self.cached_extra_bytes),
-                self.ws.yellow_alerts.len()
+                self.ws.yellow_groups.len()
             )
         }
     }
@@ -305,11 +311,6 @@ impl WorkspaceView {
             }
         }
         cx.notify();
-    }
-
-    fn toggle_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.ws.lang.toggle();
-        self.set_language_in_window(next, Some(window), cx);
     }
 
     #[cfg(test)]
@@ -355,10 +356,25 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn set_yellow_filter(
+        &mut self,
+        filter: Option<YellowCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws.set_yellow_filter(filter);
+        self.yellow_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh_active_flat();
+        self.schedule_comparer_refresh(cx);
+        cx.notify();
+    }
+
     pub(crate) fn select_yellow_alert(&mut self, idx: usize, cx: &mut Context<Self>) {
         if self.ws.select_yellow(idx) {
             self.yellow_scroll
                 .scroll_to_item(idx, ScrollStrategy::Nearest);
+            self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.refresh_active_flat();
             self.schedule_comparer_refresh(cx);
             cx.notify();
         }
@@ -380,6 +396,8 @@ impl WorkspaceView {
                 if let Some(next) = self.ws.step_yellow(delta) {
                     self.yellow_scroll
                         .scroll_to_item(next, ScrollStrategy::Nearest);
+                    self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    self.refresh_active_flat();
                     self.schedule_comparer_refresh(cx);
                     cx.notify();
                 }
@@ -389,8 +407,17 @@ impl WorkspaceView {
     }
 
     pub(crate) fn select_member_compare(&mut self, midx: usize, cx: &mut Context<Self>) {
-        let clamped = midx.min(self.active_flat_copies.len().saturating_sub(1));
-        self.ws.selected_member = clamped;
+        match self.active_tab {
+            NavTab::Green => {
+                let clamped = midx.min(self.active_flat_copies.len().saturating_sub(1));
+                self.ws.selected_member = clamped;
+            }
+            NavTab::Yellow => {
+                let clamped = midx.min(self.active_yellow_flat.len().saturating_sub(1));
+                self.ws.selected_yellow_member = clamped;
+            }
+            _ => return,
+        }
         self.schedule_comparer_refresh(cx);
         cx.notify();
     }
@@ -401,7 +428,12 @@ impl WorkspaceView {
         dec: Decision,
         cx: &mut Context<Self>,
     ) {
-        match self.ws.set_member_decision(midx, dec) {
+        let res = match self.active_tab {
+            NavTab::Green => self.ws.set_member_decision(midx, dec),
+            NavTab::Yellow => self.ws.set_yellow_member_decision(midx, dec),
+            _ => return,
+        };
+        match res {
             Ok(()) => {
                 self.clear_error();
                 self.refresh_cached_counts();
@@ -454,7 +486,12 @@ impl WorkspaceView {
         if self.busy_active() {
             return;
         }
-        let plan = match self.ws.prepare_action_plan(action) {
+        let plan_res = if self.active_tab == NavTab::Yellow {
+            self.ws.prepare_yellow_action_plan(action)
+        } else {
+            self.ws.prepare_action_plan(action)
+        };
+        let plan = match plan_res {
             Ok(p) => p,
             Err(msg) => {
                 self.set_error(msg);
@@ -836,14 +873,11 @@ impl WorkspaceView {
         if self.busy_active() || self.active_tab != NavTab::Yellow {
             return;
         }
-        let Some(ai) = self.ws.selected_yellow else {
+        let Some((alert_id, rep_a, rep_b, orient)) = self.ws.active_yellow_crop_pair() else {
             return;
         };
-        let Some(al) = self.ws.yellow_alerts.get(ai).cloned() else {
-            return;
-        };
-        let cached_a = self.ws.lru.get_cached(&al.rep_a);
-        let cached_b = self.ws.lru.get_cached(&al.rep_b);
+        let cached_a = self.ws.lru.get_cached(&rep_a);
+        let cached_b = self.ws.lru.get_cached(&rep_b);
         let lang = self.ws.lang;
         self.busy_action = true;
         self.busy_visible = true;
@@ -862,16 +896,16 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     let img_a = cached_a
-                        .or_else(|| cmp::load_preview_from_disk(&al.rep_a))
+                        .or_else(|| cmp::load_preview_from_disk(&rep_a))
                         .ok_or_else(|| "could not load alert images".to_owned())?;
                     let img_b = cached_b
-                        .or_else(|| cmp::load_preview_from_disk(&al.rep_b))
+                        .or_else(|| cmp::load_preview_from_disk(&rep_b))
                         .ok_or_else(|| "could not load alert images".to_owned())?;
-                    let b_rot = verify::orient_rgba(&img_b, al.orient);
+                    let b_rot = verify::orient_rgba(&img_b, orient);
                     let a_larger = u64::from(img_a.width) * u64::from(img_a.height)
                         >= u64::from(b_rot.width) * u64::from(b_rot.height);
                     let crop = verify::register_crop(&img_a, &b_rot, true, a_larger);
-                    Ok::<_, String>((al, img_a, img_b, crop))
+                    Ok::<_, String>((alert_id, rep_a, rep_b, img_a, img_b, crop))
                 })
                 .await;
 
@@ -879,16 +913,15 @@ impl WorkspaceView {
                 view.busy_action = false;
                 view.busy_visible = false;
                 match res {
-                    Ok((al, img_a, img_b, Some(cm))) => {
-                        view.ws.lru.insert(&al.rep_a, img_a);
-                        view.ws.lru.insert(&al.rep_b, img_b);
+                    Ok((alert_id, rep_a, rep_b, img_a, img_b, Some(cm))) => {
+                        view.ws.lru.insert(&rep_a, img_a);
+                        view.ws.lru.insert(&rep_b, img_b);
                         let is_still_selected = view
                             .ws
-                            .selected_yellow
-                            .and_then(|i| view.ws.yellow_alerts.get(i))
-                            .is_some_and(|cur| cur.id == al.id);
+                            .active_yellow_crop_pair()
+                            .is_some_and(|(cur_id, _, _, _)| cur_id == alert_id);
                         if is_still_selected {
-                            if let Err(e) = view.ws.record_alert_crop(al.id, cm) {
+                            if let Err(e) = view.ws.record_alert_crop(alert_id, cm) {
                                 view.set_error(format!("Check crop: {e}"));
                             } else {
                                 view.clear_error();
@@ -917,9 +950,9 @@ impl WorkspaceView {
                             view.render_zoomed_from_cache();
                         }
                     }
-                    Ok((al, img_a, img_b, None)) => {
-                        view.ws.lru.insert(&al.rep_a, img_a);
-                        view.ws.lru.insert(&al.rep_b, img_b);
+                    Ok((_, rep_a, rep_b, img_a, img_b, None)) => {
+                        view.ws.lru.insert(&rep_a, img_a);
+                        view.ws.lru.insert(&rep_b, img_b);
                         view.clear_error();
                         view.status_text = if lang == Lang::PtBr {
                             "Nenhum recorte confirmado pela correlação 2D FFT/NCC.".into()
@@ -1411,7 +1444,7 @@ impl WorkspaceView {
             if !need_meta && neighbors.is_empty() {
                 return;
             }
-            type MetaRow = (String, Option<u64>, Option<CopyMetadata>);
+            type MetaRow = (String, Option<u64>, Option<u64>, Option<CopyMetadata>);
             let bg_res = cx
                 .background_executor()
                 .spawn(async move {
@@ -1421,8 +1454,9 @@ impl WorkspaceView {
                             break;
                         }
                         let mt = workspace::file_mtime_secs(&mp);
+                        let sz = std::fs::metadata(&mp).ok().map(|m| m.len());
                         let cm = header::inspect_file_metadata(&mp);
-                        meta_rows.push((path_key(&mp), mt, cm));
+                        meta_rows.push((path_key(&mp), mt, sz, cm));
                     }
                     let mut prefetched: Vec<(PathBuf, Arc<RgbaImage>)> = Vec::new();
                     for np in neighbors {
@@ -1440,14 +1474,16 @@ impl WorkspaceView {
             let (meta_rows, prefetched) = bg_res;
             let _ = this.update(cx, |view, cx| {
                 let had_meta = !meta_rows.is_empty();
-                for (k, mt, cm) in meta_rows {
+                for (k, mt, sz, cm) in meta_rows {
                     view.ws.mtime_cache.insert(k.clone(), mt);
+                    view.ws.file_size_cache.insert(k.clone(), sz);
                     view.ws.metadata_cache.insert(k, cm);
                 }
                 for (np, nimg) in prefetched {
                     view.ws.lru.insert(&np, nimg);
                 }
                 if had_meta && view.preview_gen.load(Ordering::Relaxed) == req_id {
+                    view.refresh_cached_counts();
                     view.refresh_active_flat();
                     view.render_zoomed_from_cache();
                     cx.notify();
@@ -1557,7 +1593,11 @@ impl WorkspaceView {
         let busy = self.busy_active();
         let scanning = self.ws.scan_cancel.is_some();
         let has_greens = !self.ws.green_groups.is_empty();
-        let (pending_files, _) = self.cached_pending;
+        let (pending_files, _) = if self.active_tab == NavTab::Yellow {
+            self.cached_yellow_pending
+        } else {
+            self.cached_pending
+        };
         let badge = self.summary_badge();
         let empty = badge.is_empty();
 
@@ -1595,10 +1635,10 @@ impl WorkspaceView {
             );
         }
 
-        if self.active_tab == NavTab::Green {
-            left = left
-                .child(div().w(px(1.0)).h(px(20.0)).bg(theme.border))
-                .child(
+        if matches!(self.active_tab, NavTab::Green | NavTab::Yellow) {
+            left = left.child(div().w(px(1.0)).h(px(20.0)).bg(theme.border));
+            if self.active_tab == NavTab::Green {
+                left = left.child(
                     Button::new("cmd-auto-best")
                         .small()
                         .label(labels.btn_auto_best)
@@ -1606,7 +1646,9 @@ impl WorkspaceView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.auto_select_best(cx);
                         })),
-                )
+                );
+            }
+            left = left
                 .child(
                     Button::new("cmd-recycle")
                         .small()
@@ -1638,38 +1680,29 @@ impl WorkspaceView {
             .border_color(theme.border)
             .child(left)
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if empty {
-                                theme.muted_foreground
-                            } else {
-                                theme.foreground
-                            })
-                            .child(if empty {
-                                SharedString::from(labels.top_empty_hint)
-                            } else {
-                                SharedString::from(badge)
-                            }),
-                    )
-                    .child(
-                        Button::new("cmd-lang")
-                            .small()
-                            .label(labels.btn_lang_switch)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_language(window, cx);
-                            })),
-                    ),
+                div()
+                    .text_xs()
+                    .text_color(if empty {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .child(if empty {
+                        SharedString::from(labels.top_empty_hint)
+                    } else {
+                        SharedString::from(badge)
+                    }),
             )
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let labels = i18n::labels(self.ws.lang);
         let theme = cx.theme();
-        let (pending_files, pending_bytes) = self.cached_pending;
+        let (pending_files, pending_bytes) = if self.active_tab == NavTab::Yellow {
+            self.cached_yellow_pending
+        } else {
+            self.cached_pending
+        };
         let right_text = if self.busy_visible {
             self.busy_percent.clone()
         } else if pending_files > 0 {
@@ -2015,25 +2048,77 @@ mod tests {
                 members: Vec::new(),
             },
         ];
-        let yellow_alerts = vec![StoredYellowAlert {
-            id: 10,
-            class: "edited".into(),
-            hash_a_hex: "00".repeat(32),
-            hash_b_hex: "11".repeat(32),
-            rep_a: PathBuf::from(r"F:\lib\A\edit_a.png"),
-            rep_b: PathBuf::from(r"F:\lib\B\edit_b.png"),
-            orient: 0,
-            blocking_attrs: Vec::new(),
-            sscd_cosine: Some(0.85),
-            phash_best8: 12,
-            cell_err: Some(0.05),
-            cell_bias: Some(0.01),
-            crop_ncc: None,
-            crop_cover: None,
-            reasons: vec!["local edit".into()],
-            from_unmerged_green: false,
-            reviewed: false,
-        }];
+        let yellow_alerts = vec![
+            StoredYellowAlert {
+                id: 10,
+                class: "near_identical".into(),
+                hash_a_hex: "00".repeat(32),
+                hash_b_hex: "11".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\A\near_a.png"),
+                rep_b: PathBuf::from(r"F:\lib\B\near_b.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.96),
+                phash_best8: 2,
+                cell_err: Some(0.0050),
+                cell_bias: Some(0.0048),
+                frame_mean: Some(0.003),
+                frame_p99: Some(0.02),
+                frame_max: Some(0.05),
+                frame_glob_bias: Some(0.002),
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 11,
+                class: "variant".into(),
+                hash_a_hex: "22".repeat(32),
+                hash_b_hex: "33".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\A\var_v1.png"),
+                rep_b: PathBuf::from(r"F:\lib\B\var_v2.png"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.92),
+                phash_best8: 6,
+                cell_err: Some(0.1681),
+                cell_bias: Some(0.1588),
+                frame_mean: Some(0.012),
+                frame_p99: Some(0.35),
+                frame_max: Some(0.60),
+                frame_glob_bias: Some(0.010),
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["local_variant(cell_err=0.1681,mean=0.0120)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 12,
+                class: "variant".into(),
+                hash_a_hex: "22".repeat(32),
+                hash_b_hex: "44".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\A\var_v1.png"),
+                rep_b: PathBuf::from(r"F:\lib\B\var_v3.png"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.91),
+                phash_best8: 7,
+                cell_err: Some(0.1900),
+                cell_bias: Some(0.0400),
+                frame_mean: Some(0.015),
+                frame_p99: Some(0.40),
+                frame_max: Some(0.65),
+                frame_glob_bias: Some(0.012),
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["local_variant(cell_err=0.1900,mean=0.0150)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+        ];
 
         // Load synthetic session directly into the GPUI view entity and render a frame.
         view.update(cx, |this, cx| {
@@ -2081,8 +2166,25 @@ mod tests {
             this.zoom_reset(cx);
             assert!((this.ws.zoom.zoom - 1.0).abs() < 0.01);
 
-            // 4. Yellow alerts tab.
+            // 4. Yellow alerts tab: category filters, multi-image grouping, member decisions,
+            // survivor guard, and strict isolation from Green decisions.
             this.select_tab(NavTab::Yellow, cx);
+            assert_eq!(this.ws.yellow_groups.len(), 2);
+            assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0, 0]);
+            this.set_yellow_filter(Some(YellowCategory::Variant), cx);
+            assert_eq!(this.ws.filtered_yellow_indices.len(), 1);
+            assert_eq!(this.active_yellow_flat.len(), 3);
+            this.select_member_compare(2, cx);
+            assert_eq!(this.ws.selected_yellow_member, 2);
+            this.set_member_decision(1, Decision::Discard, cx);
+            this.set_member_decision(2, Decision::Discard, cx);
+            assert_eq!(this.ws.pending_yellow_discard_counts().0, 2);
+            // Discarding the last survivor in the Yellow group must be blocked.
+            this.set_member_decision(0, Decision::Discard, cx);
+            assert_eq!(this.ws.pending_yellow_discard_counts().0, 2);
+            // Green pending count remains untouched by Yellow decisions.
+            assert_eq!(this.ws.pending_discard_counts().0, 1);
+            this.set_yellow_filter(None, cx);
             this.select_yellow_alert(0, cx);
             this.toggle_reviewed(cx);
             assert!(this.ws.yellow_alerts[0].reviewed);

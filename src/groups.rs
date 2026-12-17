@@ -591,7 +591,9 @@ pub fn build_groups(
     }
     for y in &yellow_alerts {
         match y.class {
-            PairClass::Edited => stats.yellow_edited += 1,
+            PairClass::NearIdentical | PairClass::Variant | PairClass::Edited => {
+                stats.yellow_edited += 1;
+            }
             PairClass::Similar => stats.yellow_similar += 1,
             _ => {}
         }
