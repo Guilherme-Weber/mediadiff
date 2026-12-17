@@ -549,6 +549,9 @@ pub fn topk_cpu(vectors: &[Embedding], k: usize, cancel: &AtomicBool) -> Vec<Vec
             let mut best: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
             for (j, vj) in vectors.iter().enumerate() {
                 let s = dot_f32(qi, vj);
+                if !s.is_finite() {
+                    continue;
+                }
                 if best.len() < k || s > best[k - 1].0 {
                     let pos = best.partition_point(|&(x, _)| x >= s);
                     best.insert(pos, (s, j));
@@ -570,7 +573,10 @@ fn topk_gpu(
 ) -> Result<Vec<Vec<usize>>, KnnError> {
     let env = ort_env().map_err(|e| KnnError::Ort(e.to_string()))?;
     let n = vectors.len();
-    let chunk_size = opts.chunk_size.max(k).max(1);
+    // Keep each ONNX ModelProto tensor well below libprotobuf's 2 GiB limit
+    // (1_000_000 * 512 * 2 bytes = ~1 GiB fp16 payload).
+    const MAX_GPU_CHUNK: usize = 1_000_000;
+    let chunk_size = opts.chunk_size.max(k).clamp(1, MAX_GPU_CHUNK);
     let batch_size = opts.query_batch.max(1);
 
     // Keep merged top-k (score, global_index) per query across chunks.
@@ -687,11 +693,12 @@ fn build_knn_session(
     Ok(builder.commit_from_memory(proto)?)
 }
 
-/// Parallel upper-triangle scan for pairs with `best_hamming8(phash8[i], phash8[j]) <= max_dist`,
-/// retaining up to `per_item_cap` closest matches per row `i` to bound memory on dense clusters.
+/// Parallel symmetric scan for pairs with `best_hamming8(phash8[i], phash8[j]) <= max_dist`,
+/// retaining up to `per_item_cap` closest matches per query `i` to bound memory on dense clusters
+/// without starving later rows behind dense hubs, then deduplicating to canonical `ia < ib`.
 ///
-/// Expects `items` already sorted in canonical `(path_key, hash)` order so `(i, j)` with `i < j`
-/// is evaluated in its final direction.
+/// Expects `items` already sorted in canonical `(path_key, hash)` order.
+// shortcut: O(N^2) scan over 256-bit hashes; replace with multi-index hashing (MIH) when collections exceed ~200k unique hashes.
 fn phash_candidates(
     items: &[&SearchItem<'_>],
     max_dist: u32,
@@ -707,7 +714,7 @@ fn phash_candidates(
     // Chunk outer rows for low rayon scheduling overhead and fast cancellation checks.
     const ROW_BLOCK: usize = 64;
     let blocks: Vec<usize> = (0..n).step_by(ROW_BLOCK).collect();
-    blocks
+    let mut pairs: Vec<(usize, usize, u32, u8)> = blocks
         .into_par_iter()
         .flat_map_iter(|start| {
             let mut local = Vec::new();
@@ -722,7 +729,10 @@ fn phash_candidates(
                 }
                 row_best.clear();
                 let hi = &hashes[i];
-                for (j, hj) in hashes.iter().enumerate().skip(i + 1) {
+                for (j, hj) in hashes.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
                     let (d, o) = phash::best_hamming8_with_orient(hi, hj);
                     if d <= max_dist {
                         if row_best.len() < per_item_cap {
@@ -736,12 +746,20 @@ fn phash_candidates(
                     }
                 }
                 for &(d, j, o) in &row_best {
-                    local.push((i, j, d, o));
+                    if i < j {
+                        local.push((i, j, d, o));
+                    } else {
+                        let (cd, co) = phash::best_hamming8_with_orient(&hashes[j], hi);
+                        local.push((j, i, cd, co));
+                    }
                 }
             }
             local
         })
-        .collect()
+        .collect();
+    pairs.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
+    pairs.dedup_by_key(|p| (p.0, p.1));
+    pairs
 }
 
 // ---- Pure-Rust ONNX protobuf builder (opset 17, IR 9) --------------------------------------
@@ -1411,13 +1429,69 @@ mod tests {
             ..KnnOptions::default()
         };
         let res = find_candidates(&items, &opts, &AtomicBool::new(false)).unwrap();
-        // With 16 items and per_item_cap = 3 on upper triangle: at most 12*3 + 3 + 2 + 1 = 42 pairs.
-        assert_eq!(res.stats.phash_pairs, 42);
+        // Symmetric per-item cap bounds pairs on dense clusters (`<= n * phash_top_k`).
+        assert!(res.stats.phash_pairs > 0 && res.stats.phash_pairs <= 16 * 3);
         assert!(
             res.candidates
                 .iter()
                 .all(|c| c.phash_best8 <= opts.max_phash)
         );
         assert!(res.candidates.iter().all(|c| c.sscd_csls.is_some()));
+    }
+
+    #[test]
+    fn symmetric_phash_prevents_dense_hub_starvation_and_topk_skips_nan() {
+        // Item 0 (hash 0) is surrounded by 4 hubs (items 1..5 at Hamming distance 1) and one
+        // exact twin at item 6 (distance 0). With `phash_top_k = 2`, upper-triangle-only scanning
+        // could drop a late twin when preceded by closer hubs; symmetric scanning lets item 6 find
+        // item 0 directly.
+        let mut feats = Vec::new();
+        let make_feat = |w0: u64, id: u8| ImageFeatures {
+            width: 64,
+            height: 64,
+            attrs: GreenAttrs::default(),
+            pixel_hash: Some([id; 32]),
+            phash8: [[w0, 0, 0, 0]; 8],
+            dhash8: [[0; 4]; 8],
+        };
+        feats.push(make_feat(0, 1));
+        for i in 1..=5u8 {
+            feats.push(make_feat(1u64 << i, i + 1));
+        }
+        feats.push(make_feat(0, 99)); // exact twin of item 0 at the tail
+
+        let paths: Vec<std::path::PathBuf> = (0..feats.len())
+            .map(|i| std::path::PathBuf::from(format!(r"F:\hub_{i:02}.png")))
+            .collect();
+        let items: Vec<SearchItem<'_>> = (0..feats.len())
+            .map(|i| SearchItem {
+                hash: [i as u8 + 1; 32],
+                representative: &paths[i],
+                features: &feats[i],
+                embedding: None,
+            })
+            .collect();
+
+        let opts = KnnOptions {
+            ep: KnnEpPreference::Cpu,
+            phash_top_k: 2,
+            max_phash: 4,
+            ..KnnOptions::default()
+        };
+        let res = find_candidates(&items, &opts, &AtomicBool::new(false)).unwrap();
+        assert!(
+            res.candidates
+                .iter()
+                .any(|c| c.hash_a == [1; 32] && c.hash_b == [7; 32] && c.phash_best8 == 0),
+            "symmetric scan must retain tail exact twin"
+        );
+
+        // `topk_cpu` must ignore NaN dot products without panicking or corrupting ordering.
+        let mut nan_vec = [0.0f32; EMBED_DIM];
+        nan_vec[0] = f32::NAN;
+        let ok_vec = make_vec(7);
+        let neighbors = topk_cpu(&[ok_vec, nan_vec], 2, &AtomicBool::new(false));
+        assert_eq!(neighbors[0], vec![0]);
+        assert!(neighbors[1].is_empty());
     }
 }

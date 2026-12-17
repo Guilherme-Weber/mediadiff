@@ -5,7 +5,7 @@ Este guia cobre a interface desktop, os comandos da CLI, as ações seguras sobr
 ## Abrindo o mediadiff
 
 - **Interface desktop:** dê duplo clique em `mediadiff.exe`, ou execute `mediadiff` sem argumentos. Ao abrir pelo Explorador do Windows, a janela de console é fechada automaticamente.
-- **Abrir sessão salva:** `mediadiff ui --session "D:\work\session.sqlite" [--lang en|pt-BR]`.
+- **Abrir sessão salva:** `mediadiff ui [--session "D:\work\session.sqlite"] [--cache <arquivo>] [--model <arquivo>] [--lang en|pt-BR]`.
 - **Trocar idioma:** clique no botão que exibe o idioma ativo (`EN` / `PT-BR`) no canto superior direito ou use a aba **Opções** no rodapé da barra lateral esquerda.
 - **Limpar cache e sobre o programa:** abra **Opções** no rodapé lateral para ver tamanho e contagem de linhas do cache SQLite, limpar e compactar o cache (**Limpar cache**), verificar atualizações ou abrir o repositório e Releases no GitHub.
 
@@ -28,7 +28,7 @@ Nas abas **Duplicatas (Verde)** e **Alertas (Amarelo)**:
 - **Piscar (A/B):** clique diretamente na imagem (ou pressione `B`) para alternar entre `[A]` e `[B]`.
 - **Mapa de diferenças:** pressione `D` para ver o mapa de diferenças de alto contraste (`#1E1B4B` índigo escuro = idêntico, ciano -> âmbar -> magenta = diferença local mais forte).
 - **Zoom e arrasto (pan):** use a rodinha do mouse ou `+` / `-` / `0` (`100%` a `800%`). Clique e arraste para mover ambos os painéis sincronizados durante o zoom.
-- **Informações para decisão:** cada cópia mostra formato, resolução, tamanho (com bytes exatos quando tamanhos arredondados empatam) e data de modificação, destacando a mais antiga com `★ mais antiga`.
+- **Informações para decisão:** cada cópia mostra formato, resolução, tamanho (com bytes exatos quando tamanhos arredondados empatam), data de modificação (`★ mais antiga` no arquivo mais antigo), data de captura EXIF `DateTimeOriginal` quando presente, marcações de presença de metadados (`[EXIF·ICC·XMP]`) e o aviso `diff só na resolução nativa` quando uma cópia `Re-codificada` tem `cell_err == 0,0000` em 512 px mas difere nos pixels nativos.
 - **Verificar recorte (aba Amarelo):** clique em **Verificar recorte** para rodar o registro 2D FFT/NCC sob demanda e desenhar uma caixa ciano ao redor da região correspondente na imagem maior.
 - **Marcar como revisado:** pressione `R` ou clique em **Revisado** para acompanhar o progresso em sessões de vários dias.
 

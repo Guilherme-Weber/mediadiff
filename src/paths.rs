@@ -19,11 +19,21 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The drive or share part of a path (`f:`, `\\server\share`), as a key; empty when the path
 /// has none. Two volumes cloned from one disk keep the same serial and file ids, so a file key
-/// alone does not tell `D:\x` from `E:\x`: the prefix does.
+/// alone does not tell `D:\x` from `E:\x`: the prefix does. Strips verbatim `\\?\` prefixes so
+/// `\\?\D:\x` and `D:\x` normalize to the same volume key.
 #[must_use]
 pub fn volume_prefix(p: &Path) -> String {
     match p.components().next() {
-        Some(std::path::Component::Prefix(prefix)) => path_key(Path::new(prefix.as_os_str())),
+        Some(std::path::Component::Prefix(prefix)) => {
+            let key = path_key(Path::new(prefix.as_os_str()));
+            if let Some(unc) = key.strip_prefix(r"\\?\unc\") {
+                format!(r"\\{unc}")
+            } else if let Some(rest) = key.strip_prefix(r"\\?\") {
+                rest.to_owned()
+            } else {
+                key
+            }
+        }
         _ => String::new(),
     }
 }

@@ -17,7 +17,7 @@
 
 `mediadiff` is a Windows desktop and CLI tool in Rust for finding duplicate images across large libraries without merging edited, cropped, or visually similar photos into bulk deletion groups. It combines exact byte hashing (`BLAKE3`), native pixel hashing, GPU embeddings (`SSCD` on DirectML or CUDA), 8-orientation perceptual hashes, and layered Oklab verification into two strictly separated queues: confirmed duplicates (**Green**) and visual alerts (**Yellow**).
 
-**Status:** `v0.1.1` (active development, Windows 10 and 11 x64). The desktop interface defaults to English and switches to Brazilian Portuguese at runtime (`--lang pt-BR`, the top language button showing the active language, or the **Settings** tab).
+**Status:** `v0.2.0` (active development, Windows 10 and 11 x64). The desktop interface uses GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), defaults to English, and switches to Brazilian Portuguese at runtime (`--lang pt-BR` or the **Settings** tab).
 
 ## Why mediadiff
 
@@ -46,7 +46,7 @@ Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB
 - **Scan speed:** cold Stage 1 to 3 scan of 8,719 images finishes in `25.8 s` (DirectML embeddings + CUDA `f16` kNN); warm rerun from the SQLite cache finishes in `1.2 s` with 0 disk reads. Stage 4 Oklab verification of 67,306 candidates under a 512 MiB thumbnail budget finishes in `148.4 s` (`1.01x` unique decodes via connected-component batching). On 1.32M files (1.17M images) on seek-bound HDDs, Stage 1 completed in 118 min cold and 126 s warm.
 - **No permanent deletion:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create`, and `fs::write` are disallowed across the crate by [clippy.toml](clippy.toml). Files leave scanned folders only through the Windows Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE` after checking per-volume quota and `NukeOnDelete`) or a non-overwriting move (`MoveFileW` on the same volume; `create_new` copy + `sync_all` + `BLAKE3` verify across volumes).
 - **One physical copy always survives:** `actions::plan_actions` rejects any batch that leaves zero surviving physical copies in any group, and `execute_plan` re-hashes both a surviving copy and the target file with `BLAKE3` right before acting (TOCTOU guard). Every batch writes a durable JSON manifest validated on `mediadiff undo`.
-- **Verified builds:** 132 unit, real-disk integration, and `proptest` tests (including NTFS hard links, collision suffixing, multi-group survivor invariants, and headless Slint callback checks), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
+- **Verified builds:** 146 unit, real-disk integration, headless GPUI UI, and `proptest` tests (including NTFS hard links, collision suffixing, multi-group survivor invariants, EXIF metadata parsing, geometric keypoint RANSAC, affine Oklab tone-fit, cross-group discard sync, and headless GPUI navigation/downgrade checks), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
 
 ## Installation
 
@@ -74,7 +74,7 @@ gh attestation verify mediadiff-<version>-x86_64-pc-windows-msvc.zip --repo Guil
 
 | Component | Requirement | Notes |
 | --- | --- | --- |
-| OS | Windows 10 or 11 (64-bit) | Native Win32 + Slint desktop app; no admin rights required. |
+| OS | Windows 10 or 11 (64-bit) | Native Win32 + GPUI (Direct3D 11) desktop app; no admin rights required. |
 | GPU (optional) | DirectX 12 GPU (DirectML) or NVIDIA GPU (CUDA) | Bundled `DirectML.dll` works out of the box; CPU fallback runs without a GPU. |
 | Formats | `jpg`/`jpeg`, `png` (incl. APNG), `gif` (still and animated), `webp` (still and animated), `bmp`, `tif`/`tiff`, `ico`, `heic`/`heif`, `avif` | HEIF and AVIF decode via Windows WIC with pixel limits and `auxC` alpha fallback. |
 
@@ -116,7 +116,7 @@ Comparer shortcuts: `Up`/`Down` step through groups or alerts (with auto-scroll)
 | [docs/architecture.md](docs/architecture.md) | 4-stage pipeline, `ReviewWorkspace`, `ScanJob`, SQLite WAL stores, and compiler-enforced safety rules |
 | [docs/adr/](docs/adr/README.md) | Architecture Decision Records documenting measured trade-offs and reopen triggers |
 | [docs/spikes/](docs/spikes/) | Stage 0 feasibility spikes (HDD reads, decoding, GPU kNN, 9,315-pair corpus) |
-| [docs/gpui-migration-plan.md](docs/gpui-migration-plan.md) | Planned post-`0.1.0` migration path from Slint to GPUI over `ReviewWorkspace` |
+| [docs/gpui-migration-plan.md](docs/gpui-migration-plan.md) | Completed migration from Slint to GPUI Kit over `ReviewWorkspace` (`ADR 0002`) |
 | [GLOSSARY.md](GLOSSARY.md) | Domain terms used in the code and docs, with their Rust identifiers |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, pre-commit checks, architecture rules, and pull request workflow |
 | [SECURITY.md](SECURITY.md) | Supported versions, trust boundaries, safety invariants, and private reporting |
@@ -139,4 +139,4 @@ pwsh -File scripts/package-release.ps1 -OutDir dist
 
 ## License
 
-`mediadiff` is distributed under the [MIT License](LICENSE). Notice: `mediadiff` `0.1.1` uses Slint 1.19.1 (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) for its desktop interface, and bundles ONNX Runtime provider DLLs under their upstream licenses.
+`mediadiff` is distributed under the [MIT License](LICENSE). Its desktop interface uses GPUI Kit (`Apache-2.0`), forming a permissive MIT/Apache-2.0 Rust stack, and portable releases bundle ONNX Runtime provider DLLs under their upstream licenses.

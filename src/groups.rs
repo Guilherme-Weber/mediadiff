@@ -25,7 +25,7 @@ use crate::exact::{Copy, Grouping};
 use crate::features::{GreenAttrs, GreenBlock, ImageFeatures, SamePixelsGroup};
 use crate::format::Kind;
 use crate::paths::path_key;
-use crate::verify::{Certainty, CropMatch, FrameMetrics, PairClass, PairVerdict};
+use crate::verify::{Certainty, CropMatch, FrameMetrics, GeomMatch, PairClass, PairVerdict};
 
 /// Metadata of one distinct content hash needed for quality ranking and group construction.
 #[derive(Debug, Clone)]
@@ -196,6 +196,7 @@ pub struct YellowAlert {
     pub phash_best8: u32,
     pub frame: Option<FrameMetrics>,
     pub crop: Option<CropMatch>,
+    pub geom: Option<GeomMatch>,
     pub reasons: Vec<String>,
     /// True when this alert originated from a direct green edge that was intentionally not
     /// chained across two separate green groups.
@@ -519,6 +520,7 @@ pub fn build_groups(
                 phash_best8: v.phash_best8,
                 frame: v.frame,
                 crop: v.crop,
+                geom: v.geom,
                 reasons: v.reasons.clone(),
                 from_unmerged_green: false,
             })
@@ -539,6 +541,7 @@ pub fn build_groups(
                 phash_best8: v.phash_best8,
                 frame: v.frame,
                 crop: v.crop,
+                geom: v.geom,
                 reasons,
                 from_unmerged_green: true,
             })
@@ -591,7 +594,9 @@ pub fn build_groups(
     }
     for y in &yellow_alerts {
         match y.class {
-            PairClass::Edited => stats.yellow_edited += 1,
+            PairClass::NearIdentical | PairClass::Variant | PairClass::Edited => {
+                stats.yellow_edited += 1;
+            }
             PairClass::Similar => stats.yellow_similar += 1,
             _ => {}
         }
@@ -751,8 +756,14 @@ mod tests {
                 cell_bias: 0.001,
                 glob_bias: 0.0005,
                 shift: (0, 0),
+                tone_mean: 0.004,
+                tone_p99: 0.01,
+                tone_max: 0.02,
+                tone_cell_err: 0.008,
+                grad_cos: 0.99,
             }),
             crop: None,
+            geom: None,
             reasons: vec![class.label().into()],
         }
     }

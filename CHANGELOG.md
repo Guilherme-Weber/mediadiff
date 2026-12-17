@@ -5,6 +5,24 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+### Changed
+
+- **Migrated the desktop UI from Slint 1.19.1 to GPUI Kit 1.0.0 (`ADR 0002`).** Replaced `src/gui.rs`, `ui/app.slint`, and `build.rs` with a Direct3D 11 native GPUI front end (`src/gpui_ui/`) directly over `ReviewWorkspace`. On the 61,668-alert corpus session, live Working Set dropped from `174.2 MiB` to `133.2 MiB` (`-23.5%`) and Private Bytes from `263.6 MiB` to `200.8 MiB` (`-23.8%`), reading lists directly via `uniform_list` without cloning rows (full release binary with ONNX Runtime is `48.12 MiB` vs `44.42 MiB` in `v0.1.1`; portable ZIP `85.43 MiB`).
+- **Permissive MIT/Apache-2.0 dependency stack and leaner security audit.** Removed `slint` (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0`) and `slint-build`, reducing non-security `unmaintained` ignores in `.cargo/audit.toml` from 7 to 5 (`RUSTSEC-2024-0436` for `paste`, `RUSTSEC-2026-0192` for `ttf-parser`, and Linux-only `RUSTSEC-2026-0370`/`0371`/`0372` for `zvariant`/`zbus_names`; 0 CVEs, 0 unsoundness). Gated GPUI behind default feature `ui` so `fuzz/Cargo.lock` and Miri build the headless core with 0 GPUI advisories.
+- **Native GPUI keybindings, virtualized lists with scrollbars, and async actions.** Wired `actions!` keybindings (`Up`/`Down` with `scroll_to_item`, `B`, `D`, `+`/`-`/`0`, `R`, focus-loss recovery), scrollbars on all list and detail panes, mouse-wheel zoom and synchronized drag pan, off-thread execution for batch actions/undo/cache clear/2D FFT/NCC **Check crop**, virtualized Green and Yellow group copy rows, and `#[gpui_kit::test]` headless coverage over `WorkspaceView`.
+- **Windows 11 Dark Fluent (`mediaopti`) palette and clearer Keep/Discard/A-B visual indicators.** Applied the `#202020` / `#2B2B2B` / `#1C1C1C` / `#60CDFF` / `#6CCB5F` / `#FCE100` / `#FF99A4` dark Fluent theme in `src/gpui_ui/theme.rs`, removed the redundant top-bar language toggle button (language switching remains in Settings), fixed vertical 3rd-line list clipping and duplicated diff-map reason text, and added `[A]` / `[B]` viewport/member tags plus color-coded Keep/Discard stripes, pills, and filled action buttons.
+
+### Fixed
+
+- **Core verification, KNN, safe-action TOCTOU, and Windows COM hardening.** Blocked multi-frame animations from `Certainty::Green` (`Reencoded`) unless every frame is verified; guarded `compare_frame`, `register_crop`, and `embed_batch_owned` against malformed/overflowing dimensions; made `phash_candidates` scan symmetrically so dense hubs cannot starve later rows; accepted TIFF type `13` (`IFD`) pointers in `src/header.rs`; hardened `actions` against symlink/reparse-point and hard-link survivor swaps, empty `roots` or `RecycleBin`+`Moved` undo bypasses, `..` destination paths, and unmarked sibling hard-link moves; pre-allocated batch manifests before mutating disk; moved `IFileOperation` onto an STA helper thread when invoked from MTA and respected `Policies\Explorer\NoRecycleFiles`; scoped WIC COM lifetime instead of TLS drop; bundled `THIRD_PARTY_NOTICES.txt` and failed packaging on missing runtime DLLs.
+
+### Added
+
+- **Yellow multi-image grouping, geometric RANSAC verification, cross-group sync, and free `[A]`/`[B]` comparison.** Added `PairClass::NearIdentical` (uniform compression, resolution, clamped per-channel Oklab affine tone-fit for contrast/optimizer curves, dark-background uniform contrast, or ICC-profile copies just outside Green's `0.02%` false-green threshold) and `PairClass::Variant` proven structurally via aligned Oklab gradient cosine (`grad_cos >= 0.35`) and pure-Rust multi-scale Harris + 64-D gradient-grid keypoint matching with deterministic 2D similarity RANSAC (`src/verify/geom.rs`, handling crops, zooms, borders, speech bubbles, signatures, and outfit/background edits while rejecting dark-background false positives). Added 3-category Yellow filter pills (`All`, `Near-identical`, `Variant`, `Similar`), non-chaining multi-image star groups (`YellowGroup`), cross-group `Discard` decision sync with cross-group survivor guards, free left-click `[B]` / right-click `[A]` member comparison on Green and Yellow groups, format + resolution (`WxH`) display, bidirectional `0.25..=1.0` refined FFT/NCC **Check crop**, category-scoped `Auto: keep best` + `Clear selection`, and explicit Recycle Bin / Move actions isolated from Green bulk rules (`Folder A x Folder B`).
+- **Comparer metadata helpers (Wave 1 backlog).** Added bounds-checked EXIF `DateTimeOriginal` (`0x9003`, fallback `0x0132`) capture date extraction and `EXIF` / `ICC` / `XMP` presence indicators in `src/header.rs` (loaded off-thread per active group in `ReviewWorkspace`), plus a `native-only diff` indicator when a `Reencoded` copy has `cell_err == 0.0000` at 512 px while native pixels differ.
+
 ## [0.1.1] - 2026-12-15
 
 ### Fixed

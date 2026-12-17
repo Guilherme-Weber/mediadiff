@@ -23,7 +23,7 @@ Always test on file copies (never on a user's original library).
 ```powershell
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo clippy --all-targets --locked --features spikes -- -D warnings
+cargo clippy -p mediadiff-spikes --all-targets --locked -- -D warnings
 cargo test --locked
 cargo audit
 cargo audit -f fuzz/Cargo.lock
@@ -35,8 +35,8 @@ CI runs the same checks plus coverage (`cargo llvm-cov`) and the control-charact
 ## Rules for a change
 
 - **Architecture rules are compiler checks.** `unsafe` code is denied crate-wide (`#![deny(unsafe_code)]`) and isolated to `src/win.rs`, `src/wic.rs`, and `src/recycle.rs`, with a `// SAFETY:` proof above every block. Destructive filesystem calls (`remove_file`, `remove_dir`, `remove_dir_all`, `rename`), truncating writes (`File::create`, `fs::write`), `Path::exists`, and `process::exit` are banned in [clippy.toml](clippy.toml). Any authorized site carries `#[expect(..., reason = "...")]`, never `allow`.
-- **Keep domain logic UI-agnostic.** Review state, survivor guards, Folder A x Folder B rules, and background preview scheduling live in `src/workspace.rs` (and `src/engine.rs`, `src/actions.rs`, `src/session.rs`, `src/comparer.rs`, `src/i18n.rs`). `src/gui.rs` stays a thin adapter so a future GPUI migration replaces only the adapter.
-- **Interface text in both English and pt-BR.** Update both `PT_BR` and `EN` tables in `src/i18n.rs` (and localized status formatting in `src/gui.rs` and `src/workspace.rs`).
+- **Keep domain logic UI-agnostic.** Review state, survivor guards, Folder A x Folder B rules, and background preview scheduling live in `src/workspace.rs` (and `src/engine.rs`, `src/actions.rs`, `src/session.rs`, `src/comparer.rs`, `src/header.rs`, `src/i18n.rs`). `src/gpui_ui/` stays a thin GPUI Kit adapter over `ReviewWorkspace`.
+- **Interface text in both English and pt-BR.** Update both `PT_BR` and `EN` tables in `src/i18n.rs` (and localized status formatting in `src/gpui_ui/` and `src/workspace.rs`).
 - **Tests with every change.** Add a unit test for every fix or feature, a `proptest` property when pure logic has an invariant (grouping, parsing, survivor checks), and fuzz coverage in `fuzz/fuzz_targets/` for untrusted byte parsers.
 - **Documentation in the same commit.** A behavior change updates `README.md`, `README.pt-BR.md`, and the matching file under `docs/`.
 - **Shared vocabulary.** Name concepts as [GLOSSARY.md](GLOSSARY.md) does; add new domain terms there.

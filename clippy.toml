@@ -19,9 +19,4 @@ disallowed-methods = [
 
     # Shutdown: exit() skips the Drops (cache flush, manifest).
     { path = "std::process::exit", reason = "skips Drops (cache, manifest): return an ExitCode from main" },
-
-    # RefCell borrows held inside `match` scrutinees or `if let`-chains outlive the expression and
-    # panic on re-entrant UI refresh calls (`RefCell already mutably borrowed`).
-    { path = "core::cell::RefCell::borrow", reason = "raw RefCell borrows can outlive match/if-let blocks and panic on UI re-entry: use scoped with_state()" },
-    { path = "core::cell::RefCell::borrow_mut", reason = "raw RefCell borrows can outlive match/if-let blocks and panic on UI re-entry: use scoped with_state_mut()" },
 ]

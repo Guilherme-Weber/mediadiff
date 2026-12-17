@@ -14,8 +14,9 @@ pub mod engine;
 pub mod exact;
 pub mod features;
 pub mod format;
+#[cfg(feature = "ui")]
+pub mod gpui_ui;
 pub mod groups;
-pub mod gui;
 pub mod header;
 pub mod i18n;
 pub mod knn;

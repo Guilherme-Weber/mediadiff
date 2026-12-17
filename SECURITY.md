@@ -14,7 +14,7 @@ Receipt is confirmed within 7 days. Fixes ship in a new release version once val
 
 ## Trust model and scope
 
-- **In scope:** `mediadiff.exe`, all parsers under `src/` (`format`, `header`, `decode`, `win`, `wic`, `actions`, `cache`, `session`), the action executor and manifest undo checks (`src/actions.rs`, `src/recycle.rs`), and the scripts in `scripts/`.
+- **In scope:** `mediadiff.exe`, all parsers and verification modules under `src/` (`format`, `header`, `decode`, `verify`, `win`, `wic`, `actions`, `cache`, `session`, `workspace`, `gpui_ui`), the action executor and manifest undo checks (`src/actions.rs`, `src/recycle.rs`), and the scripts in `scripts/`.
 - **Data-loss invariants:**
   - `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create`, and `fs::write` are disallowed by `clippy.toml` except inside audited, `#[expect]`-annotated sites in `src/actions.rs`.
   - Bulk actions accept only `GreenGroup` items; `YellowAlert` items never enter bulk batches.
