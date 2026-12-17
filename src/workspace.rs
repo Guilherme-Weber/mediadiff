@@ -1494,10 +1494,22 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
                 .filter_map(|m| m.sscd_cosine)
                 .fold(f32::NEG_INFINITY, f32::max)
         };
+        let best_err = |g: &YellowGroup| {
+            g.members
+                .iter()
+                .filter_map(|m| m.cell_err)
+                .fold(f32::INFINITY, f32::min)
+        };
         a.category
             .cmp(&b.category)
+            .then_with(|| {
+                if a.category == YellowCategory::NearIdentical {
+                    best_err(a).total_cmp(&best_err(b))
+                } else {
+                    best_cos(b).total_cmp(&best_cos(a))
+                }
+            })
             .then_with(|| b.members.len().cmp(&a.members.len()))
-            .then_with(|| best_cos(b).total_cmp(&best_cos(a)))
             .then_with(|| {
                 let pa = a
                     .members
@@ -1553,6 +1565,22 @@ pub fn flatten_yellow_group_copies(
         .map(|(idx, m)| {
             let pk = path_key(&m.path);
             let mut parts: Vec<String> = Vec::new();
+            let cm_opt = metadata_cache.get(&pk).and_then(|o| o.as_ref());
+            if let Some(cm) = cm_opt
+                && cm.width > 0
+                && cm.height > 0
+            {
+                if let Some(fmt) = cm.format_label {
+                    parts.push(format!(
+                        "{} {}x{}",
+                        fmt.to_ascii_uppercase(),
+                        cm.width,
+                        cm.height
+                    ));
+                } else {
+                    parts.push(format!("{}x{}", cm.width, cm.height));
+                }
+            }
             if let Some(sz) = file_size_cache.get(&pk).copied().flatten() {
                 parts.push(i18n::format_bytes(sz));
             }
@@ -1564,7 +1592,7 @@ pub fn flatten_yellow_group_copies(
                 };
                 parts.push(format!("{}{tag}", format_unix_date(t)));
             }
-            if let Some(cm) = metadata_cache.get(&pk).and_then(|o| o.as_ref()) {
+            if let Some(cm) = cm_opt {
                 if let Some(d) = cm.exif_date.as_deref() {
                     parts.push(format!("EXIF {d}"));
                 }
@@ -2266,6 +2294,9 @@ mod tests {
         ws.metadata_cache.insert(
             path_key(Path::new(r"F:\lib\A\hero.png")),
             Some(CopyMetadata {
+                format_label: Some("png"),
+                width: 3840,
+                height: 2160,
                 exif_date: Some("2024-08-13".into()),
                 has_exif: true,
                 has_icc: true,
@@ -2442,5 +2473,96 @@ mod tests {
             .prepare_yellow_action_plan(ActionKind::RecycleBin)
             .unwrap();
         assert_eq!(yellow_plan.items.len(), 2);
+
+        // Verify Yellow metadata shows format and pixel resolution (WxH) once cached.
+        ws.metadata_cache.insert(
+            path_key(Path::new(r"F:\lib\193 v1.jpg")),
+            Some(CopyMetadata {
+                format_label: Some("jpeg"),
+                width: 1200,
+                height: 1600,
+                ..CopyMetadata::default()
+            }),
+        );
+        let flat_y = ws.flatten_active_yellow_copies();
+        assert!(flat_y[0].meta.contains("JPEG 1200x1600"));
+
+        // Verify legacy/saved `Edited` false positives (unconfirmed orient != 0 with huge
+        // cell_err, or blocking_attr on unrelated sscd=0.53) demote to `Similar`, while
+        // uniform compression diff (`cell_err=0.0376, mean=0.018`) promotes to `NearIdentical`.
+        let fp_orient = StoredYellowAlert {
+            id: 20,
+            class: "edited".into(),
+            hash_a_hex: "aa".repeat(32),
+            hash_b_hex: "ff".repeat(32),
+            rep_a: PathBuf::from(r"F:\lib\a.jpg"),
+            rep_b: PathBuf::from(r"F:\lib\b.jpg"),
+            orient: 2,
+            blocking_attrs: Vec::new(),
+            sscd_cosine: Some(0.55),
+            phash_best8: 36,
+            cell_err: Some(0.7453),
+            cell_bias: Some(0.7453),
+            frame_mean: Some(0.32),
+            frame_p99: Some(0.75),
+            frame_max: Some(0.95),
+            frame_glob_bias: Some(0.12),
+            crop_ncc: None,
+            crop_cover: None,
+            reasons: vec!["visual_diff(cell_err=0.7453,bias=0.7453)".into()],
+            from_unmerged_green: false,
+            reviewed: false,
+        };
+        assert_eq!(fp_orient.category(), YellowCategory::Similar);
+
+        let fp_block = StoredYellowAlert {
+            id: 21,
+            class: "edited".into(),
+            hash_a_hex: "aa".repeat(32),
+            hash_b_hex: "11".repeat(32),
+            rep_a: PathBuf::from(r"F:\lib\a.png"),
+            rep_b: PathBuf::from(r"F:\lib\c.jpg"),
+            orient: 0,
+            blocking_attrs: vec!["alpha".into()],
+            sscd_cosine: Some(0.532),
+            phash_best8: 44,
+            cell_err: None,
+            cell_bias: None,
+            frame_mean: None,
+            frame_p99: None,
+            frame_max: None,
+            frame_glob_bias: None,
+            crop_ncc: None,
+            crop_cover: None,
+            reasons: vec!["blocking_attr:alpha".into(), "sscd=0.532".into()],
+            from_unmerged_green: false,
+            reviewed: false,
+        };
+        assert_eq!(fp_block.category(), YellowCategory::Similar);
+
+        let uniform_reenc = StoredYellowAlert {
+            id: 22,
+            class: "edited".into(),
+            hash_a_hex: "aa".repeat(32),
+            hash_b_hex: "22".repeat(32),
+            rep_a: PathBuf::from(r"F:\lib\poster.png"),
+            rep_b: PathBuf::from(r"F:\lib\poster.jpg"),
+            orient: 0,
+            blocking_attrs: Vec::new(),
+            sscd_cosine: Some(0.96),
+            phash_best8: 3,
+            cell_err: Some(0.0376),
+            cell_bias: Some(0.0372),
+            frame_mean: Some(0.018),
+            frame_p99: Some(0.11),
+            frame_max: Some(0.32),
+            frame_glob_bias: Some(0.008),
+            crop_ncc: None,
+            crop_cover: None,
+            reasons: vec!["visual_diff(cell_err=0.0376,bias=0.0372)".into()],
+            from_unmerged_green: false,
+            reviewed: false,
+        };
+        assert_eq!(uniform_reenc.category(), YellowCategory::NearIdentical);
     }
 }

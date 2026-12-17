@@ -1148,10 +1148,20 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
 
     if sim_yellow {
         let same_frame = f64::from(ar_log) <= FRAME_AR_LOG_TOL && orient == 0;
+        // Near-identical compression / resolution / subtle contrast differences that stay just
+        // outside Green's 0.02% false-green threshold. Uses `p99` instead of single-pixel `max`
+        // so sharp lineart ringing does not demote near-identical re-encodes, and caps
+        // `cell_err / mean < 3.5` in the 0.025..=0.045 band to exclude localized edits.
         let is_near_identical = same_frame
             && blocking.is_empty()
             && !tiny
-            && frame_metrics.is_some_and(|m| m.cell_err <= 0.025 && m.max <= 0.15);
+            && frame_metrics.is_some_and(|m| {
+                (m.cell_err <= 0.025 && m.p99 <= 0.15)
+                    || (m.cell_err <= 0.045
+                        && m.mean <= 0.030
+                        && m.p99 <= 0.15
+                        && (m.cell_err / m.mean.max(1e-4)) < 3.5)
+            });
         // Localized artwork variant (censor bar, watermark, text/prop/outfit swap): most of the
         // image stays identical (low global mean & bias) while a localized cell has strong error.
         let is_local_variant = same_frame
@@ -1163,10 +1173,11 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
                     && (m.cell_err / m.mean.max(1e-4)) >= 4.0
                     && (m.glob_bias / m.cell_err) <= 0.25
             });
-        let same_frame_edit = !blocking.is_empty()
-            || is_same_px
-            || orient != 0
-            || frame_metrics.is_some_and(|m| m.mean <= 0.10 && m.cell_err <= 0.30);
+        // `Edited` requires an actual pixel/frame correspondence (confirmed crops and rotations
+        // already returned `Edited` above). Unconfirmed `orient != 0` or `blocking_attrs` on
+        // unrelated `sscd=0.5x` pairs belong in `Similar`, not `Edited`.
+        let same_frame_edit = is_same_px
+            || (same_frame && frame_metrics.is_some_and(|m| m.mean <= 0.10 && m.cell_err <= 0.30));
         let class = if is_near_identical {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(

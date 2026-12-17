@@ -214,8 +214,8 @@ pub struct StoredYellowAlert {
 
 impl StoredYellowAlert {
     /// Classifies this alert into one of the four Yellow review categories, honoring explicit
-    /// persisted classes (`near_identical`, `variant`, `edited`, `similar`) and inferring
-    /// `NearIdentical` / `Variant` cleanly on legacy sessions that predate the split.
+    /// persisted classes (`near_identical`, `variant`, `similar`) and refining `edited` / legacy
+    /// records so both freshly scanned and previously saved SQLite sessions benefit immediately.
     #[must_use]
     pub fn category(&self) -> YellowCategory {
         match self.class.as_str() {
@@ -223,12 +223,29 @@ impl StoredYellowAlert {
             "variant" => YellowCategory::Variant,
             "similar" => YellowCategory::Similar,
             _ => {
+                if self.crop_ncc.is_some() {
+                    return YellowCategory::Edited;
+                }
+                if self.orient != 0 {
+                    return if self.cell_err.is_some_and(|ce| ce <= 0.08) {
+                        YellowCategory::Edited
+                    } else {
+                        YellowCategory::Similar
+                    };
+                }
                 if self.blocking_attrs.is_empty()
-                    && self.orient == 0
-                    && self.crop_ncc.is_none()
                     && let Some(ce) = self.cell_err
                 {
-                    if ce <= 0.025 && self.frame_max.is_none_or(|mx| mx <= 0.15) {
+                    let p99_ok = self.frame_p99.is_none_or(|p| p <= 0.15);
+                    if ce <= 0.025 && p99_ok {
+                        return YellowCategory::NearIdentical;
+                    }
+                    if let Some(mn) = self.frame_mean
+                        && ce <= 0.045
+                        && mn <= 0.030
+                        && p99_ok
+                        && (ce / mn.max(1e-4)) < 3.5
+                    {
                         return YellowCategory::NearIdentical;
                     }
                     if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
@@ -239,16 +256,20 @@ impl StoredYellowAlert {
                         {
                             return YellowCategory::Variant;
                         }
-                    } else if ce >= 0.04
+                    } else if (0.04..=0.30).contains(&ce)
                         && self.reasons.iter().any(|r| r.starts_with("visual_diff("))
                     {
-                        // Legacy session fallback: `visual_diff` was emitted only for same-frame
-                        // pairs with `mean <= 0.10`, so high `cell_err >= 0.04` indicates a
-                        // localized visual variant.
                         return YellowCategory::Variant;
                     }
                 }
-                YellowCategory::Edited
+                if self.reasons.iter().any(|r| r == "same_pixels")
+                    || self
+                        .cell_err
+                        .is_some_and(|ce| ce <= 0.30 && self.frame_mean.is_none_or(|mn| mn <= 0.10))
+                {
+                    return YellowCategory::Edited;
+                }
+                YellowCategory::Similar
             }
         }
     }
