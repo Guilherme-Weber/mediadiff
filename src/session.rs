@@ -143,6 +143,14 @@ pub struct StoredGreenMember {
     pub frame_glob_bias: Option<f32>,
     #[serde(default)]
     pub frame_shift: Option<(i8, i8)>,
+    #[serde(default)]
+    pub frame_tone_mean: Option<f32>,
+    #[serde(default)]
+    pub frame_tone_p99: Option<f32>,
+    #[serde(default)]
+    pub frame_tone_max: Option<f32>,
+    #[serde(default)]
+    pub frame_tone_cell_err: Option<f32>,
     pub sscd_cosine: Option<f32>,
 }
 
@@ -203,6 +211,14 @@ pub struct StoredYellowAlert {
     pub frame_max: Option<f32>,
     #[serde(default)]
     pub frame_glob_bias: Option<f32>,
+    #[serde(default)]
+    pub tone_mean: Option<f32>,
+    #[serde(default)]
+    pub tone_p99: Option<f32>,
+    #[serde(default)]
+    pub tone_max: Option<f32>,
+    #[serde(default)]
+    pub tone_cell_err: Option<f32>,
     pub crop_ncc: Option<f32>,
     pub crop_cover: Option<f32>,
     pub reasons: Vec<String>,
@@ -225,7 +241,6 @@ impl StoredYellowAlert {
             .sscd_cosine
             .is_some_and(|c| c >= crate::verify::DEFAULT_VARIANT_SSCD_MIN);
         match self.class.as_str() {
-            "variant" => YellowCategory::Variant,
             "similar" => {
                 if high_sscd {
                     YellowCategory::Variant
@@ -238,7 +253,10 @@ impl StoredYellowAlert {
                     return YellowCategory::Variant;
                 }
                 if self.orient != 0 {
-                    return if self.cell_err.is_some_and(|ce| ce <= 0.08) || high_sscd {
+                    return if cls == "variant"
+                        || self.cell_err.is_some_and(|ce| ce <= 0.08)
+                        || high_sscd
+                    {
                         YellowCategory::Variant
                     } else {
                         YellowCategory::Similar
@@ -250,21 +268,20 @@ impl StoredYellowAlert {
                     .any(|b| b != "profile" && b != "alpha");
                 if !has_hard_block && let Some(ce) = self.cell_err {
                     if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
-                        let rat = ce / mn.max(1e-4);
-                        let gb_r = gb / ce.max(1e-4);
-                        let mx = self.frame_max.unwrap_or(0.0);
-                        let p99 = self.frame_p99.unwrap_or(0.0);
-                        let mp = mx / p99.max(1e-4);
-                        let micro_spike = mx >= 0.18 && mp >= 3.0 && mn <= 0.03 && gb_r <= 0.35;
-                        let micro_cell =
-                            ce >= 0.008 && mn <= 0.015 && rat >= 6.0 && mx >= 0.10 && gb_r <= 0.25;
-                        let is_near = !(micro_spike || micro_cell)
-                            && mx < 0.20
-                            && p99 <= 0.15
-                            && ((ce <= 0.025 && rat < 6.0)
-                                || (ce <= 0.045 && mn <= 0.035 && rat < 3.5)
-                                || (ce <= 0.075 && mn <= 0.065 && rat < 2.2 && (p99 - mn) <= 0.08));
-                        if is_near {
+                        let metrics = FrameMetrics {
+                            mean: mn,
+                            p99: self.frame_p99.unwrap_or(0.0),
+                            max: self.frame_max.unwrap_or(0.0),
+                            cell_err: ce,
+                            cell_bias: self.cell_bias.unwrap_or(ce),
+                            glob_bias: gb,
+                            shift: (0, 0),
+                            tone_mean: self.tone_mean.unwrap_or(9.0),
+                            tone_p99: self.tone_p99.unwrap_or(9.0),
+                            tone_max: self.tone_max.unwrap_or(9.0),
+                            tone_cell_err: self.tone_cell_err.unwrap_or(9.0),
+                        };
+                        if crate::verify::classify_near_identical(&metrics).is_some() {
                             return YellowCategory::NearIdentical;
                         }
                         if mn <= 0.15 {
@@ -272,15 +289,18 @@ impl StoredYellowAlert {
                         }
                     } else {
                         // Legacy session without persisted `frame_mean`/`frame_max`.
-                        if cls == "near_identical" || ce <= 0.025 {
+                        if cls == "near_identical" || (cls != "variant" && ce <= 0.025) {
                             return YellowCategory::NearIdentical;
                         }
-                        if self.reasons.iter().any(|r| r.starts_with("visual_diff(")) {
+                        if cls == "variant"
+                            || self.reasons.iter().any(|r| r.starts_with("visual_diff("))
+                        {
                             return YellowCategory::Variant;
                         }
                     }
                 }
-                if high_sscd
+                if cls == "variant"
+                    || high_sscd
                     || self.reasons.iter().any(|r| r == "same_pixels")
                     || self
                         .cell_err
@@ -835,6 +855,10 @@ impl StoredGreenGroup {
                         cell_bias,
                         glob_bias: m.frame_glob_bias.unwrap_or(0.0),
                         shift: m.frame_shift.unwrap_or((0, 0)),
+                        tone_mean: m.frame_tone_mean.unwrap_or(0.0),
+                        tone_p99: m.frame_tone_p99.unwrap_or(0.0),
+                        tone_max: m.frame_tone_max.unwrap_or(0.0),
+                        tone_cell_err: m.frame_tone_cell_err.unwrap_or(0.0),
                     }),
                     _ => None,
                 };
@@ -941,6 +965,10 @@ fn stored_from_green(g: &GreenGroup) -> StoredGreenGroup {
                     frame_max: m.frame.map(|f| f.max),
                     frame_glob_bias: m.frame.map(|f| f.glob_bias),
                     frame_shift: m.frame.map(|f| f.shift),
+                    frame_tone_mean: m.frame.map(|f| f.tone_mean),
+                    frame_tone_p99: m.frame.map(|f| f.tone_p99),
+                    frame_tone_max: m.frame.map(|f| f.tone_max),
+                    frame_tone_cell_err: m.frame.map(|f| f.tone_cell_err),
                     sscd_cosine: m.sscd_cosine,
                 }
             })
@@ -970,6 +998,10 @@ fn stored_from_yellow(y: &YellowAlert) -> StoredYellowAlert {
         frame_p99: y.frame.map(|f| f.p99),
         frame_max: y.frame.map(|f| f.max),
         frame_glob_bias: y.frame.map(|f| f.glob_bias),
+        tone_mean: y.frame.map(|f| f.tone_mean),
+        tone_p99: y.frame.map(|f| f.tone_p99),
+        tone_max: y.frame.map(|f| f.tone_max),
+        tone_cell_err: y.frame.map(|f| f.tone_cell_err),
         crop_ncc: y.crop.map(|c| c.ncc),
         crop_cover: y.crop.map(|c| c.cover),
         reasons: y.reasons.clone(),
@@ -1399,6 +1431,10 @@ mod tests {
             cell_bias: 0.0011,
             glob_bias: 0.0004,
             shift: (-1, 1),
+            tone_mean: 0.0018,
+            tone_p99: 0.013,
+            tone_max: 0.028,
+            tone_cell_err: 0.008,
         });
 
         let stored = stored_from_green(&g);
