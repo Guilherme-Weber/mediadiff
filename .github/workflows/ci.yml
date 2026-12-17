@@ -35,9 +35,9 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Clippy (headless core, no UI)
         run: cargo clippy --lib --bins --no-default-features --locked -- -D warnings
-      # The Stage 0 spikes (examples/) build only with their feature; lint them too.
+      # Stage 0 spikes live in the isolated `spikes/` workspace crate; lint its default target too.
       - name: Clippy (spikes)
-        run: cargo clippy --all-targets --locked --features spikes -- -D warnings
+        run: cargo clippy -p mediadiff-spikes --all-targets --locked -- -D warnings
       - name: Check fuzz crate
         run: cargo check --manifest-path fuzz/Cargo.toml --locked
       - name: Tests

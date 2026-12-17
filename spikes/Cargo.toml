@@ -1,0 +1,78 @@
+[package]
+name = "mediadiff-spikes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
+imagesize = "0.15.0"
+mediadiff = { path = "..", default-features = false }
+rayon = "1.12.0"
+winapi-util = "0.1.11"
+
+# Native/benchmark-only spike dependencies (not built in default CI).
+fast_image_resize = { version = "6.2.0", optional = true }
+matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true }
+mozjpeg = { version = "0.10.13", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"], optional = true }
+redb = { version = "5.0.1", optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
+usearch = { version = "2.26.6", optional = true }
+zune-jpeg = { version = "0.5.15", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_IO", "Win32_System_Ioctl"], optional = true }
+
+[features]
+spikes-native = ["dep:fast_image_resize", "dep:matrixmultiply", "dep:mozjpeg", "dep:ort", "dep:usearch", "dep:zune-jpeg", "dep:windows"]
+bench-cache = ["dep:redb", "dep:rusqlite"]
+
+[[bin]]
+name = "inventory"
+path = "src/inventory.rs"
+
+[[bin]]
+name = "hdd_read"
+path = "src/hdd_read.rs"
+required-features = ["spikes-native"]
+
+[[bin]]
+name = "decode"
+path = "src/decode.rs"
+required-features = ["spikes-native"]
+
+[[bin]]
+name = "infer"
+path = "src/infer.rs"
+required-features = ["spikes-native"]
+
+[[bin]]
+name = "knn"
+path = "src/knn.rs"
+required-features = ["spikes-native"]
+
+[[bin]]
+name = "knn_gpu"
+path = "src/knn_gpu.rs"
+required-features = ["spikes-native"]
+
+[[bin]]
+name = "embed"
+path = "src/embed.rs"
+required-features = ["spikes-native"]
+
+[[bin]]
+name = "cache_bench"
+path = "src/cache_bench.rs"
+required-features = ["bench-cache"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"

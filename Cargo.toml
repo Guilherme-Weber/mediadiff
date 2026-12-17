@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "spikes"]
+default-members = ["."]
+exclude = ["fuzz"]
+
 [package]
 name = "mediadiff"
 version = "0.2.0"
@@ -14,8 +19,6 @@ name = "mediadiff"
 path = "src/main.rs"
 test = false
 
-# Optional dependencies serve only the spikes in examples/ (features `spikes`, `spikes-native`,
-# `bench-cache`), so the base build and CI stay lean.
 [dependencies]
 blake3 = "1.8.9"
 crossbeam-channel = "0.5.17"
@@ -24,67 +27,24 @@ fast_image_resize = "6.2.0"
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"], optional = true }
 half = "2.7.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
-imagesize = { version = "0.15.0", optional = true }
 lexopt = "0.3.2"
-matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true }
 moxcms = "0.9.2"
 mozjpeg = "0.10.13"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"] }
 png = "0.18.1"
 rayon = "1.12.0"
-redb = { version = "5.0.1", optional = true }
 rfd = { version = "0.18.0", default-features = false, optional = true }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
-usearch = { version = "2.26.6", optional = true }
-winapi-util = { version = "0.1.11", optional = true }
-zune-jpeg = { version = "0.5.15", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Shell", "Win32_System_Registry"] }
+windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Registry"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [features]
 default = ["ui"]
 ui = ["dep:gpui-kit", "dep:rfd"]
-spikes = ["dep:imagesize", "dep:winapi-util"]
-# Native code (usearch, matrixmultiply, zune-jpeg): not built in CI.
-spikes-native = ["spikes", "dep:usearch", "dep:matrixmultiply", "dep:zune-jpeg"]
-# Stage 1 cache decision (examples/cache_bench.rs): both stores side by side.
-bench-cache = ["dep:redb"]
-
-[[example]]
-name = "inventory"
-required-features = ["spikes"]
-
-[[example]]
-name = "hdd_read"
-required-features = ["spikes-native"]
-
-[[example]]
-name = "decode"
-required-features = ["spikes-native"]
-
-[[example]]
-name = "infer"
-required-features = ["spikes-native"]
-
-[[example]]
-name = "knn"
-required-features = ["spikes-native"]
-
-[[example]]
-name = "knn_gpu"
-required-features = ["spikes-native"]
-
-[[example]]
-name = "embed"
-required-features = ["spikes-native"]
-
-[[example]]
-name = "cache_bench"
-required-features = ["bench-cache"]
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
@@ -94,10 +54,8 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 [lints.rust]
 unsafe_code = "deny"
 
-# The optional dependencies serve only the examples (feature `spikes`), which this lint does not
-# see. Turn it back to "warn" when the spike dependencies leave (end of Stage 0).
 [lints.cargo]
-unused_dependencies = "allow"
+unused_dependencies = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
