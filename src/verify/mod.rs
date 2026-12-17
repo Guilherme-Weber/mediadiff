@@ -70,7 +70,11 @@ pub const DEFAULT_YELLOW_PHASH8_MAX: u32 = 48;
 pub const DEFAULT_CROP_NCC_MIN: f32 = 0.90;
 
 /// Maximum Oklab worst-cell error on the registered crop region confirming a crop edit.
-pub const DEFAULT_CROP_CELL_ERR_MAX: f32 = 0.06;
+pub const DEFAULT_CROP_CELL_ERR_MAX: f32 = 0.12;
+
+/// Minimum SSCD cosine promoting a non-same-frame / cropped / zoomed pair into `Variant`
+/// (measured on corpus: 99.6% of `crop_5`, 98.3% of `crop_10`, 0.6% of unrelated sources).
+pub const DEFAULT_VARIANT_SSCD_MIN: f32 = 0.78;
 
 /// Longest side of the grayscale reference image used for FFT/NCC crop search.
 const CROP_SEARCH_MAX_SIDE: u32 = 160;
@@ -1225,10 +1229,13 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             });
         // Variant: any same-frame visual content difference (outfit, background, color grade,
         // watermark, signature, text, censor bar, glasses/mouth, or blocking-attr copy on the
-        // same frame). Confirmed crops and rotations already returned `PairClass::Edited`
-        // (displayed as "Crop / Rotate") above.
+        // same frame) OR a high-SSCD cropped/zoomed variant (`sscd >= DEFAULT_VARIANT_SSCD_MIN`).
         let is_variant = !is_near_identical
-            && (is_same_px || (same_frame && frame_metrics.is_some_and(|m| m.mean <= 0.15)));
+            && (is_same_px
+                || (same_frame && frame_metrics.is_some_and(|m| m.mean <= 0.15))
+                || input
+                    .sscd_cosine
+                    .is_some_and(|c| c >= DEFAULT_VARIANT_SSCD_MIN));
         let class = if is_near_identical {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(
@@ -1238,11 +1245,15 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             }
             PairClass::NearIdentical
         } else if is_variant {
-            if let Some(m) = frame_metrics {
+            if let Some(m) = frame_metrics
+                && same_frame
+            {
                 reasons.push(format!(
                     "variant(cell_err={:.4},mean={:.4})",
                     m.cell_err, m.mean
                 ));
+            } else if let Some(cos) = input.sscd_cosine {
+                reasons.push(format!("variant(sscd={cos:.3})"));
             } else if is_same_px {
                 reasons.push("same_pixels".into());
             }
@@ -1504,6 +1515,19 @@ mod tests {
             (m.bbox.0 as i32 - 40).abs() <= 4 && (m.bbox.1 as i32 - 30).abs() <= 4,
             "unexpected crop bbox: {:?}",
             m.bbox
+        );
+        // Bidirectional check: even when the caller guesses the wrong direction (`a_is_larger = false`,
+        // e.g. when a crop was upscaled to a larger pixel resolution than the full image),
+        // `register_crop` must automatically try the reverse direction and locate the crop.
+        let m_rev = register_crop(&big, &crop_img, false, false).expect("reverse crop match");
+        assert!(m_rev.a_is_larger);
+        assert!(
+            m_rev.ncc >= 0.95,
+            "expected reverse high NCC, got {m_rev:?}"
+        );
+        assert!(
+            m_rev.cell_err <= DEFAULT_CROP_CELL_ERR_MAX,
+            "expected low reverse Oklab error, got {m_rev:?}"
         );
 
         let fa = features_from(&big, GreenAttrs::default());

@@ -342,7 +342,7 @@ impl ReviewWorkspace {
                 ..KnnOptions::default()
             },
             verify: VerifyOptions {
-                crop_mode: CropMode::Auto,
+                crop_mode: CropMode::Off,
                 ..VerifyOptions::default()
             },
             allow_drive_root: false,
@@ -424,16 +424,15 @@ impl ReviewWorkspace {
         self.rebuild_filtered_yellow_indices();
     }
 
-    /// Returns `[NearIdentical, Variant, Edited, Similar]` counts across `yellow_groups`.
+    /// Returns `[NearIdentical, Variant, Similar]` counts across `yellow_groups`.
     #[must_use]
-    pub fn yellow_category_counts(&self) -> [usize; 4] {
-        let mut counts = [0usize; 4];
+    pub fn yellow_category_counts(&self) -> [usize; 3] {
+        let mut counts = [0usize; 3];
         for g in &self.yellow_groups {
             match g.category {
                 YellowCategory::NearIdentical => counts[0] += 1,
                 YellowCategory::Variant => counts[1] += 1,
-                YellowCategory::Edited => counts[2] += 1,
-                YellowCategory::Similar => counts[3] += 1,
+                YellowCategory::Similar => counts[2] += 1,
             }
         }
         counts
@@ -1505,12 +1504,11 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
     }
     let mut groups: Vec<YellowGroup> = Vec::new();
 
-    // Cluster within each YellowCategory so NearIdentical, Variant, Edited, and Similar stay cleanly
+    // Cluster within each YellowCategory so NearIdentical, Variant, and Similar stay cleanly
     // separated for filtering and review.
     for cat in [
         YellowCategory::NearIdentical,
         YellowCategory::Variant,
-        YellowCategory::Edited,
         YellowCategory::Similar,
     ] {
         let cat_alerts: Vec<&StoredYellowAlert> =
@@ -1751,7 +1749,6 @@ pub fn flatten_yellow_group_copies(
     let cat_lbl = match g.category {
         YellowCategory::NearIdentical => labels.badge_near_identical,
         YellowCategory::Variant => labels.badge_variant,
-        YellowCategory::Edited => labels.badge_edited,
         YellowCategory::Similar => labels.badge_similar,
     };
     let oldest_tag = if lang == Lang::PtBr {
@@ -2660,7 +2657,7 @@ mod tests {
         // Legacy sessions classify `#3` (`0.0050/0.0048`) as NearIdentical and `#1,#2` (`0.2923/0.0334`)
         // as Variant, clustering `193 v1`, `193 v2`, `193 v4` into one 3-member Yellow group!
         assert_eq!(ws.yellow_groups.len(), 2);
-        assert_eq!(ws.yellow_category_counts(), [1, 1, 0, 0]);
+        assert_eq!(ws.yellow_category_counts(), [1, 1, 0]);
         assert_eq!(ws.yellow_groups[0].category, YellowCategory::NearIdentical);
         assert_eq!(ws.yellow_groups[1].category, YellowCategory::Variant);
         assert_eq!(ws.yellow_groups[1].members.len(), 3);
@@ -2748,6 +2745,21 @@ mod tests {
             reviewed: false,
         };
         assert_eq!(fp_block.category(), YellowCategory::Similar);
+
+        // Cropped/zoomed artwork variant with high SSCD (0.87) promotes from `similar` -> `Variant`,
+        // while same character in a different pose (0.52) stays `Similar`.
+        let high_sscd_crop = StoredYellowAlert {
+            sscd_cosine: Some(0.874),
+            class: "similar".into(),
+            ..fp_block.clone()
+        };
+        assert_eq!(high_sscd_crop.category(), YellowCategory::Variant);
+        let diff_pose = StoredYellowAlert {
+            sscd_cosine: Some(0.519),
+            class: "similar".into(),
+            ..fp_block
+        };
+        assert_eq!(diff_pose.category(), YellowCategory::Similar);
 
         let uniform_reenc = StoredYellowAlert {
             id: 22,

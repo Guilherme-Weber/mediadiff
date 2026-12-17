@@ -166,7 +166,6 @@ pub const YELLOW_DECISION_TAG: u64 = 1_u64 << 62;
 pub enum YellowCategory {
     NearIdentical,
     Variant,
-    Edited,
     Similar,
 }
 
@@ -176,7 +175,6 @@ impl YellowCategory {
         match self {
             Self::NearIdentical => "near_identical",
             Self::Variant => "variant",
-            Self::Edited => "edited",
             Self::Similar => "similar",
         }
     }
@@ -213,27 +211,35 @@ pub struct StoredYellowAlert {
 }
 
 impl StoredYellowAlert {
-    /// Classifies this alert into one of the four Yellow review categories:
+    /// Classifies this alert into one of the three Yellow review categories:
     /// - `NearIdentical`: same frame with uniform compression / resolution / subtle contrast only.
-    /// - `Variant`: same frame with visual content differences (outfit, background, color grade,
-    ///   watermark, signature, text, glasses/mouth, or blocking attribute copy).
-    /// - `Edited` (UI label: *Crop / Rotate*): confirmed crop or confirmed rotation/mirror.
-    /// - `Similar`: different framing/pose/scale/burst or looser visual similarity.
+    /// - `Variant`: same artwork in another version (outfit, background, color grade, watermark,
+    ///   signature, text, glasses/mouth, rotation/mirror, crop/zoom, or `sscd >= 0.78`).
+    /// - `Similar`: different pose/scene, burst, or looser visual similarity (`sscd < 0.78`).
     ///
-    /// Re-evaluates persisted `near_identical` / `edited` / legacy records so previously saved
-    /// SQLite sessions benefit immediately without re-scanning.
+    /// Re-evaluates persisted records so previously saved SQLite sessions benefit immediately
+    /// without re-scanning.
     #[must_use]
     pub fn category(&self) -> YellowCategory {
+        let high_sscd = self
+            .sscd_cosine
+            .is_some_and(|c| c >= crate::verify::DEFAULT_VARIANT_SSCD_MIN);
         match self.class.as_str() {
             "variant" => YellowCategory::Variant,
-            "similar" => YellowCategory::Similar,
+            "similar" => {
+                if high_sscd {
+                    YellowCategory::Variant
+                } else {
+                    YellowCategory::Similar
+                }
+            }
             cls => {
                 if self.crop_ncc.is_some() {
-                    return YellowCategory::Edited;
+                    return YellowCategory::Variant;
                 }
                 if self.orient != 0 {
-                    return if self.cell_err.is_some_and(|ce| ce <= 0.08) {
-                        YellowCategory::Edited
+                    return if self.cell_err.is_some_and(|ce| ce <= 0.08) || high_sscd {
+                        YellowCategory::Variant
                     } else {
                         YellowCategory::Similar
                     };
@@ -274,7 +280,8 @@ impl StoredYellowAlert {
                         }
                     }
                 }
-                if self.reasons.iter().any(|r| r == "same_pixels")
+                if high_sscd
+                    || self.reasons.iter().any(|r| r == "same_pixels")
                     || self
                         .cell_err
                         .is_some_and(|_| self.frame_mean.is_some_and(|mn| mn <= 0.15))
