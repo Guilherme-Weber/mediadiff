@@ -224,9 +224,15 @@ impl ParsedHeader {
 }
 
 /// Lightweight per-copy metadata displayed in the comparer to aid tie-breaking between duplicate
-/// copies (EXIF capture date plus EXIF / ICC / XMP presence indicators).
+/// copies (format, oriented pixel dimensions, EXIF capture date, plus EXIF / ICC / XMP presence).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CopyMetadata {
+    /// Short format label (e.g. `"png"`, `"jpeg"`).
+    pub format_label: Option<&'static str>,
+    /// Oriented image width in pixels (`0` if unknown).
+    pub width: u32,
+    /// Oriented image height in pixels (`0` if unknown).
+    pub height: u32,
     /// EXIF `DateTimeOriginal` (`0x9003`, fallback `DateTime` `0x0132`) formatted as `"YYYY-MM-DD"`.
     pub exif_date: Option<String>,
     pub has_exif: bool,
@@ -264,7 +270,11 @@ pub fn inspect_file_metadata(path: &Path) -> Option<CopyMetadata> {
     }
     let kind = format::sniff(&buf[..buf.len().min(format::SNIFF_LEN)], path);
     let h = parse(kind, &buf);
+    let (width, height) = h.oriented_dims();
     Some(CopyMetadata {
+        format_label: kind.is_image().then_some(kind.label()),
+        width,
+        height,
         exif_date: h.exif_date_original.clone(),
         has_exif: h.has_exif,
         has_icc: h.has_icc(),
