@@ -19,7 +19,7 @@ matrixmultiply = { version = "0.3.11", features = ["threading"], optional = true
 mozjpeg = { version = "0.10.13", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"], optional = true }
 redb = { version = "5.0.1", optional = true }
-rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 usearch = { version = "2.26.6", optional = true }
 zune-jpeg = { version = "0.5.15", optional = true }
 
