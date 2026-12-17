@@ -1181,10 +1181,18 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
 
     if sim_yellow {
         let same_frame = f64::from(ar_log) <= FRAME_AR_LOG_TOL && orient == 0;
+        // `Frames` (animated vs still), `BitDepth` (16-bit vs 8-bit), and `Hdr` never classify as
+        // `NearIdentical` so lossy/static copies never look interchangeable with masters.
+        // `ColorProfile` (e.g. Display P3 ICC vs sRGB) and visually-opaque `Alpha` (verified over
+        // BOTH black and white backgrounds in `compare_frame`) may classify as Yellow
+        // `NearIdentical` (still strictly blocked from `Green` above).
+        let has_hard_block = blocking
+            .iter()
+            .any(|b| !matches!(b, GreenBlock::ColorProfile | GreenBlock::Alpha));
         // Micro/localized artwork spike (glasses, mouth, watermark, signature, text, patch):
         // explicitly blocked from `NearIdentical` so tiny visual differences always land in `Variant`.
         let has_local_spike = same_frame
-            && blocking.is_empty()
+            && !has_hard_block
             && !tiny
             && frame_metrics.is_some_and(|m| {
                 let rat = m.cell_err / m.mean.max(1e-4);
@@ -1198,11 +1206,11 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
                     && gb_r <= 0.25;
                 micro_spike || micro_cell
             });
-        // Near-identical: same frame, no blocking attrs, no local spikes (`max < 0.20`,
+        // Near-identical: same frame, no hard blocking attrs, no local spikes (`max < 0.20`,
         // `p99 <= 0.15`), uniform compression / resolution downscale / subtle global contrast.
         let is_near_identical = !has_local_spike
             && same_frame
-            && blocking.is_empty()
+            && !has_hard_block
             && !tiny
             && frame_metrics.is_some_and(|m| {
                 let rat = m.cell_err / m.mean.max(1e-4);
@@ -1847,5 +1855,30 @@ mod tests {
         );
         assert_eq!(v_micro.certainty, Certainty::Yellow);
         assert_eq!(v_micro.class, PairClass::Variant);
+
+        // 6. Display-P3 vs sRGB (`GreenBlock::ColorProfile`) with matching pixels/subtle
+        // compression stays strictly `Certainty::Yellow` (never Green!) and classifies as
+        // `NearIdentical` instead of falling into `Similar`.
+        let mut f_p3 = features_from(&tn[0], GreenAttrs::default());
+        f_p3.attrs.color_profile = crate::header::ColorProfile::NonSrgb([1; 8]);
+        let v_prof = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [7; 32],
+                rep_a: Arc::from(Path::new(r"F:\srgb.jpg")),
+                rep_b: Arc::from(Path::new(r"F:\p3.png")),
+                feat_a: &fa,
+                feat_b: &f_p3,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tn),
+                sscd_cosine: Some(0.996),
+                sscd_csls: Some(0.95),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_prof.certainty, Certainty::Yellow);
+        assert_eq!(v_prof.class, PairClass::NearIdentical);
+        assert_eq!(v_prof.blocking_attrs, [GreenBlock::ColorProfile]);
     }
 }

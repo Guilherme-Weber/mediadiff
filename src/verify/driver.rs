@@ -116,18 +116,14 @@ pub fn verify_candidates<F: FsView + Opener>(
             CropMode::Always => !tiny,
             CropMode::Auto => {
                 !tiny
-                    && (!same_frame || blocking.is_empty())
-                    && (cand.sscd_cosine.is_some_and(|c| c >= 0.45)
-                        || phash_best8 <= opts.yellow_phash8_max)
+                    && (cand.sscd_cosine.is_some_and(|c| c >= 0.55)
+                        || (cand.sscd_cosine.is_none() && phash_best8 <= opts.yellow_phash8_max))
             }
         };
-        // Fast path: when blocking attributes forbid green and neither same-frame comparison nor
-        // crop registration applies, classify immediately without decoding thumbnails.
-        let needs_thumb = if !blocking.is_empty() && !wants_crop {
-            false
-        } else {
-            same_frame || wants_crop
-        };
+        // Decode thumbnails whenever same-frame Oklab comparison or crop registration applies,
+        // even when `blocking` attributes forbid Green (e.g. Display P3 ICC vs sRGB), so Yellow
+        // pairs still receive accurate `NearIdentical` vs `Variant` vs `Similar` classification.
+        let needs_thumb = same_frame || wants_crop;
 
         if needs_thumb {
             thumb_indices.push(ci);
