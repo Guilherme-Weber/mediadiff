@@ -321,6 +321,106 @@ pub fn plan_actions(
     })
 }
 
+/// One physical file copy inside a manually reviewed Yellow group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YellowActionCopy {
+    pub content_hash: [u8; 32],
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// One manually reviewed Yellow group (`>= 2` distinct files) eligible for explicit user-marked
+/// Recycle Bin or Move actions (strictly separate from [`plan_actions`] bulk Green batches).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YellowActionGroup {
+    pub id: u64,
+    pub copies: Vec<YellowActionCopy>,
+}
+
+/// Builds and validates an [`ActionPlan`] for files explicitly marked `Discard` during manual
+/// Yellow review. Enforces the exact same invariants as [`plan_actions`]:
+/// - `dest_root` must not contain `..` or lie inside any scanned root.
+/// - At least one physical copy survives in every touched Yellow group (`NoSurvivor` otherwise).
+/// - All downstream safety checks (TOCTOU BLAKE3 + physical-ID survivor check, Recycle Bin quota,
+///   `FOFX_RECYCLEONDELETE`, durable JSON manifest, and Undo) apply identically.
+///
+/// # Errors
+/// Returns [`ActionError::NoSurvivor`], [`ActionError::DestInsideRoot`], or [`ActionError::Io`] on
+/// invariant violations.
+pub fn plan_reviewed_yellow_actions(
+    yellow_groups: &[YellowActionGroup],
+    discard_path_keys: &HashSet<String>,
+    roots: &[PathBuf],
+    action: ActionKind,
+) -> Result<ActionPlan, ActionError> {
+    if let ActionKind::MoveTo { dest_root } = &action {
+        if has_parent_dir(dest_root) {
+            return Err(ActionError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "move destination must not contain '..': {}",
+                    dest_root.display()
+                ),
+            )));
+        }
+        let norm_dest = std::path::absolute(dest_root).unwrap_or_else(|_| dest_root.clone());
+        for r in roots {
+            let norm_root = std::path::absolute(r).unwrap_or_else(|_| r.clone());
+            if is_within(dest_root, r) || is_within(&norm_dest, &norm_root) {
+                return Err(ActionError::DestInsideRoot {
+                    dest: dest_root.clone(),
+                    root: r.clone(),
+                });
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut seen_discard_paths: HashSet<String> = HashSet::new();
+
+    for g in yellow_groups {
+        let mut discarded: Vec<&YellowActionCopy> = Vec::new();
+        let mut survivors: Vec<([u8; 32], Vec<PathBuf>)> = Vec::new();
+        for c in &g.copies {
+            let pk = path_key(&c.path);
+            if discard_path_keys.contains(&pk) {
+                discarded.push(c);
+            } else {
+                survivors.push((c.content_hash, vec![c.path.clone()]));
+            }
+        }
+        if discarded.is_empty() {
+            continue;
+        }
+        if survivors.is_empty() {
+            return Err(ActionError::NoSurvivor { group_id: g.id });
+        }
+        for c in discarded {
+            let pk = path_key(&c.path);
+            if !seen_discard_paths.insert(pk) {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(c.size);
+            items.push(PlannedItem {
+                group_id: g.id,
+                content_hash: c.content_hash,
+                paths: vec![c.path.clone()],
+                size: c.size,
+                file_key: None,
+                survivors: survivors.clone(),
+            });
+        }
+    }
+
+    Ok(ActionPlan {
+        action,
+        roots: roots.to_vec(),
+        items,
+        total_bytes,
+    })
+}
+
 /// Computes the collision-free relative destination path under `dest_root`, preserving the
 /// subtree relative to the matching scanned root.
 #[must_use]
@@ -1641,6 +1741,75 @@ pub mod tests {
         );
         assert_eq!(dst, PathBuf::from(r"D:\moved\sub\img.png"));
         assert_eq!(volume_prefix(Path::new(r"\\?\D:\photos\a.jpg")), "d:");
+    }
+
+    #[test]
+    fn plan_reviewed_yellow_actions_enforces_survivor_and_dest_guards() {
+        let ha = *blake3::hash(b"yellow-a").as_bytes();
+        let hb = *blake3::hash(b"yellow-b").as_bytes();
+        let yg = YellowActionGroup {
+            id: 100,
+            copies: vec![
+                YellowActionCopy {
+                    content_hash: ha,
+                    path: PathBuf::from(r"F:\lib\v1.png"),
+                    size: 8,
+                },
+                YellowActionCopy {
+                    content_hash: hb,
+                    path: PathBuf::from(r"F:\lib\v2.png"),
+                    size: 8,
+                },
+            ],
+        };
+        let roots = vec![PathBuf::from(r"F:\lib")];
+
+        // Refuses discarding every image in the Yellow group.
+        let all_disc: HashSet<String> = [
+            path_key(Path::new(r"F:\lib\v1.png")),
+            path_key(Path::new(r"F:\lib\v2.png")),
+        ]
+        .into();
+        let err = plan_reviewed_yellow_actions(
+            std::slice::from_ref(&yg),
+            &all_disc,
+            &roots,
+            ActionKind::RecycleBin,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ActionError::NoSurvivor { group_id: 100 }));
+
+        // Refuses MoveTo inside scanned root.
+        let one_disc: HashSet<String> = [path_key(Path::new(r"F:\lib\v2.png"))].into();
+        let err = plan_reviewed_yellow_actions(
+            std::slice::from_ref(&yg),
+            &one_disc,
+            &roots,
+            ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"F:\lib\quarantine"),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ActionError::DestInsideRoot { .. }));
+
+        // Valid plan records v1.png as survivor and moves/recycles v2.png safely.
+        let plan = plan_reviewed_yellow_actions(
+            std::slice::from_ref(&yg),
+            &one_disc,
+            &roots,
+            ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"D:\quarantine"),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].paths, vec![PathBuf::from(r"F:\lib\v2.png")]);
+        assert_eq!(plan.items[0].survivors.len(), 1);
+        assert_eq!(plan.items[0].survivors[0].0, ha);
+        assert_eq!(
+            plan.items[0].survivors[0].1,
+            vec![PathBuf::from(r"F:\lib\v1.png")]
+        );
     }
 
     proptest! {

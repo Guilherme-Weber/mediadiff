@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress as UiProgress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
@@ -159,11 +159,31 @@ pub fn render_comparer_pane(
                             })),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(view.left_caption.clone()),
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_xs()
+                                    .bg(bg_card)
+                                    .border_1()
+                                    .border_color(accent)
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(accent)
+                                    .child("A"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .truncate()
+                                    .child(view.left_caption.clone()),
+                            ),
                     ),
             )
             .child(div().w(px(1.0)).h_full().bg(border))
@@ -187,11 +207,31 @@ pub fn render_comparer_pane(
                             })),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(view.right_caption.clone()),
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_xs()
+                                    .bg(bg_card)
+                                    .border_1()
+                                    .border_color(warn)
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(warn)
+                                    .child("B"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .truncate()
+                                    .child(view.right_caption.clone()),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -271,13 +311,6 @@ pub fn render_comparer_pane(
                             .object_fit(ObjectFit::Contain)
                     })),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(warn)
-                    .truncate()
-                    .child(view.compare_reason.clone()),
-            )
             .into_any_element(),
     };
 
@@ -305,61 +338,147 @@ pub fn render_comparer_pane(
                 .child(view.compare_reason.clone()),
         );
 
-    if view.active_tab == NavTab::Green
-        && let Some(gi) = view.ws.selected_green
-        && view.ws.green_groups.get(gi).is_some()
-    {
-        let member_count = view.active_flat_copies.len();
+    let member_count = match view.active_tab {
+        NavTab::Green if view.ws.selected_green.is_some() => view.active_flat_copies.len(),
+        NavTab::Yellow if view.ws.active_yellow_group().is_some() => view.active_yellow_flat.len(),
+        _ => 0,
+    };
+
+    if member_count > 0 {
         let member_list = div()
             .relative()
             .size_full()
             .child(
                 uniform_list(
-                    "gpui-green-members",
+                    "gpui-active-members",
                     member_count,
                     cx.processor(move |this, range: Range<usize>, _window, cx| {
-                        let Some(gi) = this.ws.selected_green else {
+                        let is_green_tab = this.active_tab == NavTab::Green;
+                        let Some(gid) = (if is_green_tab {
+                            this.ws
+                                .selected_green
+                                .and_then(|gi| this.ws.green_groups.get(gi))
+                                .map(|g| g.id)
+                        } else {
+                            this.ws.active_yellow_group().map(|g| g.id)
+                        }) else {
                             return Vec::new();
                         };
-                        let Some(g) = this.ws.green_groups.get(gi) else {
-                            return Vec::new();
+                        let slots = if is_green_tab {
+                            &this.active_flat_copies
+                        } else {
+                            &this.active_yellow_flat
+                        };
+                        let active_sel = if is_green_tab {
+                            this.ws.selected_member
+                        } else {
+                            this.ws.selected_yellow_member
                         };
                         let l = i18n::labels(this.ws.lang);
                         let theme = cx.theme();
                         let active_bg = theme.list_active;
                         let transparent = theme.transparent;
                         let accent = theme.primary;
+                        let warn_c = theme.warning;
+                        let success = theme.success;
+                        let danger = theme.danger;
+                        let card_bg = theme.group_box;
+                        let border_c = theme.border;
                         let fg = theme.foreground;
                         let muted = theme.muted_foreground;
-                        let gid = g.id;
 
                         let mut rows = Vec::with_capacity(range.len());
                         for midx in range {
-                            let Some(slot) = this.active_flat_copies.get(midx) else {
+                            let Some(slot) = slots.get(midx) else {
                                 continue;
                             };
                             let pk = path_key(&slot.path);
                             let disposed = this.ws.disposed_keys.contains(&pk);
-                            let dec = this
-                                .ws
-                                .decisions
-                                .get(&(gid, pk.clone()))
-                                .copied()
-                                .unwrap_or(Decision::Undecided);
-                            let is_sel = midx == this.ws.selected_member;
-                            let row_id = SharedString::from(format!("member-row-{gid}-{pk}"));
-                            let keep_id = SharedString::from(format!("member-keep-{gid}-{pk}"));
-                            let disc_id = SharedString::from(format!("member-disc-{gid}-{pk}"));
+                            let dec = if is_green_tab {
+                                this.ws.decisions.get(&(gid, pk.clone())).copied()
+                            } else {
+                                this.ws.yellow_decisions.get(&(gid, pk.clone())).copied()
+                            }
+                            .unwrap_or(Decision::Undecided);
+                            let is_sel = midx == active_sel;
+                            let is_left = midx == 0;
+                            let prefix = if is_green_tab { "g" } else { "y" };
+                            let row_id =
+                                SharedString::from(format!("member-row-{prefix}-{gid}-{pk}"));
+                            let keep_id =
+                                SharedString::from(format!("member-keep-{prefix}-{gid}-{pk}"));
+                            let disc_id =
+                                SharedString::from(format!("member-disc-{prefix}-{gid}-{pk}"));
+
+                            let stripe_color = if disposed {
+                                muted
+                            } else {
+                                match dec {
+                                    Decision::Keep => success,
+                                    Decision::Discard => danger,
+                                    Decision::Undecided => transparent,
+                                }
+                            };
+                            let status_pill: Option<(&'static str, _)> = if disposed {
+                                Some((l.pill_disposed, muted))
+                            } else {
+                                match dec {
+                                    Decision::Keep => Some((l.pill_keep, success)),
+                                    Decision::Discard => Some((l.pill_discard, danger)),
+                                    Decision::Undecided => None,
+                                }
+                            };
+                            let slot_tag: Option<(&'static str, _)> = match (is_left, is_sel) {
+                                (true, true) => Some(("A/B", accent)),
+                                (true, false) => Some(("A", accent)),
+                                (false, true) => Some(("B", warn_c)),
+                                (false, false) => None,
+                            };
+                            let next_keep = if dec == Decision::Keep {
+                                Decision::Undecided
+                            } else {
+                                Decision::Keep
+                            };
+                            let next_disc = if dec == Decision::Discard {
+                                Decision::Undecided
+                            } else {
+                                Decision::Discard
+                            };
+
+                            let mut keep_btn = Button::new(keep_id)
+                                .xsmall()
+                                .label(l.btn_keep)
+                                .disabled(disposed)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_member_decision(midx, next_keep, cx);
+                                }));
+                            if !disposed && dec == Decision::Keep {
+                                keep_btn = keep_btn.success();
+                            }
+
+                            let mut disc_btn = Button::new(disc_id)
+                                .xsmall()
+                                .label(l.btn_discard)
+                                .disabled(disposed)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_member_decision(midx, next_disc, cx);
+                                }));
+                            if !disposed && dec == Decision::Discard {
+                                disc_btn = disc_btn.danger();
+                            }
+
                             rows.push(
                                 h_flex()
                                     .id(row_id)
-                                    .h(px(34.0))
+                                    .h(px(40.0))
                                     .justify_between()
                                     .items_center()
                                     .px_2()
                                     .gap_2()
                                     .rounded_sm()
                                     .bg(if is_sel { active_bg } else { transparent })
+                                    .border_1()
+                                    .border_color(if is_sel { border_c } else { transparent })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_member_compare(midx, cx);
                                     }))
@@ -367,7 +486,28 @@ pub fn render_comparer_pane(
                                         h_flex()
                                             .flex_1()
                                             .min_w_0()
+                                            .items_center()
                                             .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(3.0))
+                                                    .h(px(24.0))
+                                                    .rounded_xs()
+                                                    .bg(stripe_color),
+                                            )
+                                            .children(slot_tag.map(|(tag, col)| {
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_xs()
+                                                    .bg(card_bg)
+                                                    .border_1()
+                                                    .border_color(col)
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(col)
+                                                    .child(tag)
+                                            }))
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -385,7 +525,13 @@ pub fn render_comparer_pane(
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_xs()
-                                                    .text_color(if disposed { muted } else { fg })
+                                                    .text_color(
+                                                        if disposed || dec == Decision::Discard {
+                                                            muted
+                                                        } else {
+                                                            fg
+                                                        },
+                                                    )
                                                     .truncate()
                                                     .child(slot.path.display().to_string()),
                                             )
@@ -398,39 +544,23 @@ pub fn render_comparer_pane(
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Button::new(keep_id)
-                                                    .xsmall()
-                                                    .label(l.btn_keep)
-                                                    .selected(!disposed && dec == Decision::Keep)
-                                                    .disabled(disposed)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.set_member_decision(
-                                                                midx,
-                                                                Decision::Keep,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(disc_id)
-                                                    .xsmall()
-                                                    .label(l.btn_discard)
-                                                    .selected(!disposed && dec == Decision::Discard)
-                                                    .disabled(disposed)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.set_member_decision(
-                                                                midx,
-                                                                Decision::Discard,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
+                                            .items_center()
+                                            .gap_1p5()
+                                            .children(status_pill.map(|(pill_txt, col)| {
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_xs()
+                                                    .bg(card_bg)
+                                                    .border_1()
+                                                    .border_color(col)
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(col)
+                                                    .child(pill_txt)
+                                            }))
+                                            .child(keep_btn)
+                                            .child(disc_btn),
                                     ),
                             );
                         }
@@ -444,7 +574,7 @@ pub fn render_comparer_pane(
 
         pane = pane.child(
             div()
-                .h(px(164.0))
+                .h(px(176.0))
                 .p_1()
                 .rounded_sm()
                 .bg(bg_well)

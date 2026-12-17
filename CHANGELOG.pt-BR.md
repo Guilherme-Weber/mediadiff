@@ -19,7 +19,9 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ### Adicionado
 
+- **Agrupamento multi-imagem nos Amarelos, subclasses `Quase idêntica` e `Variante local` e paridade completa de revisão manual.** Adicionados `PairClass::NearIdentical` (diferenças sutis de compressão/contraste logo fora do teto `0,02%` de falso verde) e `PairClass::Variant` (edições localizadas como tarjas, texto ou pequenos detalhes sobre o mesmo quadro) com inferência retrocompatível em sessões SQLite já salvas, filtros por categoria nos Amarelos (`Todos`, `Quase idêntica`, `Variante local`, `Editada`, `Parecida`), grupos multi-imagem em estrela (`YellowGroup`) e ações explícitas de Manter/Descartar + Lixeira/Mover totalmente isoladas das regras em lote dos Verdes (`Auto: manter melhor` e `Pasta A x Pasta B`).
 - **Metadados de apoio à decisão no comparador (1ª leva).** Adicionadas extração limitada da data de captura EXIF `DateTimeOriginal` (`0x9003`, fallback `0x0132`) e marcações de presença `EXIF` / `ICC` / `XMP` em `src/header.rs` (carregadas em segundo plano no `ReviewWorkspace`), além do aviso `diff só na resolução nativa` quando uma cópia `Reencoded` tem `cell_err == 0,0000` em 512 px mas difere nos pixels nativos.
+- **Tema Windows 11 Dark Fluent e indicadores visuais claros de Manter/Descartar e `[A]`/`[B]`.** Aplicada a paleta `#202020` / `#2B2B2B` / `#1C1C1C` / `#60CDFF` / `#6CCB5F` / `#FCE100` / `#FF99A4` em `src/gpui_ui/theme.rs`, removido o botão redundante de idioma na barra superior (mantido em Opções), corrigidos o corte vertical da 3ª linha na lista e a legenda duplicada no Mapa de diferenças, e adicionados marcadores `[A]`/`[B]`, barras laterais coloridas, pílulas e botões preenchidos de Manter/Descartar.
 
 ## [0.1.1] - 2026-12-15
 

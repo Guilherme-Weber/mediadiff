@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::actions::{
     self, ActionBackend, ActionKind, ActionPlan, BatchManifest, EntryStatus, ExecutionOutcome,
-    UndoOutcome,
+    UndoOutcome, YellowActionCopy, YellowActionGroup,
 };
 use crate::cache::Cache;
 use crate::comparer::{CompareMode, ImageLru, ZoomState};
@@ -24,9 +24,10 @@ use crate::i18n::{self, Lang};
 use crate::knn::{KnnEpPreference, KnnOptions};
 use crate::paths::path_key;
 use crate::read::ReadOptions;
+use crate::report::parse_hex;
 use crate::session::{
     self, AutoSelectRule, Decision, FolderPairSummary, FolderRulePreview, ReviewSession,
-    SessionBatch, StoredGreenGroup, StoredYellowAlert,
+    SessionBatch, StoredGreenGroup, StoredYellowAlert, YELLOW_DECISION_TAG, YellowCategory,
 };
 use crate::verify::{self, CropMatch, CropMode, VerifyOptions};
 
@@ -115,6 +116,35 @@ pub struct CacheStats {
     pub feature_rows: u64,
 }
 
+/// One image member inside a multi-image [`YellowGroup`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct YellowGroupMember {
+    pub content_hash_hex: String,
+    pub path: PathBuf,
+    /// Underlying `StoredYellowAlert::id` linking this member to the anchor (`None` for anchor).
+    pub alert_id: Option<u64>,
+    pub category: YellowCategory,
+    pub orient: u8,
+    pub reasons: Vec<String>,
+    pub sscd_cosine: Option<f32>,
+    pub cell_err: Option<f32>,
+    pub cell_bias: Option<f32>,
+}
+
+/// Non-chaining star group of related Yellow alerts sharing a common anchor image.
+///
+/// Gives the Yellow tab the same multi-image review ergonomics as Green without ever letting
+/// Yellow images enter Green bulk rules (`Auto: keep best` or `Folder A x Folder B`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct YellowGroup {
+    pub id: u64,
+    pub category: YellowCategory,
+    pub alert_ids: Vec<u64>,
+    /// `members[0]` is the star anchor `[A]`; `members[1..]` are directly related images `[B]`.
+    pub members: Vec<YellowGroupMember>,
+    pub reviewed: bool,
+}
+
 /// Active comparison pair metadata for either the Green Groups or Yellow Alerts tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivePairInfo {
@@ -138,7 +168,14 @@ pub struct ReviewWorkspace {
     pub stored_greens: Vec<StoredGreenGroup>,
     pub green_groups: Vec<GreenGroup>,
     pub yellow_alerts: Vec<StoredYellowAlert>,
+    pub yellow_groups: Vec<YellowGroup>,
+    pub yellow_filter: Option<YellowCategory>,
+    pub filtered_yellow_indices: Vec<usize>,
+    /// Green group Keep/Discard decisions keyed by `(green_group_id, path_key)`.
     pub decisions: HashMap<(u64, String), Decision>,
+    /// Yellow group manual Keep/Discard decisions keyed by `(yellow_group_id, path_key)`.
+    /// Kept strictly separate from `decisions` so Yellow items never enter Green bulk actions.
+    pub yellow_decisions: HashMap<(u64, String), Decision>,
     /// `path_key`s already moved or recycled in non-undone batches so survivor guards never count
     /// already-disposed files as surviving copies, and Undo cleanly re-enables them.
     pub disposed_keys: HashSet<String>,
@@ -146,8 +183,10 @@ pub struct ReviewWorkspace {
     pub batches: Vec<SessionBatch>,
 
     pub selected_green: Option<usize>,
+    /// Index into `filtered_yellow_indices` for the currently active Yellow group.
     pub selected_yellow: Option<usize>,
     pub selected_member: usize,
+    pub selected_yellow_member: usize,
     pub selected_folder_pair: Option<usize>,
     pub folder_keep_a: bool,
     pub folder_preview: Option<FolderRulePreview>,
@@ -158,6 +197,7 @@ pub struct ReviewWorkspace {
     pub active_crop: Option<CropMatch>,
     pub lru: ImageLru,
     pub mtime_cache: HashMap<String, Option<u64>>,
+    pub file_size_cache: HashMap<String, Option<u64>>,
     pub metadata_cache: HashMap<String, Option<CopyMetadata>>,
     pub diff_cache: Option<((String, String, u8), Arc<RgbaImage>)>,
 
@@ -179,13 +219,18 @@ impl ReviewWorkspace {
             stored_greens: Vec::new(),
             green_groups: Vec::new(),
             yellow_alerts: Vec::new(),
+            yellow_groups: Vec::new(),
+            yellow_filter: None,
+            filtered_yellow_indices: Vec::new(),
             decisions: HashMap::new(),
+            yellow_decisions: HashMap::new(),
             disposed_keys: HashSet::new(),
             folder_pairs: Vec::new(),
             batches: Vec::new(),
             selected_green: None,
             selected_yellow: None,
             selected_member: 1,
+            selected_yellow_member: 1,
             selected_folder_pair: None,
             folder_keep_a: true,
             folder_preview: None,
@@ -195,6 +240,7 @@ impl ReviewWorkspace {
             active_crop: None,
             lru: ImageLru::default(),
             mtime_cache: HashMap::new(),
+            file_size_cache: HashMap::new(),
             metadata_cache: HashMap::new(),
             diff_cache: None,
             scan_cancel: None,
@@ -234,6 +280,7 @@ impl ReviewWorkspace {
     pub fn reset_memory_caches(&mut self) {
         self.lru = ImageLru::default();
         self.mtime_cache.clear();
+        self.file_size_cache.clear();
         self.metadata_cache.clear();
         self.diff_cache = None;
     }
@@ -325,20 +372,114 @@ impl ReviewWorkspace {
         self.stored_greens = data.stored_greens;
         self.green_groups = data.green_groups;
         self.yellow_alerts = data.yellow_alerts;
-        self.decisions = data.decisions;
+        self.yellow_groups = build_yellow_groups(&self.yellow_alerts);
+        self.yellow_filter = None;
+        self.decisions.clear();
+        self.yellow_decisions.clear();
+        for ((gid, pk), dec) in data.decisions {
+            if gid >= YELLOW_DECISION_TAG {
+                self.yellow_decisions
+                    .insert((gid & !YELLOW_DECISION_TAG, pk), dec);
+            } else {
+                self.decisions.insert((gid, pk), dec);
+            }
+        }
         self.disposed_keys = data.disposed_keys;
         self.folder_pairs = data.folder_pairs;
         self.batches = data.batches;
         self.selected_green = (!self.green_groups.is_empty()).then_some(0);
-        self.selected_yellow = (!self.yellow_alerts.is_empty()).then_some(0);
+        self.rebuild_filtered_yellow_indices();
         self.selected_member = 1;
+        self.selected_yellow_member = 1;
         self.selected_folder_pair = (!self.folder_pairs.is_empty()).then_some(0);
         self.folder_preview = None;
         self.folder_downgrade_confirmed = false;
         self.active_crop = None;
+        self.file_size_cache.clear();
         self.metadata_cache.clear();
         self.diff_cache = None;
         self.zoom.reset();
+    }
+
+    pub fn rebuild_filtered_yellow_indices(&mut self) {
+        self.filtered_yellow_indices = self
+            .yellow_groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| self.yellow_filter.is_none_or(|f| g.category == f))
+            .map(|(i, _)| i)
+            .collect();
+        self.selected_yellow = (!self.filtered_yellow_indices.is_empty()).then_some(0);
+        self.selected_yellow_member = 1;
+        if let Some(yg) = self.active_yellow_group() {
+            let max_idx = yg.members.len().saturating_sub(1);
+            self.selected_yellow_member = 1usize.min(max_idx);
+        }
+    }
+
+    pub fn set_yellow_filter(&mut self, filter: Option<YellowCategory>) {
+        self.yellow_filter = filter;
+        self.active_crop = None;
+        self.zoom.reset();
+        self.rebuild_filtered_yellow_indices();
+    }
+
+    /// Returns `[NearIdentical, Variant, Edited, Similar]` counts across `yellow_groups`.
+    #[must_use]
+    pub fn yellow_category_counts(&self) -> [usize; 4] {
+        let mut counts = [0usize; 4];
+        for g in &self.yellow_groups {
+            match g.category {
+                YellowCategory::NearIdentical => counts[0] += 1,
+                YellowCategory::Variant => counts[1] += 1,
+                YellowCategory::Edited => counts[2] += 1,
+                YellowCategory::Similar => counts[3] += 1,
+            }
+        }
+        counts
+    }
+
+    /// Returns the currently selected [`YellowGroup`] (resolving through `filtered_yellow_indices`).
+    #[must_use]
+    pub fn active_yellow_group(&self) -> Option<&YellowGroup> {
+        let fi = self.selected_yellow?;
+        let gi = *self.filtered_yellow_indices.get(fi)?;
+        self.yellow_groups.get(gi)
+    }
+
+    /// Returns live `path_key`s marked `Discard` inside Yellow groups only.
+    #[must_use]
+    pub fn yellow_discard_keys(&self) -> HashSet<String> {
+        self.yellow_decisions
+            .iter()
+            .filter(|&((_, pk), &d)| d == Decision::Discard && !self.disposed_keys.contains(pk))
+            .map(|((_, pk), _)| pk.clone())
+            .collect()
+    }
+
+    /// Returns `(discard_file_count, discard_bytes)` across currently live Yellow review copies.
+    #[must_use]
+    pub fn pending_yellow_discard_counts(&self) -> (u64, u64) {
+        let discards = self.yellow_discard_keys();
+        let mut seen = HashSet::new();
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        for g in &self.yellow_groups {
+            for m in &g.members {
+                let pk = path_key(&m.path);
+                if discards.contains(&pk) && seen.insert(pk.clone()) {
+                    files += 1;
+                    let sz = self
+                        .file_size_cache
+                        .get(&pk)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(0);
+                    bytes = bytes.saturating_add(sz);
+                }
+            }
+        }
+        (files, bytes)
     }
 
     #[must_use]
@@ -430,10 +571,15 @@ impl ReviewWorkspace {
     }
 
     pub fn select_yellow(&mut self, idx: usize) -> bool {
-        if idx >= self.yellow_alerts.len() {
+        let Some(&gi) = self.filtered_yellow_indices.get(idx) else {
             return false;
-        }
+        };
+        let Some(g) = self.yellow_groups.get(gi) else {
+            return false;
+        };
         self.selected_yellow = Some(idx);
+        let max_idx = g.members.len().saturating_sub(1);
+        self.selected_yellow_member = 1usize.min(max_idx);
         self.active_crop = None;
         self.zoom.reset();
         true
@@ -451,7 +597,7 @@ impl ReviewWorkspace {
     }
 
     pub fn step_yellow(&mut self, delta: isize) -> Option<usize> {
-        let len = self.yellow_alerts.len();
+        let len = self.filtered_yellow_indices.len();
         if len == 0 {
             return None;
         }
@@ -543,20 +689,97 @@ impl ReviewWorkspace {
         Ok(false)
     }
 
+    /// Sets `Keep` / `Discard` / `Undecided` on member `member_idx` of the active Yellow group.
+    ///
+    /// Enforces both the disposed-file guard and the *"at least 1 live physical copy survives"*
+    /// invariant, and persists under `gid | YELLOW_DECISION_TAG` so Yellow selections never mix
+    /// with Green bulk actions.
+    ///
+    /// # Errors
+    /// Returns a localized message if the file was already disposed, if discarding it would leave
+    /// zero surviving physical copies, or on SQLite persistence failure.
+    pub fn set_yellow_member_decision(
+        &mut self,
+        member_idx: usize,
+        dec: Decision,
+    ) -> Result<(), String> {
+        let Some(yg) = self.active_yellow_group().cloned() else {
+            return Ok(());
+        };
+        let Some(target) = yg.members.get(member_idx) else {
+            return Ok(());
+        };
+        let gid = yg.id;
+        let target_key = path_key(&target.path);
+        if self.disposed_keys.contains(&target_key) {
+            return Err(if self.lang == Lang::PtBr {
+                "Arquivo já foi movido/enviado à Lixeira em um lote anterior.".into()
+            } else {
+                "File was already moved or recycled in an earlier batch.".into()
+            });
+        }
+        if dec == Decision::Discard {
+            let would_survive = yg.members.iter().enumerate().any(|(idx, m)| {
+                if idx == member_idx {
+                    false
+                } else {
+                    let sk = path_key(&m.path);
+                    if self.disposed_keys.contains(&sk) {
+                        return false;
+                    }
+                    let cur = self
+                        .yellow_decisions
+                        .get(&(gid, sk))
+                        .copied()
+                        .unwrap_or(Decision::Undecided);
+                    cur != Decision::Discard
+                }
+            });
+            if !would_survive {
+                return Err(if self.lang == Lang::PtBr {
+                    "Bloqueado: ao menos 1 imagem deve sobreviver no grupo amarelo.".into()
+                } else {
+                    "Blocked: at least 1 image must survive in the yellow group.".into()
+                });
+            }
+        }
+        if let Some(sess) = &mut self.session {
+            sess.set_decision(gid | YELLOW_DECISION_TAG, &target.path, dec)
+                .map_err(|e| e.to_string())?;
+        }
+        if dec == Decision::Undecided {
+            self.yellow_decisions.remove(&(gid, target_key));
+        } else {
+            self.yellow_decisions.insert((gid, target_key), dec);
+        }
+        Ok(())
+    }
+
     pub fn toggle_active_yellow_reviewed(&mut self) -> Result<bool, String> {
-        if let Some(ai) = self.selected_yellow
-            && let Some(al) = self.yellow_alerts.get_mut(ai)
-        {
-            let next = !al.reviewed;
-            let aid = al.id;
-            if let Some(sess) = &mut self.session {
+        let Some(fi) = self.selected_yellow else {
+            return Ok(false);
+        };
+        let Some(&gi) = self.filtered_yellow_indices.get(fi) else {
+            return Ok(false);
+        };
+        let Some(yg) = self.yellow_groups.get_mut(gi) else {
+            return Ok(false);
+        };
+        let next = !yg.reviewed;
+        let alert_ids = yg.alert_ids.clone();
+        if let Some(sess) = &mut self.session {
+            for &aid in &alert_ids {
                 sess.set_alert_reviewed(aid, next)
                     .map_err(|e| e.to_string())?;
             }
-            al.reviewed = next;
-            return Ok(true);
         }
-        Ok(false)
+        yg.reviewed = next;
+        for al in &mut self.yellow_alerts {
+            if alert_ids.contains(&al.id) {
+                al.reviewed = next;
+            }
+        }
+        Ok(true)
     }
 
     /// Marks the highest-quality live copy as `Keep` and remaining live copies as `Discard`
@@ -668,6 +891,53 @@ impl ReviewWorkspace {
             .map_err(|e| format!("Refused: {e}"))
     }
 
+    /// Validates and builds an [`ActionPlan`] from manually marked Yellow review decisions
+    /// (completely isolated from Green bulk actions).
+    ///
+    /// # Errors
+    /// Returns an error when no Yellow files are marked for disposal or planning violates invariants.
+    pub fn prepare_yellow_action_plan(&self, action: ActionKind) -> Result<ActionPlan, String> {
+        let discards = self.yellow_discard_keys();
+        if discards.is_empty() {
+            return Err(if self.lang == Lang::PtBr {
+                "Nenhum arquivo amarelo marcado para descarte.".into()
+            } else {
+                "No yellow files marked for disposal.".into()
+            });
+        }
+        let mut live_groups = Vec::new();
+        for g in &self.yellow_groups {
+            let mut copies = Vec::new();
+            for m in &g.members {
+                let pk = path_key(&m.path);
+                if self.disposed_keys.contains(&pk) {
+                    continue;
+                }
+                let hash = parse_hex::<32>(&m.content_hash_hex).unwrap_or([0; 32]);
+                let size = self
+                    .file_size_cache
+                    .get(&pk)
+                    .copied()
+                    .flatten()
+                    .or_else(|| std::fs::metadata(&m.path).ok().map(|md| md.len()))
+                    .unwrap_or(0);
+                copies.push(YellowActionCopy {
+                    content_hash: hash,
+                    path: m.path.clone(),
+                    size,
+                });
+            }
+            if copies.len() >= 2 {
+                live_groups.push(YellowActionGroup {
+                    id: g.id | YELLOW_DECISION_TAG,
+                    copies,
+                });
+            }
+        }
+        actions::plan_reviewed_yellow_actions(&live_groups, &discards, &self.roots, action)
+            .map_err(|e| format!("Refused: {e}"))
+    }
+
     /// Applies an [`ExecutionOutcome`] produced by [`actions::execute_plan`] to workspace state,
     /// SQLite history, and preview caches.
     ///
@@ -701,7 +971,12 @@ impl ReviewWorkspace {
             if matches!(entry.status, EntryStatus::Moved | EntryStatus::Recycled) {
                 let pk = path_key(&entry.src);
                 self.disposed_keys.insert(pk.clone());
-                self.decisions.remove(&(entry.group_id, pk));
+                if entry.group_id >= YELLOW_DECISION_TAG {
+                    let yid = entry.group_id & !YELLOW_DECISION_TAG;
+                    self.yellow_decisions.remove(&(yid, pk));
+                } else {
+                    self.decisions.remove(&(entry.group_id, pk));
+                }
                 self.lru.remove(&entry.src);
                 if let Some(sess) = &mut self.session
                     && let Err(e) =
@@ -835,29 +1110,47 @@ impl ReviewWorkspace {
         Ok(())
     }
 
-    /// Runs on-demand FFT/NCC crop registration on the currently selected yellow alert.
+    /// Returns `(alert_id, left_path, right_path, orient)` for the currently selected Yellow pair.
+    #[must_use]
+    pub fn active_yellow_crop_pair(&self) -> Option<(u64, PathBuf, PathBuf, u8)> {
+        let g = self.active_yellow_group()?;
+        let left = g.members.first()?;
+        let ridx = self
+            .selected_yellow_member
+            .min(g.members.len().saturating_sub(1));
+        let right = g.members.get(ridx).or_else(|| g.members.get(1))?;
+        let alert_id = right
+            .alert_id
+            .or_else(|| g.alert_ids.first().copied())
+            .unwrap_or(0);
+        Some((
+            alert_id,
+            left.path.clone(),
+            right.path.clone(),
+            right.orient,
+        ))
+    }
+
+    /// Runs on-demand FFT/NCC crop registration on the currently selected yellow alert pair.
     ///
     /// # Errors
     /// If no yellow alert is selected or its preview images cannot be loaded.
     pub fn check_crop_active_alert(&mut self) -> Result<Option<CropMatch>, String> {
-        let ai = self.selected_yellow.ok_or("no alert selected")?;
-        let al = self
-            .yellow_alerts
-            .get(ai)
-            .cloned()
-            .ok_or("invalid alert index")?;
-        let (Some(img_a), Some(img_b)) = (
-            self.lru.get_or_load(&al.rep_a),
-            self.lru.get_or_load(&al.rep_b),
-        ) else {
+        let (alert_id, rep_a, rep_b, orient) =
+            self.active_yellow_crop_pair().ok_or("no alert selected")?;
+        let (Some(img_a), Some(img_b)) =
+            (self.lru.get_or_load(&rep_a), self.lru.get_or_load(&rep_b))
+        else {
             return Err("could not load alert images".into());
         };
-        let b_rot = verify::orient_rgba(&img_b, al.orient);
+        let b_rot = verify::orient_rgba(&img_b, orient);
         let a_larger = u64::from(img_a.width) * u64::from(img_a.height)
             >= u64::from(b_rot.width) * u64::from(b_rot.height);
         let crop = verify::register_crop(&img_a, &b_rot, true, a_larger);
-        if let Some(c) = crop {
-            self.record_alert_crop(al.id, c)?;
+        if let Some(c) = crop
+            && alert_id > 0
+        {
+            self.record_alert_crop(alert_id, c)?;
         }
         Ok(crop)
     }
@@ -874,8 +1167,24 @@ impl ReviewWorkspace {
         flatten_group_copies(g, self.lang, &self.mtime_cache, &self.metadata_cache)
     }
 
-    /// Computes active pair metadata plus any paths whose `mtime` or copy metadata (`EXIF`/`ICC`/
-    /// `XMP`) is not yet cached.
+    /// Returns flattened copy slots for the currently selected Yellow group (matching Green's
+    /// member-list layout with file sizes, mtime, EXIF capture dates, and `[EXIF·ICC·XMP]` tags).
+    #[must_use]
+    pub fn flatten_active_yellow_copies(&self) -> Vec<FlatCopySlot> {
+        let Some(g) = self.active_yellow_group() else {
+            return Vec::new();
+        };
+        flatten_yellow_group_copies(
+            g,
+            self.lang,
+            &self.mtime_cache,
+            &self.file_size_cache,
+            &self.metadata_cache,
+        )
+    }
+
+    /// Computes active pair metadata plus any paths whose `mtime`, file size, or copy metadata
+    /// (`EXIF`/`ICC`/`XMP`) is not yet cached.
     #[must_use]
     pub fn active_pair_info(&self, is_green_tab: bool) -> Option<(ActivePairInfo, Vec<PathBuf>)> {
         if is_green_tab {
@@ -904,17 +1213,50 @@ impl ReviewWorkspace {
                 uncached_mtimes,
             ))
         } else {
-            let a = self.yellow_alerts.get(self.selected_yellow?)?;
+            let g = self.active_yellow_group()?;
+            let flat = flatten_yellow_group_copies(
+                g,
+                self.lang,
+                &self.mtime_cache,
+                &self.file_size_cache,
+                &self.metadata_cache,
+            );
+            let uncached_paths: Vec<PathBuf> = flat
+                .iter()
+                .filter(|slot| {
+                    let k = path_key(&slot.path);
+                    !self.mtime_cache.contains_key(&k)
+                        || !self.file_size_cache.contains_key(&k)
+                        || !self.metadata_cache.contains_key(&k)
+                })
+                .map(|slot| slot.path.clone())
+                .collect();
+            let left = flat.first()?;
+            let ridx = self
+                .selected_yellow_member
+                .min(flat.len().saturating_sub(1));
+            let right = flat.get(ridx).or_else(|| flat.get(1)).unwrap_or(left);
+            let orient = g.members.get(ridx).map_or(0, |m| m.orient);
+            let left_cap = if left.meta.is_empty() {
+                left.path.display().to_string()
+            } else {
+                format!("{} — {}", left.path.display(), left.meta)
+            };
+            let right_cap = if right.meta.is_empty() {
+                right.path.display().to_string()
+            } else {
+                format!("{} — {}", right.path.display(), right.meta)
+            };
             Some((
                 ActivePairInfo {
-                    left_path: a.rep_a.clone(),
-                    right_path: a.rep_b.clone(),
-                    left_caption: a.rep_a.to_string_lossy().into_owned(),
-                    right_caption: a.rep_b.to_string_lossy().into_owned(),
-                    reason: a.reasons.join(" • "),
-                    orient: a.orient,
+                    left_path: left.path.clone(),
+                    right_path: right.path.clone(),
+                    left_caption: left_cap,
+                    right_caption: right_cap,
+                    reason: right.reason.clone(),
+                    orient,
                 },
-                Vec::new(),
+                uncached_paths,
             ))
         }
     }
@@ -944,19 +1286,311 @@ impl ReviewWorkspace {
                     }
                 }
             }
-        } else if let Some(ai) = self.selected_yellow {
+        } else if let Some(fi) = self.selected_yellow {
             for offset in [1isize, -1] {
-                let Some(ni) = ai.checked_add_signed(offset) else {
+                let Some(ni) = fi.checked_add_signed(offset) else {
                     continue;
                 };
-                if let Some(a) = self.yellow_alerts.get(ni) {
-                    out.push(a.rep_a.clone());
-                    out.push(a.rep_b.clone());
+                if let Some(&gi) = self.filtered_yellow_indices.get(ni)
+                    && let Some(g) = self.yellow_groups.get(gi)
+                {
+                    if let Some(m0) = g.members.first() {
+                        out.push(m0.path.clone());
+                    }
+                    if let Some(m1) = g.members.get(1) {
+                        out.push(m1.path.clone());
+                    }
                 }
             }
         }
         out
     }
+}
+
+/// Groups pairwise [`StoredYellowAlert`]s into deterministic, non-chaining multi-image star groups
+/// per [`YellowCategory`] so artwork variant families (e.g. `v1`, `v2`, `v3`, `v4`) appear as one
+/// multi-copy group while guaranteeing zero alerts are lost.
+#[must_use]
+pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
+    if alerts.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: Vec<YellowGroup> = Vec::new();
+
+    // Cluster within each YellowCategory so NearIdentical, Variant, Edited, and Similar stay cleanly
+    // separated for filtering and review.
+    for cat in [
+        YellowCategory::NearIdentical,
+        YellowCategory::Variant,
+        YellowCategory::Edited,
+        YellowCategory::Similar,
+    ] {
+        let cat_alerts: Vec<&StoredYellowAlert> =
+            alerts.iter().filter(|a| a.category() == cat).collect();
+        if cat_alerts.is_empty() {
+            continue;
+        }
+
+        // Build adjacency list per content hash within this category.
+        let mut deg: HashMap<&str, usize> = HashMap::new();
+        let mut path_for_hash: HashMap<&str, &Path> = HashMap::new();
+        let mut adj: HashMap<&str, Vec<&StoredYellowAlert>> = HashMap::new();
+        for &al in &cat_alerts {
+            *deg.entry(al.hash_a_hex.as_str()).or_insert(0) += 1;
+            *deg.entry(al.hash_b_hex.as_str()).or_insert(0) += 1;
+            path_for_hash
+                .entry(al.hash_a_hex.as_str())
+                .or_insert(al.rep_a.as_path());
+            path_for_hash
+                .entry(al.hash_b_hex.as_str())
+                .or_insert(al.rep_b.as_path());
+            adj.entry(al.hash_a_hex.as_str()).or_default().push(al);
+            adj.entry(al.hash_b_hex.as_str()).or_default().push(al);
+        }
+
+        // Order candidate anchors by descending degree, then canonical path key & hash.
+        let mut nodes: Vec<&str> = deg.keys().copied().collect();
+        nodes.sort_by(|a, b| {
+            deg[b]
+                .cmp(&deg[a])
+                .then_with(|| path_key(path_for_hash[a]).cmp(&path_key(path_for_hash[b])))
+                .then_with(|| a.cmp(b))
+        });
+
+        let mut assigned_nodes: HashSet<&str> = HashSet::new();
+        let mut covered_alerts: HashSet<u64> = HashSet::new();
+
+        for anchor in nodes {
+            if assigned_nodes.contains(anchor) {
+                continue;
+            }
+            let Some(edges) = adj.get(anchor) else {
+                continue;
+            };
+            let mut members = Vec::new();
+            let mut alert_ids = Vec::new();
+            let mut all_reviewed = true;
+
+            // Collect all unassigned direct neighbors of `anchor` (no transitive chaining).
+            let mut direct: Vec<(&str, &Path, &StoredYellowAlert)> = Vec::new();
+            let mut seen_nb: HashSet<&str> = HashSet::new();
+            for &al in edges {
+                let (other_h, other_p) = if al.hash_a_hex == anchor {
+                    (al.hash_b_hex.as_str(), al.rep_b.as_path())
+                } else {
+                    (al.hash_a_hex.as_str(), al.rep_a.as_path())
+                };
+                if other_h == anchor || assigned_nodes.contains(other_h) || !seen_nb.insert(other_h)
+                {
+                    continue;
+                }
+                direct.push((other_h, other_p, al));
+            }
+            if direct.is_empty() {
+                continue;
+            }
+            direct.sort_by(|x, y| {
+                let cx = x.2.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+                let cy = y.2.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+                cy.total_cmp(&cx)
+                    .then_with(|| path_key(x.1).cmp(&path_key(y.1)))
+                    .then_with(|| x.0.cmp(y.0))
+            });
+
+            assigned_nodes.insert(anchor);
+            members.push(YellowGroupMember {
+                content_hash_hex: anchor.to_owned(),
+                path: path_for_hash[anchor].to_path_buf(),
+                alert_id: None,
+                category: cat,
+                orient: 0,
+                reasons: Vec::new(),
+                sscd_cosine: None,
+                cell_err: None,
+                cell_bias: None,
+            });
+            for (oh, op, al) in direct {
+                assigned_nodes.insert(oh);
+                covered_alerts.insert(al.id);
+                alert_ids.push(al.id);
+                all_reviewed &= al.reviewed;
+                members.push(YellowGroupMember {
+                    content_hash_hex: oh.to_owned(),
+                    path: op.to_path_buf(),
+                    alert_id: Some(al.id),
+                    category: cat,
+                    orient: al.orient,
+                    reasons: al.reasons.clone(),
+                    sscd_cosine: al.sscd_cosine,
+                    cell_err: al.cell_err,
+                    cell_bias: al.cell_bias,
+                });
+            }
+            // Mark intra-star edges as covered too so no redundant 2-item duplicate is emitted.
+            let star_set: HashSet<&str> = members
+                .iter()
+                .map(|m| m.content_hash_hex.as_str())
+                .collect();
+            for &al in &cat_alerts {
+                if star_set.contains(al.hash_a_hex.as_str())
+                    && star_set.contains(al.hash_b_hex.as_str())
+                    && covered_alerts.insert(al.id)
+                {
+                    alert_ids.push(al.id);
+                    all_reviewed &= al.reviewed;
+                }
+            }
+            groups.push(YellowGroup {
+                id: 0,
+                category: cat,
+                alert_ids,
+                members,
+                reviewed: all_reviewed,
+            });
+        }
+
+        // Preserve any cross-star edge as a 2-member group so zero alerts are silently lost.
+        for &al in &cat_alerts {
+            if covered_alerts.contains(&al.id) {
+                continue;
+            }
+            groups.push(YellowGroup {
+                id: 0,
+                category: cat,
+                alert_ids: vec![al.id],
+                members: vec![
+                    YellowGroupMember {
+                        content_hash_hex: al.hash_a_hex.clone(),
+                        path: al.rep_a.clone(),
+                        alert_id: None,
+                        category: cat,
+                        orient: 0,
+                        reasons: Vec::new(),
+                        sscd_cosine: None,
+                        cell_err: None,
+                        cell_bias: None,
+                    },
+                    YellowGroupMember {
+                        content_hash_hex: al.hash_b_hex.clone(),
+                        path: al.rep_b.clone(),
+                        alert_id: Some(al.id),
+                        category: cat,
+                        orient: al.orient,
+                        reasons: al.reasons.clone(),
+                        sscd_cosine: al.sscd_cosine,
+                        cell_err: al.cell_err,
+                        cell_bias: al.cell_bias,
+                    },
+                ],
+                reviewed: al.reviewed,
+            });
+        }
+    }
+
+    groups.sort_by(|a, b| {
+        let best_cos = |g: &YellowGroup| {
+            g.members
+                .iter()
+                .filter_map(|m| m.sscd_cosine)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        a.category
+            .cmp(&b.category)
+            .then_with(|| b.members.len().cmp(&a.members.len()))
+            .then_with(|| best_cos(b).total_cmp(&best_cos(a)))
+            .then_with(|| {
+                let pa = a
+                    .members
+                    .first()
+                    .map_or_else(String::new, |m| path_key(&m.path));
+                let pb = b
+                    .members
+                    .first()
+                    .map_or_else(String::new, |m| path_key(&m.path));
+                pa.cmp(&pb)
+            })
+    });
+    for (i, g) in groups.iter_mut().enumerate() {
+        g.id = (i + 1) as u64;
+    }
+    groups
+}
+
+/// Flattens a [`YellowGroup`]'s members into [`FlatCopySlot`]s with cached file size, mtime,
+/// EXIF capture date, `[EXIF·ICC·XMP]` tags, and localized category labels.
+#[must_use]
+pub fn flatten_yellow_group_copies(
+    g: &YellowGroup,
+    lang: Lang,
+    mtime_cache: &HashMap<String, Option<u64>>,
+    file_size_cache: &HashMap<String, Option<u64>>,
+    metadata_cache: &HashMap<String, Option<CopyMetadata>>,
+) -> Vec<FlatCopySlot> {
+    let labels = i18n::labels(lang);
+    let cat_lbl = match g.category {
+        YellowCategory::NearIdentical => labels.badge_near_identical,
+        YellowCategory::Variant => labels.badge_variant,
+        YellowCategory::Edited => labels.badge_edited,
+        YellowCategory::Similar => labels.badge_similar,
+    };
+    let oldest_tag = if lang == Lang::PtBr {
+        " ★ mais antiga"
+    } else {
+        " ★ oldest"
+    };
+    let mtimes: Vec<Option<u64>> = g
+        .members
+        .iter()
+        .map(|m| mtime_cache.get(&path_key(&m.path)).copied().flatten())
+        .collect();
+    let min_mtime = mtimes.iter().copied().flatten().min();
+    let max_mtime = mtimes.iter().copied().flatten().max();
+    let mtimes_differ = matches!((min_mtime, max_mtime), (Some(a), Some(b)) if a < b);
+
+    g.members
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let pk = path_key(&m.path);
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(sz) = file_size_cache.get(&pk).copied().flatten() {
+                parts.push(i18n::format_bytes(sz));
+            }
+            if let Some(t) = mtimes[idx] {
+                let tag = if mtimes_differ && Some(t) == min_mtime {
+                    oldest_tag
+                } else {
+                    ""
+                };
+                parts.push(format!("{}{tag}", format_unix_date(t)));
+            }
+            if let Some(cm) = metadata_cache.get(&pk).and_then(|o| o.as_ref()) {
+                if let Some(d) = cm.exif_date.as_deref() {
+                    parts.push(format!("EXIF {d}"));
+                }
+                let tags = cm.tags_label();
+                if !tags.is_empty() {
+                    parts.push(format!("[{tags}]"));
+                }
+            }
+            let reason = if m.reasons.is_empty() {
+                cat_lbl.to_owned()
+            } else {
+                m.reasons.join(" • ")
+            };
+            FlatCopySlot {
+                path: m.path.clone(),
+                meta: parts.join(" • "),
+                relation: if idx == 0 {
+                    labels.badge_reference.to_owned()
+                } else {
+                    cat_lbl.to_owned()
+                },
+                is_reference: idx == 0,
+                reason,
+            }
+        })
+        .collect()
 }
 
 /// Loads a [`ReviewSession`] snapshot off the UI thread, canonically sorting green groups
@@ -1704,5 +2338,109 @@ mod tests {
             reason = "test cleanup of its own temporary folder"
         )]
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yellow_groups_cluster_multi_image_variants_and_isolate_decisions_from_green() {
+        let (mut ws, _backend) = make_workspace_with_group();
+        ws.yellow_alerts = vec![
+            StoredYellowAlert {
+                id: 1,
+                class: "edited".into(),
+                hash_a_hex: "aa".repeat(32),
+                hash_b_hex: "bb".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\193 v1.jpg"),
+                rep_b: PathBuf::from(r"F:\lib\193 v2.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.95),
+                phash_best8: 4,
+                cell_err: Some(0.2923),
+                cell_bias: Some(0.0334),
+                frame_mean: None,
+                frame_p99: None,
+                frame_max: None,
+                frame_glob_bias: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["visual_diff(cell_err=0.2923,bias=0.0334)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 2,
+                class: "edited".into(),
+                hash_a_hex: "aa".repeat(32),
+                hash_b_hex: "cc".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\193 v1.jpg"),
+                rep_b: PathBuf::from(r"F:\lib\193 v4.jpg"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.94),
+                phash_best8: 5,
+                cell_err: Some(0.2500),
+                cell_bias: Some(0.0300),
+                frame_mean: None,
+                frame_p99: None,
+                frame_max: None,
+                frame_glob_bias: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["visual_diff(cell_err=0.2500,bias=0.0300)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+            StoredYellowAlert {
+                id: 3,
+                class: "edited".into(),
+                hash_a_hex: "dd".repeat(32),
+                hash_b_hex: "ee".repeat(32),
+                rep_a: PathBuf::from(r"F:\lib\near_a.jpg"),
+                rep_b: PathBuf::from(r"F:\lib\near_b.png"),
+                orient: 0,
+                blocking_attrs: Vec::new(),
+                sscd_cosine: Some(0.98),
+                phash_best8: 1,
+                cell_err: Some(0.0050),
+                cell_bias: Some(0.0048),
+                frame_mean: None,
+                frame_p99: None,
+                frame_max: None,
+                frame_glob_bias: None,
+                crop_ncc: None,
+                crop_cover: None,
+                reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
+                from_unmerged_green: false,
+                reviewed: false,
+            },
+        ];
+        ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
+        ws.rebuild_filtered_yellow_indices();
+
+        // Legacy sessions classify `#3` (`0.0050/0.0048`) as NearIdentical and `#1,#2` (`0.2923/0.0334`)
+        // as Variant, clustering `193 v1`, `193 v2`, `193 v4` into one 3-member Yellow group!
+        assert_eq!(ws.yellow_groups.len(), 2);
+        assert_eq!(ws.yellow_category_counts(), [1, 1, 0, 0]);
+        assert_eq!(ws.yellow_groups[0].category, YellowCategory::NearIdentical);
+        assert_eq!(ws.yellow_groups[1].category, YellowCategory::Variant);
+        assert_eq!(ws.yellow_groups[1].members.len(), 3);
+
+        // Selecting Yellow decisions must stay isolated from Green `auto_select_best` and `prepare_action_plan`.
+        ws.set_yellow_filter(Some(YellowCategory::Variant));
+        ws.set_yellow_member_decision(1, Decision::Discard).unwrap();
+        ws.set_yellow_member_decision(2, Decision::Discard).unwrap();
+        assert!(ws.set_yellow_member_decision(0, Decision::Discard).is_err());
+        assert_eq!(ws.pending_yellow_discard_counts().0, 2);
+        assert_eq!(ws.pending_discard_counts().0, 0);
+
+        // Green auto_select_best never touches Yellow decisions.
+        let green_auto = ws.auto_select_best().unwrap();
+        assert_eq!(green_auto, 2);
+        let green_plan = ws.prepare_action_plan(ActionKind::RecycleBin).unwrap();
+        assert_eq!(green_plan.items.len(), 2);
+        let yellow_plan = ws
+            .prepare_yellow_action_plan(ActionKind::RecycleBin)
+            .unwrap();
+        assert_eq!(yellow_plan.items.len(), 2);
     }
 }
