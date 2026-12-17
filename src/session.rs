@@ -213,9 +213,15 @@ pub struct StoredYellowAlert {
 }
 
 impl StoredYellowAlert {
-    /// Classifies this alert into one of the four Yellow review categories, honoring explicit
-    /// persisted classes (`variant`, `similar`) and refining `near_identical` / `edited` / legacy
-    /// records so both freshly scanned and previously saved SQLite sessions benefit immediately.
+    /// Classifies this alert into one of the four Yellow review categories:
+    /// - `NearIdentical`: same frame with uniform compression / resolution / subtle contrast only.
+    /// - `Variant`: same frame with visual content differences (outfit, background, color grade,
+    ///   watermark, signature, text, glasses/mouth, or blocking attribute copy).
+    /// - `Edited` (UI label: *Crop / Rotate*): confirmed crop or confirmed rotation/mirror.
+    /// - `Similar`: different framing/pose/scale/burst or looser visual similarity.
+    ///
+    /// Re-evaluates persisted `near_identical` / `edited` / legacy records so previously saved
+    /// SQLite sessions benefit immediately without re-scanning.
     #[must_use]
     pub fn category(&self) -> YellowCategory {
         match self.class.as_str() {
@@ -235,36 +241,33 @@ impl StoredYellowAlert {
                 if self.blocking_attrs.is_empty()
                     && let Some(ce) = self.cell_err
                 {
-                    // Check localized variants (including micro facial/accessory edits such as
-                    // glasses or mouth changes) BEFORE `NearIdentical`.
                     if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
                         let rat = ce / mn.max(1e-4);
                         let gb_r = gb / ce.max(1e-4);
                         let mx = self.frame_max.unwrap_or(0.0);
                         let p99 = self.frame_p99.unwrap_or(0.0);
                         let mp = mx / p99.max(1e-4);
-                        let big_var = ce >= 0.04 && mn <= 0.05 && rat >= 4.0 && gb_r <= 0.25;
                         let micro_spike = mx >= 0.18 && mp >= 3.0 && mn <= 0.03 && gb_r <= 0.35;
                         let micro_cell =
                             ce >= 0.008 && mn <= 0.015 && rat >= 6.0 && mx >= 0.10 && gb_r <= 0.25;
-                        if big_var || micro_spike || micro_cell {
-                            return YellowCategory::Variant;
-                        }
-                        if mx < 0.20
+                        let is_near = !(micro_spike || micro_cell)
+                            && mx < 0.20
                             && p99 <= 0.15
                             && ((ce <= 0.025 && rat < 6.0)
-                                || (ce <= 0.045 && mn <= 0.030 && rat < 3.5))
-                        {
+                                || (ce <= 0.045 && mn <= 0.035 && rat < 3.5)
+                                || (ce <= 0.075 && mn <= 0.065 && rat < 2.2 && (p99 - mn) <= 0.08));
+                        if is_near {
                             return YellowCategory::NearIdentical;
+                        }
+                        if mn <= 0.15 {
+                            return YellowCategory::Variant;
                         }
                     } else {
                         // Legacy session without persisted `frame_mean`/`frame_max`.
                         if cls == "near_identical" || ce <= 0.025 {
                             return YellowCategory::NearIdentical;
                         }
-                        if (0.04..=0.30).contains(&ce)
-                            && self.reasons.iter().any(|r| r.starts_with("visual_diff("))
-                        {
+                        if self.reasons.iter().any(|r| r.starts_with("visual_diff(")) {
                             return YellowCategory::Variant;
                         }
                     }
@@ -272,9 +275,9 @@ impl StoredYellowAlert {
                 if self.reasons.iter().any(|r| r == "same_pixels")
                     || self
                         .cell_err
-                        .is_some_and(|ce| ce <= 0.30 && self.frame_mean.is_none_or(|mn| mn <= 0.10))
+                        .is_some_and(|_| self.frame_mean.is_some_and(|mn| mn <= 0.15))
                 {
-                    return YellowCategory::Edited;
+                    return YellowCategory::Variant;
                 }
                 YellowCategory::Similar
             }

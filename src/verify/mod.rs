@@ -1101,8 +1101,8 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
             !tiny
                 && (f64::from(ar_log) > FRAME_AR_LOG_TOL
                     || frame_metrics.is_some_and(|m| m.cell_err > opts.yellow_rotated_cell_err_max))
-                && (input.sscd_cosine.is_some_and(|c| c >= 0.45)
-                    || phash_best8 <= opts.yellow_phash8_max)
+                && (input.sscd_cosine.is_some_and(|c| c >= 0.55)
+                    || (input.sscd_cosine.is_none() && phash_best8 <= opts.yellow_phash8_max))
         }
     };
     let crop = if run_crop
@@ -1181,30 +1181,26 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
 
     if sim_yellow {
         let same_frame = f64::from(ar_log) <= FRAME_AR_LOG_TOL && orient == 0;
-        // Localized artwork variant (censor bar, watermark, text/prop/outfit swap, or micro
-        // facial/accessory edits such as glasses on/off or mouth open/closed): most of the image
-        // stays identical while one small region has a sharp spike or concentrated cell error.
-        // Checked BEFORE `NearIdentical` so micro-variants never slip into bulk Near-identical.
-        let is_local_variant = same_frame
+        // Micro/localized artwork spike (glasses, mouth, watermark, signature, text, patch):
+        // explicitly blocked from `NearIdentical` so tiny visual differences always land in `Variant`.
+        let has_local_spike = same_frame
             && blocking.is_empty()
             && !tiny
             && frame_metrics.is_some_and(|m| {
                 let rat = m.cell_err / m.mean.max(1e-4);
                 let mp = m.max / m.p99.max(1e-4);
                 let gb_r = m.glob_bias / m.cell_err.max(1e-4);
-                let big_var = m.cell_err >= 0.04 && m.mean <= 0.05 && rat >= 4.0 && gb_r <= 0.25;
                 let micro_spike = m.max >= 0.18 && mp >= 3.0 && m.mean <= 0.03 && gb_r <= 0.35;
                 let micro_cell = m.cell_err >= 0.008
                     && m.mean <= 0.015
                     && rat >= 6.0
                     && m.max >= 0.10
                     && gb_r <= 0.25;
-                big_var || micro_spike || micro_cell
+                micro_spike || micro_cell
             });
-        // Near-identical compression / resolution / subtle contrast differences that stay just
-        // outside Green's 0.02% false-green threshold. Excludes high spikes (`max >= 0.20`) and
-        // concentrated local edits (`cell_err / mean` cap) so micro-variants stay out.
-        let is_near_identical = !is_local_variant
+        // Near-identical: same frame, no blocking attrs, no local spikes (`max < 0.20`,
+        // `p99 <= 0.15`), uniform compression / resolution downscale / subtle global contrast.
+        let is_near_identical = !has_local_spike
             && same_frame
             && blocking.is_empty()
             && !tiny
@@ -1213,22 +1209,19 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
                 m.max < 0.20
                     && m.p99 <= 0.15
                     && ((m.cell_err <= 0.025 && rat < 6.0)
-                        || (m.cell_err <= 0.045 && m.mean <= 0.030 && rat < 3.5))
+                        || (m.cell_err <= 0.045 && m.mean <= 0.035 && rat < 3.5)
+                        || (m.cell_err <= 0.075
+                            && m.mean <= 0.065
+                            && rat < 2.2
+                            && (m.p99 - m.mean) <= 0.08))
             });
-        // `Edited` requires an actual pixel/frame correspondence (confirmed crops and rotations
-        // already returned `Edited` above). Unconfirmed `orient != 0` or `blocking_attrs` on
-        // unrelated `sscd=0.5x` pairs belong in `Similar`, not `Edited`.
-        let same_frame_edit = is_same_px
-            || (same_frame && frame_metrics.is_some_and(|m| m.mean <= 0.10 && m.cell_err <= 0.30));
-        let class = if is_local_variant {
-            if let Some(m) = frame_metrics {
-                reasons.push(format!(
-                    "local_variant(cell_err={:.4},mean={:.4})",
-                    m.cell_err, m.mean
-                ));
-            }
-            PairClass::Variant
-        } else if is_near_identical {
+        // Variant: any same-frame visual content difference (outfit, background, color grade,
+        // watermark, signature, text, censor bar, glasses/mouth, or blocking-attr copy on the
+        // same frame). Confirmed crops and rotations already returned `PairClass::Edited`
+        // (displayed as "Crop / Rotate") above.
+        let is_variant = !is_near_identical
+            && (is_same_px || (same_frame && frame_metrics.is_some_and(|m| m.mean <= 0.15)));
+        let class = if is_near_identical {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(
                     "near_identical(cell_err={:.4},bias={:.4})",
@@ -1236,18 +1229,16 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
                 ));
             }
             PairClass::NearIdentical
-        } else if same_frame_edit {
+        } else if is_variant {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(
-                    "visual_diff(cell_err={:.4},bias={:.4})",
-                    m.cell_err, m.cell_bias
+                    "variant(cell_err={:.4},mean={:.4})",
+                    m.cell_err, m.mean
                 ));
-            } else if orient != 0 {
-                reasons.push(format!("orientation:{}", orient_label(orient)));
-            } else if let Some(cos) = input.sscd_cosine {
-                reasons.push(format!("sscd={cos:.3}"));
+            } else if is_same_px {
+                reasons.push("same_pixels".into());
             }
-            PairClass::Edited
+            PairClass::Variant
         } else {
             if let Some(cos) = input.sscd_cosine {
                 reasons.push(format!("similar(sscd={cos:.3})"));
@@ -1563,7 +1554,7 @@ mod tests {
             &VerifyOptions::default(),
         );
         assert_eq!(v.certainty, Certainty::Yellow);
-        assert_eq!(v.class, PairClass::Edited);
+        assert_eq!(v.class, PairClass::Variant);
         assert_eq!(v.blocking_attrs, [GreenBlock::BitDepth]);
     }
 
@@ -1774,7 +1765,7 @@ mod tests {
             &VerifyOptions::default(),
         );
         assert_eq!(v_edit.certainty, Certainty::Yellow);
-        assert_eq!(v_edit.class, PairClass::Edited);
+        assert_eq!(v_edit.class, PairClass::Variant);
 
         // 4. Unconfirmed pHash-chosen rotation (e.g. rotated hash matches closer, but pixel error
         // stays huge > 0.08) must reset `orient` back to 0 and classify as `Similar`, never

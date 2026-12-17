@@ -342,7 +342,7 @@ impl ReviewWorkspace {
                 ..KnnOptions::default()
             },
             verify: VerifyOptions {
-                crop_mode: CropMode::Off,
+                crop_mode: CropMode::Auto,
                 ..VerifyOptions::default()
             },
             allow_drive_root: false,
