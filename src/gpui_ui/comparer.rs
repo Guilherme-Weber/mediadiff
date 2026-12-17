@@ -428,11 +428,12 @@ pub fn render_comparer_pane(
                                     Decision::Undecided => None,
                                 }
                             };
-                            let slot_tag: Option<(&'static str, _)> = match (is_left, is_sel) {
-                                (true, true) => Some(("A/B", accent)),
-                                (true, false) => Some(("A", accent)),
-                                (false, true) => Some(("B", warn_c)),
-                                (false, false) => None,
+                            let slot_tag: Option<(&'static str, _)> = if is_left {
+                                Some(("A", accent))
+                            } else if is_sel {
+                                Some(("B", warn_c))
+                            } else {
+                                None
                             };
                             let next_keep = if dec == Decision::Keep {
                                 Decision::Undecided
@@ -467,9 +468,62 @@ pub fn render_comparer_pane(
                                 disc_btn = disc_btn.danger();
                             }
 
+                            let mut info_area = h_flex()
+                                .id(row_id)
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(3.0)).h(px(24.0)).rounded_xs().bg(stripe_color))
+                                .children(slot_tag.map(|(tag, col)| {
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_xs()
+                                        .bg(card_bg)
+                                        .border_1()
+                                        .border_color(col)
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(col)
+                                        .child(tag)
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if disposed {
+                                            muted
+                                        } else if slot.is_reference {
+                                            accent
+                                        } else {
+                                            muted
+                                        })
+                                        .child(format!("[{}]", slot.relation)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(if disposed || dec == Decision::Discard {
+                                            muted
+                                        } else {
+                                            fg
+                                        })
+                                        .truncate()
+                                        .child(slot.path.display().to_string()),
+                                )
+                                .child(div().text_xs().text_color(muted).child(slot.meta.clone()));
+                            if !is_left {
+                                info_area =
+                                    info_area.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_member_compare(midx, cx);
+                                    }));
+                            }
+
                             rows.push(
                                 h_flex()
-                                    .id(row_id)
                                     .h(px(40.0))
                                     .justify_between()
                                     .items_center()
@@ -479,69 +533,7 @@ pub fn render_comparer_pane(
                                     .bg(if is_sel { active_bg } else { transparent })
                                     .border_1()
                                     .border_color(if is_sel { border_c } else { transparent })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_member_compare(midx, cx);
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .w(px(3.0))
-                                                    .h(px(24.0))
-                                                    .rounded_xs()
-                                                    .bg(stripe_color),
-                                            )
-                                            .children(slot_tag.map(|(tag, col)| {
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_xs()
-                                                    .bg(card_bg)
-                                                    .border_1()
-                                                    .border_color(col)
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(col)
-                                                    .child(tag)
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if disposed {
-                                                        muted
-                                                    } else if slot.is_reference {
-                                                        accent
-                                                    } else {
-                                                        muted
-                                                    })
-                                                    .child(format!("[{}]", slot.relation)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(
-                                                        if disposed || dec == Decision::Discard {
-                                                            muted
-                                                        } else {
-                                                            fg
-                                                        },
-                                                    )
-                                                    .truncate()
-                                                    .child(slot.path.display().to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(slot.meta.clone()),
-                                            ),
-                                    )
+                                    .child(info_area)
                                     .child(
                                         h_flex()
                                             .items_center()

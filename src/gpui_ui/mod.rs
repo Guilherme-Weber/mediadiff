@@ -409,11 +409,19 @@ impl WorkspaceView {
     pub(crate) fn select_member_compare(&mut self, midx: usize, cx: &mut Context<Self>) {
         match self.active_tab {
             NavTab::Green => {
-                let clamped = midx.min(self.active_flat_copies.len().saturating_sub(1));
+                let len = self.active_flat_copies.len();
+                if len >= 2 && midx == 0 {
+                    return;
+                }
+                let clamped = midx.min(len.saturating_sub(1));
                 self.ws.selected_member = clamped;
             }
             NavTab::Yellow => {
-                let clamped = midx.min(self.active_yellow_flat.len().saturating_sub(1));
+                let len = self.active_yellow_flat.len();
+                if len >= 2 && midx == 0 {
+                    return;
+                }
+                let clamped = midx.min(len.saturating_sub(1));
                 self.ws.selected_yellow_member = clamped;
             }
             _ => return,
@@ -2175,6 +2183,10 @@ mod tests {
             assert_eq!(this.ws.filtered_yellow_indices.len(), 1);
             assert_eq!(this.active_yellow_flat.len(), 3);
             this.select_member_compare(2, cx);
+            assert_eq!(this.ws.selected_yellow_member, 2);
+            // Attempting to select anchor [A] (index 0) as [B] must be ignored so diff map
+            // never compares an image against itself.
+            this.select_member_compare(0, cx);
             assert_eq!(this.ws.selected_yellow_member, 2);
             this.set_member_decision(1, Decision::Discard, cx);
             this.set_member_decision(2, Decision::Discard, cx);
