@@ -1181,45 +1181,46 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
 
     if sim_yellow {
         let same_frame = f64::from(ar_log) <= FRAME_AR_LOG_TOL && orient == 0;
-        // Near-identical compression / resolution / subtle contrast differences that stay just
-        // outside Green's 0.02% false-green threshold. Uses `p99` instead of single-pixel `max`
-        // so sharp lineart ringing does not demote near-identical re-encodes, and caps
-        // `cell_err / mean < 3.5` in the 0.025..=0.045 band to exclude localized edits.
-        let is_near_identical = same_frame
-            && blocking.is_empty()
-            && !tiny
-            && frame_metrics.is_some_and(|m| {
-                (m.cell_err <= 0.025 && m.p99 <= 0.15)
-                    || (m.cell_err <= 0.045
-                        && m.mean <= 0.030
-                        && m.p99 <= 0.15
-                        && (m.cell_err / m.mean.max(1e-4)) < 3.5)
-            });
-        // Localized artwork variant (censor bar, watermark, text/prop/outfit swap): most of the
-        // image stays identical (low global mean & bias) while a localized cell has strong error.
+        // Localized artwork variant (censor bar, watermark, text/prop/outfit swap, or micro
+        // facial/accessory edits such as glasses on/off or mouth open/closed): most of the image
+        // stays identical while one small region has a sharp spike or concentrated cell error.
+        // Checked BEFORE `NearIdentical` so micro-variants never slip into bulk Near-identical.
         let is_local_variant = same_frame
             && blocking.is_empty()
             && !tiny
             && frame_metrics.is_some_and(|m| {
-                m.cell_err >= 0.04
-                    && m.mean <= 0.05
-                    && (m.cell_err / m.mean.max(1e-4)) >= 4.0
-                    && (m.glob_bias / m.cell_err) <= 0.25
+                let rat = m.cell_err / m.mean.max(1e-4);
+                let mp = m.max / m.p99.max(1e-4);
+                let gb_r = m.glob_bias / m.cell_err.max(1e-4);
+                let big_var = m.cell_err >= 0.04 && m.mean <= 0.05 && rat >= 4.0 && gb_r <= 0.25;
+                let micro_spike = m.max >= 0.18 && mp >= 3.0 && m.mean <= 0.03 && gb_r <= 0.35;
+                let micro_cell = m.cell_err >= 0.008
+                    && m.mean <= 0.015
+                    && rat >= 6.0
+                    && m.max >= 0.10
+                    && gb_r <= 0.25;
+                big_var || micro_spike || micro_cell
+            });
+        // Near-identical compression / resolution / subtle contrast differences that stay just
+        // outside Green's 0.02% false-green threshold. Excludes high spikes (`max >= 0.20`) and
+        // concentrated local edits (`cell_err / mean` cap) so micro-variants stay out.
+        let is_near_identical = !is_local_variant
+            && same_frame
+            && blocking.is_empty()
+            && !tiny
+            && frame_metrics.is_some_and(|m| {
+                let rat = m.cell_err / m.mean.max(1e-4);
+                m.max < 0.20
+                    && m.p99 <= 0.15
+                    && ((m.cell_err <= 0.025 && rat < 6.0)
+                        || (m.cell_err <= 0.045 && m.mean <= 0.030 && rat < 3.5))
             });
         // `Edited` requires an actual pixel/frame correspondence (confirmed crops and rotations
         // already returned `Edited` above). Unconfirmed `orient != 0` or `blocking_attrs` on
         // unrelated `sscd=0.5x` pairs belong in `Similar`, not `Edited`.
         let same_frame_edit = is_same_px
             || (same_frame && frame_metrics.is_some_and(|m| m.mean <= 0.10 && m.cell_err <= 0.30));
-        let class = if is_near_identical {
-            if let Some(m) = frame_metrics {
-                reasons.push(format!(
-                    "near_identical(cell_err={:.4},bias={:.4})",
-                    m.cell_err, m.cell_bias
-                ));
-            }
-            PairClass::NearIdentical
-        } else if is_local_variant {
+        let class = if is_local_variant {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(
                     "local_variant(cell_err={:.4},mean={:.4})",
@@ -1227,6 +1228,14 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
                 ));
             }
             PairClass::Variant
+        } else if is_near_identical {
+            if let Some(m) = frame_metrics {
+                reasons.push(format!(
+                    "near_identical(cell_err={:.4},bias={:.4})",
+                    m.cell_err, m.cell_bias
+                ));
+            }
+            PairClass::NearIdentical
         } else if same_frame_edit {
             if let Some(m) = frame_metrics {
                 reasons.push(format!(
@@ -1809,5 +1818,43 @@ mod tests {
         assert_eq!(v_unconf.certainty, Certainty::Yellow);
         assert_eq!(v_unconf.class, PairClass::Similar);
         assert_eq!(v_unconf.orient, 0);
+
+        // 5. Micro localized facial/accessory edit (tiny 4x4 bright spot inside 128x128 so 16x16
+        // cell_err stays small ~0.015-0.025, mimicking glasses or mouth open/closed) must classify
+        // as `Variant`, NEVER `NearIdentical`.
+        let mut micro_rgba = ta[0].rgba.clone();
+        for y in 60..64 {
+            for x in 60..64 {
+                let i = ((y * w + x) * 4) as usize;
+                micro_rgba[i] = 255;
+                micro_rgba[i + 1] = 250;
+                micro_rgba[i + 2] = 20;
+            }
+        }
+        let img_micro = RgbaImage {
+            width: w,
+            height: h,
+            rgba: micro_rgba,
+        };
+        let fm = features_from(&img_micro, GreenAttrs::default());
+        let tm = [img_micro];
+        let v_micro = verify_pair(
+            &PairInput {
+                hash_a: [1; 32],
+                hash_b: [6; 32],
+                rep_a: Arc::from(Path::new(r"F:\a.png")),
+                rep_b: Arc::from(Path::new(r"F:\glasses.png")),
+                feat_a: &fa,
+                feat_b: &fm,
+                thumbs_a: Some(&ta),
+                thumbs_b: Some(&tm),
+                sscd_cosine: Some(0.99),
+                sscd_csls: Some(0.96),
+                native_same_pixels: false,
+            },
+            &VerifyOptions::default(),
+        );
+        assert_eq!(v_micro.certainty, Certainty::Yellow);
+        assert_eq!(v_micro.class, PairClass::Variant);
     }
 }

@@ -803,6 +803,188 @@ impl ReviewWorkspace {
         Ok(discarded)
     }
 
+    /// Returns unique live member paths in `yellow_groups` matching `category` that still lack
+    /// cached metadata, file size, or mtime (intended to be inspected off the UI thread before
+    /// [`Self::apply_yellow_auto_select_best`]).
+    #[must_use]
+    pub fn uncached_yellow_category_paths(&self, category: YellowCategory) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for g in &self.yellow_groups {
+            if g.category != category {
+                continue;
+            }
+            for m in &g.members {
+                let pk = path_key(&m.path);
+                if self.disposed_keys.contains(&pk) || !seen.insert(pk.clone()) {
+                    continue;
+                }
+                if !self.mtime_cache.contains_key(&pk)
+                    || !self.file_size_cache.contains_key(&pk)
+                    || !self.metadata_cache.contains_key(&pk)
+                {
+                    out.push(m.path.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Marks the highest-resolution / lossless / largest live image as `Keep` and remaining live
+    /// copies as `Discard` across all Yellow groups in `category` (strictly isolated from Green
+    /// decisions under `YELLOW_DECISION_TAG`).
+    ///
+    /// # Errors
+    /// Returns an error if persisting the batch decisions to SQLite fails.
+    pub fn apply_yellow_auto_select_best(
+        &mut self,
+        category: YellowCategory,
+    ) -> Result<(usize, usize), String> {
+        let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
+        let mut kept_keys: HashSet<String> = HashSet::new();
+        let mut affected_groups = 0usize;
+        let mut discarded = 0usize;
+
+        for g in &self.yellow_groups {
+            if g.category != category {
+                continue;
+            }
+            let live: Vec<&YellowGroupMember> = g
+                .members
+                .iter()
+                .filter(|m| !self.disposed_keys.contains(&path_key(&m.path)))
+                .collect();
+            if live.len() < 2 {
+                continue;
+            }
+            let best_idx = live
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let ka = path_key(&a.path);
+                    let kb = path_key(&b.path);
+                    let ra = yellow_quality_rank(
+                        self.metadata_cache.get(&ka).and_then(|o| o.as_ref()),
+                        self.file_size_cache
+                            .get(&ka)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(0),
+                        self.mtime_cache.get(&ka).copied().flatten(),
+                    );
+                    let rb = yellow_quality_rank(
+                        self.metadata_cache.get(&kb).and_then(|o| o.as_ref()),
+                        self.file_size_cache
+                            .get(&kb)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(0),
+                        self.mtime_cache.get(&kb).copied().flatten(),
+                    );
+                    ra.cmp(&rb).then_with(|| kb.cmp(&ka))
+                })
+                .map_or(0, |(i, _)| i);
+
+            let best_pk = path_key(&live[best_idx].path);
+            kept_keys.insert(best_pk);
+            let tagged_gid = g.id | YELLOW_DECISION_TAG;
+            let mut group_disc = 0usize;
+            for (i, m) in live.iter().enumerate() {
+                let pk = path_key(&m.path);
+                let dec = if i == best_idx || kept_keys.contains(&pk) {
+                    Decision::Keep
+                } else {
+                    group_disc += 1;
+                    Decision::Discard
+                };
+                rows.push((tagged_gid, m.path.clone(), dec));
+            }
+            if group_disc > 0 {
+                affected_groups += 1;
+                discarded += group_disc;
+            }
+        }
+
+        if let Some(sess) = &mut self.session {
+            sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
+        }
+        for (tagged_gid, path, dec) in rows {
+            let gid = tagged_gid & !YELLOW_DECISION_TAG;
+            self.yellow_decisions.insert((gid, path_key(&path)), dec);
+        }
+        Ok((affected_groups, discarded))
+    }
+
+    /// Clears all pending Green `Keep`/`Discard` decisions in memory and SQLite.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite persistence fails.
+    pub fn clear_green_decisions(&mut self) -> Result<usize, String> {
+        let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
+        for g in &self.green_groups {
+            for m in &g.members {
+                for c in &m.copies {
+                    for p in &c.paths {
+                        let pk = path_key(p);
+                        if self.decisions.contains_key(&(g.id, pk)) {
+                            rows.push((g.id, p.clone(), Decision::Undecided));
+                        }
+                    }
+                }
+            }
+        }
+        let cleared = self.decisions.len();
+        if let Some(sess) = &mut self.session
+            && !rows.is_empty()
+        {
+            sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
+        }
+        self.decisions.clear();
+        Ok(cleared)
+    }
+
+    /// Clears pending Yellow `Keep`/`Discard` decisions (scoped to `category` when `Some`, or all
+    /// Yellow decisions when `None`) without touching Green decisions.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite persistence fails.
+    pub fn clear_yellow_decisions(
+        &mut self,
+        category: Option<YellowCategory>,
+    ) -> Result<usize, String> {
+        let target_gids: HashSet<u64> = self
+            .yellow_groups
+            .iter()
+            .filter(|g| category.is_none_or(|c| g.category == c))
+            .map(|g| g.id)
+            .collect();
+        let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
+        for g in &self.yellow_groups {
+            if !target_gids.contains(&g.id) {
+                continue;
+            }
+            for m in &g.members {
+                let pk = path_key(&m.path);
+                if self.yellow_decisions.contains_key(&(g.id, pk)) {
+                    rows.push((
+                        g.id | YELLOW_DECISION_TAG,
+                        m.path.clone(),
+                        Decision::Undecided,
+                    ));
+                }
+            }
+        }
+        let before = self.yellow_decisions.len();
+        if let Some(sess) = &mut self.session
+            && !rows.is_empty()
+        {
+            sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
+        }
+        self.yellow_decisions
+            .retain(|(gid, _), _| !target_gids.contains(gid));
+        Ok(before.saturating_sub(self.yellow_decisions.len()))
+    }
+
     pub fn select_folder_pair(&mut self, idx: usize) -> bool {
         if idx >= self.folder_pairs.len() {
             return false;
@@ -1532,6 +1714,27 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
         g.id = (i + 1) as u64;
     }
     groups
+}
+
+/// Quality ranking tuple for Yellow `Auto: keep best` (higher is better):
+/// 1. Pixel area (`width * height`) — keeps higher resolution.
+/// 2. Lossless container tier (`PNG`/`BMP`/`TIFF` > `WebP`/`AVIF`/`HEIF`/`GIF` > `JPEG`).
+/// 3. File size in bytes — keeps larger / less compressed copy.
+/// 4. Oldest modification time (`u64::MAX - mtime`) — keeps original on equal quality.
+#[must_use]
+pub fn yellow_quality_rank(
+    meta: Option<&CopyMetadata>,
+    size: u64,
+    mtime: Option<u64>,
+) -> (u64, u8, u64, u64) {
+    let pixels = meta.map_or(0, |cm| u64::from(cm.width) * u64::from(cm.height));
+    let fmt_tier = match meta.and_then(|cm| cm.format_label) {
+        Some("png" | "bmp" | "tiff") => 2,
+        Some("webp" | "avif" | "heif" | "gif") => 1,
+        _ => 0,
+    };
+    let oldest = mtime.map_or(0, |t| u64::MAX - t);
+    (pixels, fmt_tier, size, oldest)
 }
 
 /// Flattens a [`YellowGroup`]'s members into [`FlatCopySlot`]s with cached file size, mtime,
@@ -2561,7 +2764,7 @@ mod tests {
             cell_bias: Some(0.0372),
             frame_mean: Some(0.018),
             frame_p99: Some(0.11),
-            frame_max: Some(0.32),
+            frame_max: Some(0.14),
             frame_glob_bias: Some(0.008),
             crop_ncc: None,
             crop_cover: None,
@@ -2570,5 +2773,84 @@ mod tests {
             reviewed: false,
         };
         assert_eq!(uniform_reenc.category(), YellowCategory::NearIdentical);
+
+        // Micro facial/accessory edit (glasses on/off or mouth open/closed: cell_err=0.0216,
+        // max=0.45, p99=0.03, mean=0.002) previously saved as `near_identical` must re-evaluate
+        // straight to `Variant` so it never enters bulk Near-identical auto-selection.
+        let micro_glasses = StoredYellowAlert {
+            id: 23,
+            class: "near_identical".into(),
+            hash_a_hex: "aa".repeat(32),
+            hash_b_hex: "33".repeat(32),
+            rep_a: PathBuf::from(r"F:\lib\face_plain.png"),
+            rep_b: PathBuf::from(r"F:\lib\face_glasses.png"),
+            orient: 0,
+            blocking_attrs: Vec::new(),
+            sscd_cosine: Some(0.99),
+            phash_best8: 1,
+            cell_err: Some(0.0216),
+            cell_bias: Some(0.0165),
+            frame_mean: Some(0.002),
+            frame_p99: Some(0.03),
+            frame_max: Some(0.45),
+            frame_glob_bias: Some(0.002),
+            crop_ncc: None,
+            crop_cover: None,
+            reasons: vec!["near_identical(cell_err=0.0216,bias=0.0165)".into()],
+            from_unmerged_green: false,
+            reviewed: false,
+        };
+        assert_eq!(micro_glasses.category(), YellowCategory::Variant);
+
+        // Verify Yellow bulk `apply_yellow_auto_select_best` keeps higher resolution / larger file
+        // strictly inside the requested Yellow category and `clear_yellow_decisions` respects scope.
+        ws.clear_yellow_decisions(None).unwrap();
+        assert_eq!(ws.pending_yellow_discard_counts().0, 0);
+        ws.metadata_cache.insert(
+            path_key(Path::new(r"F:\lib\near_a.jpg")),
+            Some(CopyMetadata {
+                format_label: Some("jpeg"),
+                width: 1200,
+                height: 1600,
+                ..CopyMetadata::default()
+            }),
+        );
+        ws.metadata_cache.insert(
+            path_key(Path::new(r"F:\lib\near_b.png")),
+            Some(CopyMetadata {
+                format_label: Some("png"),
+                width: 2400,
+                height: 3200,
+                ..CopyMetadata::default()
+            }),
+        );
+        ws.file_size_cache
+            .insert(path_key(Path::new(r"F:\lib\near_a.jpg")), Some(300_000));
+        ws.file_size_cache
+            .insert(path_key(Path::new(r"F:\lib\near_b.png")), Some(2_400_000));
+        let (grps, disc) = ws
+            .apply_yellow_auto_select_best(YellowCategory::NearIdentical)
+            .unwrap();
+        assert_eq!((grps, disc), (1, 1));
+        let near_gid = ws.yellow_groups[0].id;
+        assert_eq!(
+            ws.yellow_decisions
+                .get(&(near_gid, path_key(Path::new(r"F:\lib\near_b.png")))),
+            Some(&Decision::Keep)
+        );
+        assert_eq!(
+            ws.yellow_decisions
+                .get(&(near_gid, path_key(Path::new(r"F:\lib\near_a.jpg")))),
+            Some(&Decision::Discard)
+        );
+        assert_eq!(ws.pending_yellow_discard_counts(), (1, 300_000));
+        // Variant group must remain completely untouched by NearIdentical bulk selection.
+        let var_gid = ws.yellow_groups[1].id;
+        assert!(ws.yellow_decisions.keys().all(|&(gid, _)| gid != var_gid));
+        let cleared = ws
+            .clear_yellow_decisions(Some(YellowCategory::NearIdentical))
+            .unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(ws.pending_yellow_discard_counts().0, 0);
     }
 }

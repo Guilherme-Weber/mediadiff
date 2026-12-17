@@ -214,15 +214,14 @@ pub struct StoredYellowAlert {
 
 impl StoredYellowAlert {
     /// Classifies this alert into one of the four Yellow review categories, honoring explicit
-    /// persisted classes (`near_identical`, `variant`, `similar`) and refining `edited` / legacy
+    /// persisted classes (`variant`, `similar`) and refining `near_identical` / `edited` / legacy
     /// records so both freshly scanned and previously saved SQLite sessions benefit immediately.
     #[must_use]
     pub fn category(&self) -> YellowCategory {
         match self.class.as_str() {
-            "near_identical" => YellowCategory::NearIdentical,
             "variant" => YellowCategory::Variant,
             "similar" => YellowCategory::Similar,
-            _ => {
+            cls => {
                 if self.crop_ncc.is_some() {
                     return YellowCategory::Edited;
                 }
@@ -236,30 +235,38 @@ impl StoredYellowAlert {
                 if self.blocking_attrs.is_empty()
                     && let Some(ce) = self.cell_err
                 {
-                    let p99_ok = self.frame_p99.is_none_or(|p| p <= 0.15);
-                    if ce <= 0.025 && p99_ok {
-                        return YellowCategory::NearIdentical;
-                    }
-                    if let Some(mn) = self.frame_mean
-                        && ce <= 0.045
-                        && mn <= 0.030
-                        && p99_ok
-                        && (ce / mn.max(1e-4)) < 3.5
-                    {
-                        return YellowCategory::NearIdentical;
-                    }
+                    // Check localized variants (including micro facial/accessory edits such as
+                    // glasses or mouth changes) BEFORE `NearIdentical`.
                     if let (Some(mn), Some(gb)) = (self.frame_mean, self.frame_glob_bias) {
-                        if ce >= 0.04
-                            && mn <= 0.05
-                            && (ce / mn.max(1e-4)) >= 4.0
-                            && (gb / ce) <= 0.25
+                        let rat = ce / mn.max(1e-4);
+                        let gb_r = gb / ce.max(1e-4);
+                        let mx = self.frame_max.unwrap_or(0.0);
+                        let p99 = self.frame_p99.unwrap_or(0.0);
+                        let mp = mx / p99.max(1e-4);
+                        let big_var = ce >= 0.04 && mn <= 0.05 && rat >= 4.0 && gb_r <= 0.25;
+                        let micro_spike = mx >= 0.18 && mp >= 3.0 && mn <= 0.03 && gb_r <= 0.35;
+                        let micro_cell =
+                            ce >= 0.008 && mn <= 0.015 && rat >= 6.0 && mx >= 0.10 && gb_r <= 0.25;
+                        if big_var || micro_spike || micro_cell {
+                            return YellowCategory::Variant;
+                        }
+                        if mx < 0.20
+                            && p99 <= 0.15
+                            && ((ce <= 0.025 && rat < 6.0)
+                                || (ce <= 0.045 && mn <= 0.030 && rat < 3.5))
+                        {
+                            return YellowCategory::NearIdentical;
+                        }
+                    } else {
+                        // Legacy session without persisted `frame_mean`/`frame_max`.
+                        if cls == "near_identical" || ce <= 0.025 {
+                            return YellowCategory::NearIdentical;
+                        }
+                        if (0.04..=0.30).contains(&ce)
+                            && self.reasons.iter().any(|r| r.starts_with("visual_diff("))
                         {
                             return YellowCategory::Variant;
                         }
-                    } else if (0.04..=0.30).contains(&ce)
-                        && self.reasons.iter().any(|r| r.starts_with("visual_diff("))
-                    {
-                        return YellowCategory::Variant;
                     }
                 }
                 if self.reasons.iter().any(|r| r == "same_pixels")

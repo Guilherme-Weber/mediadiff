@@ -490,6 +490,137 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn auto_select_yellow_best(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() || self.active_tab != NavTab::Yellow {
+            return;
+        }
+        let target_cat = self
+            .ws
+            .yellow_filter
+            .unwrap_or(YellowCategory::NearIdentical);
+        let uncached = self.ws.uncached_yellow_category_paths(target_cat);
+        let lang = self.ws.lang;
+        let labels = i18n::labels(lang);
+        let cat_lbl = match target_cat {
+            YellowCategory::NearIdentical => labels.badge_near_identical,
+            YellowCategory::Variant => labels.badge_variant,
+            YellowCategory::Edited => labels.badge_edited,
+            YellowCategory::Similar => labels.badge_similar,
+        };
+        if uncached.is_empty() {
+            match self.ws.apply_yellow_auto_select_best(target_cat) {
+                Ok((groups, disc)) => {
+                    self.clear_error();
+                    self.refresh_cached_counts();
+                    self.status_text = if lang == Lang::PtBr {
+                        format!(
+                            "Auto-seleção aplicada em {cat_lbl}: {disc} cópia(s) marcada(s) em {groups} grupo(s) (maior resolução/tamanho mantido)."
+                        )
+                    } else {
+                        format!(
+                            "Auto-selection applied in {cat_lbl}: {disc} copy/copies marked across {groups} group(s) (highest resolution/size kept)."
+                        )
+                    };
+                }
+                Err(e) => self.set_error(e),
+            }
+            cx.notify();
+            return;
+        }
+
+        self.clear_error();
+        self.busy_action = true;
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!(
+                "Lendo resolução/tamanho de {} arquivo(s) em {cat_lbl}...",
+                uncached.len()
+            )
+        } else {
+            format!(
+                "Inspecting resolution/size of {} file(s) in {cat_lbl}...",
+                uncached.len()
+            )
+        };
+        cx.notify();
+
+        type MetaRow = (String, Option<u64>, Option<u64>, Option<CopyMetadata>);
+        cx.spawn(async move |this, cx| {
+            let rows: Vec<MetaRow> = cx
+                .background_executor()
+                .spawn(async move {
+                    uncached
+                        .into_iter()
+                        .map(|mp| {
+                            let mt = workspace::file_mtime_secs(&mp);
+                            let sz = std::fs::metadata(&mp).ok().map(|m| m.len());
+                            let cm = header::inspect_file_metadata(&mp);
+                            (path_key(&mp), mt, sz, cm)
+                        })
+                        .collect()
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                view.busy_visible = false;
+                for (k, mt, sz, cm) in rows {
+                    view.ws.mtime_cache.insert(k.clone(), mt);
+                    view.ws.file_size_cache.insert(k.clone(), sz);
+                    view.ws.metadata_cache.insert(k, cm);
+                }
+                match view.ws.apply_yellow_auto_select_best(target_cat) {
+                    Ok((groups, disc)) => {
+                        view.clear_error();
+                        view.refresh_cached_counts();
+                        view.refresh_active_flat();
+                        view.render_zoomed_from_cache();
+                        view.status_text = if lang == Lang::PtBr {
+                            format!(
+                                "Auto-seleção aplicada em {cat_lbl}: {disc} cópia(s) marcada(s) em {groups} grupo(s) (maior resolução/tamanho mantido)."
+                            )
+                        } else {
+                            format!(
+                                "Auto-selection applied in {cat_lbl}: {disc} copy/copies marked across {groups} group(s) (highest resolution/size kept)."
+                            )
+                        };
+                    }
+                    Err(e) => view.set_error(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_active_selection(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let lang = self.ws.lang;
+        let res = match self.active_tab {
+            NavTab::Green => self.ws.clear_green_decisions(),
+            NavTab::Yellow => self.ws.clear_yellow_decisions(self.ws.yellow_filter),
+            _ => return,
+        };
+        match res {
+            Ok(cleared) => {
+                self.clear_error();
+                self.refresh_cached_counts();
+                self.status_text = if lang == Lang::PtBr {
+                    format!("Seleção limpa ({cleared} marcação(ões) removida(s)).")
+                } else {
+                    format!("Selection cleared ({cleared} mark(s) removed).")
+                };
+            }
+            Err(e) => self.set_error(e),
+        }
+        cx.notify();
+    }
+
     fn execute_action(&mut self, action: ActionKind, cx: &mut Context<Self>) {
         if self.busy_active() {
             return;
@@ -1653,6 +1784,38 @@ impl WorkspaceView {
                         .disabled(busy || !has_greens)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.auto_select_best(cx);
+                        })),
+                );
+            } else {
+                let target_cat = self
+                    .ws
+                    .yellow_filter
+                    .unwrap_or(YellowCategory::NearIdentical);
+                let cat_counts = self.ws.yellow_category_counts();
+                let (cat_lbl, cat_count) = match target_cat {
+                    YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
+                    YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
+                    YellowCategory::Edited => (labels.badge_edited, cat_counts[2]),
+                    YellowCategory::Similar => (labels.badge_similar, cat_counts[3]),
+                };
+                left = left.child(
+                    Button::new("cmd-auto-yellow-best")
+                        .small()
+                        .label(format!("{} ({cat_lbl})", labels.btn_auto_best))
+                        .disabled(busy || cat_count == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.auto_select_yellow_best(cx);
+                        })),
+                );
+            }
+            if pending_files > 0 {
+                left = left.child(
+                    Button::new("cmd-clear-selection")
+                        .small()
+                        .label(labels.btn_clear_selection)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_active_selection(cx);
                         })),
                 );
             }
