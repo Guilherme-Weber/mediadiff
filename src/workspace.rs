@@ -437,7 +437,10 @@ impl ReviewWorkspace {
             .yellow_groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| self.yellow_filter.is_none_or(|f| g.category == f))
+            .filter(|(_, g)| match self.yellow_filter {
+                None => g.category != YellowCategory::Unrelated,
+                Some(f) => g.category == f,
+            })
             .map(|(i, _)| i)
             .collect();
         self.selected_yellow = (!self.filtered_yellow_indices.is_empty()).then_some(0);
@@ -456,15 +459,16 @@ impl ReviewWorkspace {
         self.rebuild_filtered_yellow_indices();
     }
 
-    /// Returns `[NearIdentical, Variant, Similar]` counts across `yellow_groups`.
+    /// Returns `[NearIdentical, Variant, Similar, Unrelated]` counts across `yellow_groups`.
     #[must_use]
-    pub fn yellow_category_counts(&self) -> [usize; 3] {
-        let mut counts = [0usize; 3];
+    pub fn yellow_category_counts(&self) -> [usize; 4] {
+        let mut counts = [0usize; 4];
         for g in &self.yellow_groups {
             match g.category {
                 YellowCategory::NearIdentical => counts[0] += 1,
                 YellowCategory::Variant => counts[1] += 1,
                 YellowCategory::Similar => counts[2] += 1,
+                YellowCategory::Unrelated => counts[3] += 1,
             }
         }
         counts
@@ -1497,7 +1501,7 @@ impl ReviewWorkspace {
         Ok(self.undo_batch_from_manifest(backend, batch_id, &manifest))
     }
 
-    /// Records a computed [`CropMatch`] for `alert_id` in workspace state and SQLite.
+    /// Records an on-demand [`CropMatch`] for `alert_id` in workspace state and SQLite.
     ///
     /// # Errors
     /// Returns an error if persisting the crop to SQLite fails.
@@ -1508,6 +1512,95 @@ impl ReviewWorkspace {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Collects unreviewed live Yellow alerts in `category` ready for off-thread local VLM review.
+    ///
+    /// Returns `(alert_id, hash_a_hex, hash_b_hex, rep_a, rep_b, mode)` tuples, skipping alerts
+    /// that already carry a persisted `ai_reason` so cancelled runs resume cleanly.
+    #[must_use]
+    pub fn collect_ai_review_targets(
+        &self,
+        category: YellowCategory,
+    ) -> Vec<(u64, String, String, PathBuf, PathBuf, crate::ai::AiPairMode)> {
+        let mut out = Vec::new();
+        for al in &self.yellow_alerts {
+            if al.category() != category || al.ai_reason.is_some() {
+                continue;
+            }
+            if self.disposed_keys.contains(&path_key(&al.rep_a))
+                || self.disposed_keys.contains(&path_key(&al.rep_b))
+            {
+                continue;
+            }
+            let mode = if al.base_category() == YellowCategory::Similar {
+                crate::ai::AiPairMode::SimilarSemantic
+            } else {
+                crate::ai::AiPairMode::AlignedExplain
+            };
+            out.push((
+                al.id,
+                al.hash_a_hex.clone(),
+                al.hash_b_hex.clone(),
+                al.rep_a.clone(),
+                al.rep_b.clone(),
+                mode,
+            ));
+        }
+        out
+    }
+
+    /// Applies one local-VLM [`crate::ai::AiVerdict`] to `alert_id` in memory and SQLite.
+    ///
+    /// Returns `Ok(true)` if the alert's effective [`YellowCategory`] changed.
+    ///
+    /// # Errors
+    /// Returns an error if persisting the verdict to SQLite fails.
+    pub fn apply_ai_verdict(
+        &mut self,
+        alert_id: u64,
+        verdict: &crate::ai::AiVerdict,
+    ) -> Result<bool, String> {
+        let Some(al) = self.yellow_alerts.iter_mut().find(|a| a.id == alert_id) else {
+            return Ok(false);
+        };
+        let prev_cat = al.category();
+        al.ai_class = Some(verdict.class.label().to_owned());
+        al.ai_confidence = Some(verdict.confidence);
+        al.ai_reason = Some(verdict.reason.clone());
+        al.ai_model = Some(verdict.model.clone());
+        let changed = al.category() != prev_cat;
+        if let Some(sess) = &mut self.session {
+            sess.update_alert_ai_verdict(alert_id, verdict)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(changed)
+    }
+
+    /// Rebuilds [`Self::yellow_groups`] after AI re-classification while preserving every
+    /// pending `Keep`/`Discard` decision mapped by physical `path_key`.
+    pub fn rebuild_yellow_groups_preserving_decisions(&mut self) {
+        let discard_pks = self.yellow_discard_keys();
+        let keep_pks: HashSet<String> = self
+            .yellow_decisions
+            .iter()
+            .filter(|&(_, &d)| d == Decision::Keep)
+            .map(|((_, pk), _)| pk.clone())
+            .collect();
+        self.yellow_groups = build_yellow_groups(&self.yellow_alerts);
+        let mut rebuilt = HashMap::new();
+        for g in &self.yellow_groups {
+            for m in &g.members {
+                let pk = path_key(&m.path);
+                if discard_pks.contains(&pk) {
+                    rebuilt.insert((g.id, pk), Decision::Discard);
+                } else if keep_pks.contains(&pk) {
+                    rebuilt.insert((g.id, pk), Decision::Keep);
+                }
+            }
+        }
+        self.yellow_decisions = rebuilt;
+        self.rebuild_filtered_yellow_indices();
     }
 
     /// Returns `(alert_id, left_path, right_path, orient)` for the currently selected Yellow pair.
@@ -1739,12 +1832,13 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
     }
     let mut groups: Vec<YellowGroup> = Vec::new();
 
-    // Cluster within each YellowCategory so NearIdentical, Variant, and Similar stay cleanly
-    // separated for filtering and review.
+    // Cluster within each YellowCategory so NearIdentical, Variant, Similar, and AI-filtered
+    // Unrelated stay cleanly separated for filtering and review.
     for cat in [
         YellowCategory::NearIdentical,
         YellowCategory::Variant,
         YellowCategory::Similar,
+        YellowCategory::Unrelated,
     ] {
         let cat_alerts: Vec<&StoredYellowAlert> =
             alerts.iter().filter(|a| a.category() == cat).collect();
@@ -1835,13 +1929,21 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
                 covered_alerts.insert(al.id);
                 alert_ids.push(al.id);
                 all_reviewed &= al.reviewed;
+                let mut reasons = Vec::with_capacity(al.reasons.len() + 1);
+                if let Some(ai_r) = &al.ai_reason
+                    && !ai_r.is_empty()
+                {
+                    let pct = (al.ai_confidence.unwrap_or(0.0) * 100.0).round() as u32;
+                    reasons.push(format!("[AI {pct}%] {ai_r}"));
+                }
+                reasons.extend(al.reasons.iter().cloned());
                 members.push(YellowGroupMember {
                     content_hash_hex: oh.to_owned(),
                     path: op.to_path_buf(),
                     alert_id: Some(al.id),
                     category: cat,
                     orient: al.orient,
-                    reasons: al.reasons.clone(),
+                    reasons,
                     sscd_cosine: al.sscd_cosine,
                     cell_err: al.cell_err,
                     cell_bias: al.cell_bias,
@@ -1875,6 +1977,14 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
             if covered_alerts.contains(&al.id) {
                 continue;
             }
+            let mut edge_reasons = Vec::with_capacity(al.reasons.len() + 1);
+            if let Some(ai_r) = &al.ai_reason
+                && !ai_r.is_empty()
+            {
+                let pct = (al.ai_confidence.unwrap_or(0.0) * 100.0).round() as u32;
+                edge_reasons.push(format!("[AI {pct}%] {ai_r}"));
+            }
+            edge_reasons.extend(al.reasons.iter().cloned());
             groups.push(YellowGroup {
                 id: 0,
                 category: cat,
@@ -1897,7 +2007,7 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
                         alert_id: Some(al.id),
                         category: cat,
                         orient: al.orient,
-                        reasons: al.reasons.clone(),
+                        reasons: edge_reasons,
                         sscd_cosine: al.sscd_cosine,
                         cell_err: al.cell_err,
                         cell_bias: al.cell_bias,
@@ -1985,6 +2095,7 @@ pub fn flatten_yellow_group_copies(
         YellowCategory::NearIdentical => labels.badge_near_identical,
         YellowCategory::Variant => labels.badge_variant,
         YellowCategory::Similar => labels.badge_similar,
+        YellowCategory::Unrelated => labels.badge_unrelated,
     };
     let oldest_tag = if lang == Lang::PtBr {
         " ★ mais antiga"
@@ -2844,6 +2955,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: None,
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.2923,bias=0.0334)".into()],
@@ -2873,6 +2988,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: None,
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.2500,bias=0.0300)".into()],
@@ -2902,6 +3021,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: None,
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
@@ -2915,7 +3038,7 @@ mod tests {
         // Legacy sessions classify `#3` (`0.0050/0.0048`) as NearIdentical and `#1,#2` (`0.2923/0.0334`)
         // as Variant, clustering `193 v1`, `193 v2`, `193 v4` into one 3-member Yellow group!
         assert_eq!(ws.yellow_groups.len(), 2);
-        assert_eq!(ws.yellow_category_counts(), [1, 1, 0]);
+        assert_eq!(ws.yellow_category_counts(), [1, 1, 0, 0]);
         assert_eq!(ws.yellow_groups[0].category, YellowCategory::NearIdentical);
         assert_eq!(ws.yellow_groups[1].category, YellowCategory::Variant);
         assert_eq!(ws.yellow_groups[1].members.len(), 3);
@@ -2977,6 +3100,10 @@ mod tests {
             tone_cell_err: None,
             frame_grad_cos: None,
             geom_inliers: None,
+            ai_class: None,
+            ai_confidence: None,
+            ai_reason: None,
+            ai_model: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["visual_diff(cell_err=0.7453,bias=0.7453)".into()],
@@ -3008,6 +3135,10 @@ mod tests {
             tone_cell_err: None,
             frame_grad_cos: None,
             geom_inliers: None,
+            ai_class: None,
+            ai_confidence: None,
+            ai_reason: None,
+            ai_model: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["blocking_attr:alpha".into(), "sscd=0.532".into()],
@@ -3054,6 +3185,10 @@ mod tests {
             tone_cell_err: None,
             frame_grad_cos: None,
             geom_inliers: None,
+            ai_class: None,
+            ai_confidence: None,
+            ai_reason: None,
+            ai_model: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["visual_diff(cell_err=0.0376,bias=0.0372)".into()],
@@ -3088,6 +3223,10 @@ mod tests {
             tone_cell_err: None,
             frame_grad_cos: None,
             geom_inliers: None,
+            ai_class: None,
+            ai_confidence: None,
+            ai_reason: None,
+            ai_model: None,
             crop_ncc: None,
             crop_cover: None,
             reasons: vec!["near_identical(cell_err=0.0216,bias=0.0165)".into()],
@@ -3239,6 +3378,10 @@ mod tests {
                 tone_cell_err: Some(0.008),
                 frame_grad_cos: Some(0.999),
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["near_identical(cell_err=0.0080,bias=0.0040)".into()],
@@ -3268,6 +3411,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: Some(0.75),
                 geom_inliers: Some(180),
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["variant(geom=180,scale=1.00)".into()],
@@ -3297,6 +3444,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: Some(0.75),
                 geom_inliers: Some(180),
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["variant(geom=180,scale=1.00)".into()],
@@ -3334,6 +3485,206 @@ mod tests {
         assert!(
             ws.set_yellow_member_decision(b_idx, Decision::Discard)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn ai_verdict_refines_similar_without_downgrading_near_or_variant() {
+        let mk = |id: u64,
+                  class: &str,
+                  a: &str,
+                  b: &str,
+                  geom: Option<u32>,
+                  cell_err: Option<f32>,
+                  frame_mean: Option<f32>| StoredYellowAlert {
+            id,
+            class: class.into(),
+            hash_a_hex: format!("{id:064x}"),
+            hash_b_hex: format!("{:064x}", id + 1000),
+            rep_a: PathBuf::from(a),
+            rep_b: PathBuf::from(b),
+            orient: 0,
+            blocking_attrs: Vec::new(),
+            sscd_cosine: Some(0.75),
+            phash_best8: 16,
+            cell_err,
+            cell_bias: None,
+            frame_mean,
+            frame_p99: None,
+            frame_max: None,
+            frame_glob_bias: None,
+            tone_mean: None,
+            tone_p99: None,
+            tone_max: None,
+            tone_cell_err: None,
+            frame_grad_cos: None,
+            geom_inliers: geom,
+            ai_class: None,
+            ai_confidence: None,
+            ai_reason: None,
+            ai_model: None,
+            crop_ncc: None,
+            crop_cover: None,
+            reasons: vec![format!("{class}(sscd=0.750)")],
+            from_unmerged_green: false,
+            reviewed: false,
+        };
+
+        let mut ws = ReviewWorkspace::new(&WorkspaceConfig {
+            cache_path: PathBuf::from("test-cache.sqlite"),
+            model_path: None,
+            session_path: None,
+            lang: Lang::En,
+        });
+        ws.yellow_alerts = vec![
+            mk(
+                1,
+                "similar",
+                r"F:\lib\u1.jpg",
+                r"F:\lib\u2.jpg",
+                None,
+                None,
+                None,
+            ),
+            mk(
+                2,
+                "similar",
+                r"F:\lib\c1.jpg",
+                r"F:\lib\c2.jpg",
+                None,
+                None,
+                None,
+            ),
+            mk(
+                3,
+                "similar",
+                r"F:\lib\p1.jpg",
+                r"F:\lib\p2.jpg",
+                None,
+                None,
+                None,
+            ),
+            mk(
+                4,
+                "similar",
+                r"F:\lib\l1.jpg",
+                r"F:\lib\l2.jpg",
+                None,
+                None,
+                None,
+            ),
+            mk(
+                5,
+                "near_identical",
+                r"F:\lib\n1.jpg",
+                r"F:\lib\n2.jpg",
+                None,
+                Some(0.01),
+                Some(0.004),
+            ),
+            mk(
+                6,
+                "variant",
+                r"F:\lib\v1.jpg",
+                r"F:\lib\v2.jpg",
+                Some(180),
+                Some(0.30),
+                Some(0.08),
+            ),
+        ];
+        ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
+        ws.rebuild_filtered_yellow_indices();
+        assert_eq!(ws.yellow_category_counts(), [1, 1, 4, 0]);
+        assert_eq!(
+            ws.collect_ai_review_targets(YellowCategory::Similar).len(),
+            4
+        );
+
+        // Pre-mark one member in NearIdentical so we verify decision preservation across rebuild.
+        ws.set_yellow_filter(Some(YellowCategory::NearIdentical));
+        ws.set_yellow_member_decision(1, Decision::Discard).unwrap();
+        assert_eq!(ws.pending_yellow_discard_counts().0, 1);
+
+        let verdict = |class, confidence, reason: &str| crate::ai::AiVerdict {
+            class,
+            confidence,
+            reason: reason.into(),
+            model: "qwen3-vl-8b".into(),
+            prompt_version: 1,
+        };
+
+        // 1: Similar + Unrelated (0.95) -> Unrelated (hidden from All, shown in Unrelated filter).
+        assert!(
+            ws.apply_ai_verdict(
+                1,
+                &verdict(crate::ai::AiClass::Unrelated, 0.95, "Different characters")
+            )
+            .unwrap()
+        );
+        // 2: Similar + SameArtworkVariant (0.92) -> promoted to Variant.
+        assert!(
+            ws.apply_ai_verdict(
+                2,
+                &verdict(
+                    crate::ai::AiClass::SameArtworkVariant,
+                    0.92,
+                    "Cropped version of same art"
+                )
+            )
+            .unwrap()
+        );
+        // 3: Similar + SameCharacterDiffPose (0.95) -> stays Similar with [AI 95%] reason.
+        assert!(
+            !ws.apply_ai_verdict(
+                3,
+                &verdict(
+                    crate::ai::AiClass::SameCharacterDiffPose,
+                    0.95,
+                    "Front vs back pose"
+                )
+            )
+            .unwrap()
+        );
+        // 4: Similar + Unrelated with low confidence (0.50 < 0.70) -> stays Similar.
+        assert!(
+            !ws.apply_ai_verdict(
+                4,
+                &verdict(crate::ai::AiClass::Unrelated, 0.50, "Uncertain")
+            )
+            .unwrap()
+        );
+        // 5 & 6: ADR 0003 authority invariant — AI NEVER downgrades NearIdentical or RANSAC Variant.
+        assert!(
+            !ws.apply_ai_verdict(
+                5,
+                &verdict(crate::ai::AiClass::Unrelated, 0.99, "Hallucination")
+            )
+            .unwrap()
+        );
+        assert!(
+            !ws.apply_ai_verdict(
+                6,
+                &verdict(crate::ai::AiClass::Unrelated, 0.99, "Hallucination")
+            )
+            .unwrap()
+        );
+
+        ws.rebuild_yellow_groups_preserving_decisions();
+        assert_eq!(ws.yellow_category_counts(), [1, 2, 2, 1]);
+        // Pending Discard on NearIdentical survived the rebuild.
+        assert_eq!(ws.pending_yellow_discard_counts().0, 1);
+        // `All` filter excludes `Unrelated` (1 + 2 + 2 = 5 active groups).
+        ws.set_yellow_filter(None);
+        assert_eq!(ws.filtered_yellow_indices.len(), 5);
+        // `Unrelated` filter shows the 1 demoted group with its `[AI 95%]` reason.
+        ws.set_yellow_filter(Some(YellowCategory::Unrelated));
+        assert_eq!(ws.filtered_yellow_indices.len(), 1);
+        let unrel_group = ws.active_yellow_group().unwrap();
+        assert!(unrel_group.members[1].reasons[0].starts_with("[AI 95%] Different characters"));
+        // All 4 originally Similar alerts now have `ai_reason` so re-collecting skips them.
+        assert!(
+            ws.collect_ai_review_targets(YellowCategory::Similar)
+                .is_empty()
         );
     }
 }

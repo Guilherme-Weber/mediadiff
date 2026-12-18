@@ -83,6 +83,55 @@ pub fn render_settings_page(
         view.update_status.clone()
     };
 
+    let llama_running = view.managed_llama.lock().is_ok_and(|g| g.is_some());
+    let (ai_status_line, ai_bundle_line, has_local_bundle) = match &view.ai_status {
+        Some(st) => {
+            let conn = if st.reachable {
+                let m = st.active_model.as_deref().unwrap_or("local VLM");
+                if lang == Lang::PtBr {
+                    format!("Conectado ({}) — modelo: {m}", st.endpoint)
+                } else {
+                    format!("Connected ({}) — model: {m}", st.endpoint)
+                }
+            } else {
+                format!("Offline ({}) — {}", st.endpoint, st.detail)
+            };
+            let bundle = match &st.local_bundle {
+                Some(b) => {
+                    let name = b
+                        .model_path
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    if lang == Lang::PtBr {
+                        format!(
+                            "Pacote local pronto: {name} (auto-inicia ao clicar em Revisar com IA)"
+                        )
+                    } else {
+                        format!("Local bundle ready: {name} (auto-starts on AI review)")
+                    }
+                }
+                None => {
+                    if lang == Lang::PtBr {
+                        "Nenhum llama-server.exe + GGUF encontrado em vlm\\ (use Ollama/LM Studio ou coloque o pacote portátil em vlm\\).".to_owned()
+                    } else {
+                        "No local llama-server.exe + GGUF found in vlm\\ (use Ollama/LM Studio or place portable bundle in vlm\\).".to_owned()
+                    }
+                }
+            };
+            (conn, bundle, st.local_bundle.is_some())
+        }
+        None => (
+            if lang == Lang::PtBr {
+                format!("Endpoint: {} (verificando...)", view.ai_config.endpoint)
+            } else {
+                format!("Endpoint: {} (checking...)", view.ai_config.endpoint)
+            },
+            String::new(),
+            false,
+        ),
+    };
+    let ep_now = view.ai_config.endpoint.as_str();
+
     v_flex()
         .id("settings-page-scroll")
         .flex_1()
@@ -180,6 +229,104 @@ pub fn render_settings_page(
                             })),
                     ),
             ),
+        )
+        // Local AI / VLM card (ADR 0003)
+        .child(
+            settings_card(cx)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Icon::new(IconName::Bot).small().text_color(accent))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(fg)
+                                                .child(labels.settings_ai_title),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(fg).child(ai_status_line))
+                                .children((!ai_bundle_line.is_empty()).then(|| {
+                                    div().text_xs().text_color(muted_fg).child(ai_bundle_line)
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("settings-ai-test")
+                                        .small()
+                                        .label(labels.btn_ai_test)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.test_ai_connection(cx);
+                                        })),
+                                )
+                                .children((has_local_bundle || llama_running).then(|| {
+                                    let btn = Button::new("settings-ai-toggle")
+                                        .small()
+                                        .label(if llama_running {
+                                            labels.btn_ai_stop
+                                        } else {
+                                            labels.btn_ai_start
+                                        })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_local_vlm(cx);
+                                        }));
+                                    if llama_running {
+                                        btn.danger()
+                                    } else {
+                                        btn.primary()
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            Button::new("settings-ai-preset-llama")
+                                .xsmall()
+                                .label("llama-server (:18088)")
+                                .selected(ep_now == "http://127.0.0.1:18088")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_ai_endpoint_preset("http://127.0.0.1:18088", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-ai-preset-ollama")
+                                .xsmall()
+                                .label("Ollama (:11434)")
+                                .selected(ep_now == "http://127.0.0.1:11434")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_ai_endpoint_preset("http://127.0.0.1:11434", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-ai-preset-lmstudio")
+                                .xsmall()
+                                .label("LM Studio (:1234)")
+                                .selected(ep_now == "http://127.0.0.1:1234")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_ai_endpoint_preset("http://127.0.0.1:1234", cx);
+                                })),
+                        ),
+                ),
         )
         // Updates card
         .child(

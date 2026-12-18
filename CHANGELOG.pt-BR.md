@@ -5,6 +5,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+### Adicionado
+
+- **Revisão opcional por VLM local nos alertas Amarelos (`ADR 0003`).** Adicionados cliente HTTP/1.1 compatível com OpenAI em Rust puro (zero crates novas no `Cargo.toml`, barreira de privacidade restrita a `localhost`/LAN RFC1918) e supervisor opcional de `llama-server.exe` portátil em `src/ai.rs` (com `--alias` normalizado e encerramento limpo no `Drop`). Reclassifica alertas `Parecida` sem alinhamento geométrico em `SameCharacterDiffPose` (mantido em `Parecida` com motivo `[AI XX%]` em EN ou PT-BR), `SameArtworkVariant` (promovido a `Variante`) ou `YellowCategory::Unrelated` (oculto de `Todos` sob a pílula dedicada `Sem relação`), preservando integralmente a autoridade determinística de pixel/RANSAC sobre `Verde`, `Quase idêntica` e `Variante` alinhada. Persiste vereditos em SQLite (`ai_verdicts` em `cache.sqlite` + colunas em `alerts` da sessão) para reuso em 0 ms e cancelamento retomável, com controles em Opções para `llama-server`, Ollama e LM Studio.
+
 ## [0.2.0] - 2026-12-17
 
 ### Alterado

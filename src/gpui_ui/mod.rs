@@ -126,6 +126,10 @@ pub(crate) struct WorkspaceView {
     pub(crate) cache_stats: CacheStats,
     pub(crate) model_status: String,
     pub(crate) update_status: String,
+    pub(crate) ai_config: crate::ai::AiConfig,
+    pub(crate) ai_status: Option<crate::ai::AiServerStatus>,
+    pub(crate) ai_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) managed_llama: Arc<Mutex<Option<crate::ai::ManagedLlamaServer>>>,
     pub(crate) cached_extra_bytes: u64,
     pub(crate) cached_pending: (u64, u64),
     pub(crate) cached_yellow_pending: (u64, u64),
@@ -138,6 +142,12 @@ impl Drop for WorkspaceView {
     fn drop(&mut self) {
         if let Some(flag) = &self.ws.scan_cancel {
             flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = &self.ai_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut guard) = self.managed_llama.lock() {
+            let _ = guard.take();
         }
         self.preview_gen.fetch_add(1, Ordering::Relaxed);
     }
@@ -165,6 +175,7 @@ impl WorkspaceView {
             feature_rows: 0,
         };
         let model_status = ws.model_status_text();
+        let ai_config = crate::ai::load_config(&crate::ai::default_config_path());
         let status_text = i18n::labels(opts.lang).status_ready.to_owned();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -205,6 +216,10 @@ impl WorkspaceView {
             cache_stats,
             model_status,
             update_status: String::new(),
+            ai_config,
+            ai_status: None,
+            ai_cancel: None,
+            managed_llama: Arc::new(Mutex::new(None)),
             cached_extra_bytes: 0,
             cached_pending: (0, 0),
             cached_yellow_pending: (0, 0),
@@ -214,6 +229,7 @@ impl WorkspaceView {
         };
 
         view.refresh_settings_meta_async(cx);
+        view.refresh_ai_status_async(cx);
         if let Some(sess_path) = opts.initial_session.clone() {
             view.start_session_load(sess_path, cx);
         }
@@ -223,6 +239,7 @@ impl WorkspaceView {
     pub(crate) fn busy_active(&self) -> bool {
         self.ws.loading_session
             || self.ws.scan_cancel.is_some()
+            || self.ai_cancel.is_some()
             || self.busy_action
             || self.dialog_open
     }
@@ -554,6 +571,9 @@ impl WorkspaceView {
             .ws
             .yellow_filter
             .unwrap_or(YellowCategory::NearIdentical);
+        if target_cat == YellowCategory::Unrelated {
+            return;
+        }
         let uncached = self.ws.uncached_yellow_category_paths(target_cat);
         let lang = self.ws.lang;
         let labels = i18n::labels(lang);
@@ -561,6 +581,7 @@ impl WorkspaceView {
             YellowCategory::NearIdentical => labels.badge_near_identical,
             YellowCategory::Variant => labels.badge_variant,
             YellowCategory::Similar => labels.badge_similar,
+            YellowCategory::Unrelated => labels.badge_unrelated,
         };
         if uncached.is_empty() {
             match self.ws.apply_yellow_auto_select_best(target_cat) {
@@ -1244,7 +1265,458 @@ impl WorkspaceView {
                 "Cancelling scan...".into()
             };
             cx.notify();
+            return;
         }
+        if let Some(flag) = &self.ai_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.status_text = if self.ws.lang == Lang::PtBr {
+                "Cancelando revisão com IA (vereditos concluídos ficam salvos)...".into()
+            } else {
+                "Cancelling AI review (completed verdicts stay saved)...".into()
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_ai_status_async(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.ai_config.clone();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { crate::ai::probe_server(&cfg) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn test_ai_connection(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.ai_config.clone();
+        let lang = self.ws.lang;
+        self.status_text = if lang == Lang::PtBr {
+            format!("Testando conexão com {}...", cfg.endpoint)
+        } else {
+            format!("Testing connection to {}...", cfg.endpoint)
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { crate::ai::probe_server(&cfg) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if status.reachable {
+                    view.clear_error();
+                    let m = status.active_model.as_deref().unwrap_or("local VLM");
+                    view.status_text = if lang == Lang::PtBr {
+                        format!("Servidor IA conectado ({m} em {}).", status.endpoint)
+                    } else {
+                        format!("AI server connected ({m} at {}).", status.endpoint)
+                    };
+                } else {
+                    view.status_text = if lang == Lang::PtBr {
+                        format!(
+                            "Servidor IA offline em {} ({}).",
+                            status.endpoint, status.detail
+                        )
+                    } else {
+                        format!(
+                            "AI server offline at {} ({}).",
+                            status.endpoint, status.detail
+                        )
+                    };
+                }
+                view.ai_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_ai_endpoint_preset(&mut self, endpoint: &str, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        endpoint.clone_into(&mut self.ai_config.endpoint);
+        self.ai_config.model.clear();
+        let _ = crate::ai::save_config(&crate::ai::default_config_path(), &self.ai_config);
+        self.test_ai_connection(cx);
+    }
+
+    pub(crate) fn toggle_local_vlm(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let running = self.managed_llama.lock().is_ok_and(|g| g.is_some());
+        let lang = self.ws.lang;
+        if running {
+            let handle = Arc::clone(&self.managed_llama);
+            self.busy_action = true;
+            self.status_text = if lang == Lang::PtBr {
+                "Parando servidor VLM local...".into()
+            } else {
+                "Stopping local VLM server...".into()
+            };
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Ok(mut g) = handle.lock() {
+                            let _ = g.take();
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.busy_action = false;
+                    view.status_text = if lang == Lang::PtBr {
+                        "Servidor VLM local parado.".into()
+                    } else {
+                        "Local VLM server stopped.".into()
+                    };
+                    view.refresh_ai_status_async(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(bundle) = crate::ai::discover_local_vlm(&self.ai_config) else {
+            self.set_error(if lang == Lang::PtBr {
+                "Pacote llama-server.exe + GGUF + mmproj não encontrado em vlm\\.".into()
+            } else {
+                "Local llama-server.exe + GGUF + mmproj bundle not found in vlm\\.".into()
+            });
+            cx.notify();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_cancel = Some(Arc::clone(&cancel));
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        "...".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            "Iniciando VLM local na GPU (pode levar ~8–15 s)...".into()
+        } else {
+            "Starting local VLM on GPU (~8–15 s)...".into()
+        };
+        cx.notify();
+
+        let handle = Arc::clone(&self.managed_llama);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let srv = crate::ai::ManagedLlamaServer::start(&bundle, 18088, &cancel)
+                        .map_err(|e| e.to_string())?;
+                    let ep = srv.endpoint().to_owned();
+                    let model = srv.model_name().to_owned();
+                    if let Ok(mut g) = handle.lock() {
+                        *g = Some(srv);
+                    }
+                    Ok::<_, String>((ep, model))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_cancel = None;
+                view.busy_visible = false;
+                match res {
+                    Ok((ep, model)) => {
+                        view.clear_error();
+                        view.ai_config.endpoint = ep;
+                        view.ai_config.model.clear();
+                        let _ = crate::ai::save_config(
+                            &crate::ai::default_config_path(),
+                            &view.ai_config,
+                        );
+                        view.status_text = if lang == Lang::PtBr {
+                            format!("VLM local pronto na GPU ({model}).")
+                        } else {
+                            format!("Local VLM ready on GPU ({model}).")
+                        };
+                    }
+                    Err(msg) => view.set_error(msg),
+                }
+                view.refresh_ai_status_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_ai_review_yellow(&mut self, cx: &mut Context<Self>) {
+        if self.busy_active() {
+            return;
+        }
+        let target_cat = match self.ws.yellow_filter {
+            Some(YellowCategory::Unrelated) | None => YellowCategory::Similar,
+            Some(c) => c,
+        };
+        let targets = self.ws.collect_ai_review_targets(target_cat);
+        let lang = self.ws.lang;
+        if targets.is_empty() {
+            self.status_text = if lang == Lang::PtBr {
+                "Todos os alertas vivos desta categoria já foram revisados pela IA.".into()
+            } else {
+                "All live alerts in this category have already been reviewed by AI.".into()
+            };
+            cx.notify();
+            return;
+        }
+
+        self.clear_error();
+        let total = targets.len();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_cancel = Some(Arc::clone(&cancel));
+        self.busy_visible = true;
+        self.busy_indeterminate = true;
+        self.busy_progress = 0.0;
+        "0%".clone_into(&mut self.busy_percent);
+        self.status_text = if lang == Lang::PtBr {
+            format!("Preparando revisão IA de {total} pares...")
+        } else {
+            format!("Preparing AI review of {total} pairs...")
+        };
+        cx.notify();
+
+        let cfg_init = self.ai_config.clone();
+        let cache_path = self.ws.cache_path.clone();
+        let managed_handle = Arc::clone(&self.managed_llama);
+        let (tx, rx) = crossbeam_channel::unbounded::<(
+            u64,
+            crate::ai::AiVerdict,
+            usize,
+            usize,
+            usize,
+            usize,
+        )>();
+        let prog_state: Arc<Mutex<(usize, usize, usize, String)>> = Arc::new(Mutex::new((
+            0,
+            total,
+            0,
+            if lang == Lang::PtBr {
+                "Conectando ao servidor VLM local...".into()
+            } else {
+                "Connecting to local VLM server...".into()
+            },
+        )));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let prog_poll = Arc::clone(&prog_state);
+        let done_poll = Arc::clone(&done_flag);
+        let cancel_bg = Arc::clone(&cancel);
+
+        // UI poll loop: drains newly finished verdicts into workspace + SQLite session smoothly.
+        cx.spawn(async move |this, cx| {
+            while !done_poll.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let mut batch = Vec::new();
+                while let Ok(item) = rx.try_recv() {
+                    batch.push(item);
+                }
+                let (done_n, tot_n, unrel_n, note) = prog_poll
+                    .lock()
+                    .map_or((0, total, 0, String::new()), |g| g.clone());
+                let _ = this.update(cx, |view, cx| {
+                    let mut any_cat_change = false;
+                    for (aid, verdict, _, _, _, _) in &batch {
+                        if let Ok(changed) = view.ws.apply_ai_verdict(*aid, verdict) {
+                            any_cat_change |= changed;
+                        }
+                    }
+                    if any_cat_change {
+                        view.ws.rebuild_yellow_groups_preserving_decisions();
+                        view.refresh_active_flat();
+                    }
+                    if tot_n > 0 && done_n > 0 {
+                        let frac = (done_n as f32 / tot_n as f32).clamp(0.0, 1.0);
+                        view.busy_indeterminate = false;
+                        view.busy_progress = frac;
+                        view.busy_percent = format!("{:.0}%", frac * 100.0);
+                    }
+                    if !note.is_empty() {
+                        view.status_text = note;
+                    } else if done_n > 0 {
+                        view.status_text = if lang == Lang::PtBr {
+                            format!("IA: {done_n}/{tot_n} pares ({unrel_n} sem relação)...")
+                        } else {
+                            format!("AI: {done_n}/{tot_n} pairs ({unrel_n} unrelated)...")
+                        };
+                    }
+                    cx.notify();
+                });
+                if done_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            // Final drain after worker exits.
+            let mut rest = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                rest.push(item);
+            }
+            if !rest.is_empty() {
+                let _ = this.update(cx, |view, cx| {
+                    for (aid, verdict, _, _, _, _) in rest {
+                        let _ = view.ws.apply_ai_verdict(aid, &verdict);
+                    }
+                    view.ws.rebuild_yellow_groups_preserving_decisions();
+                    view.refresh_active_flat();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let res: Result<(usize, usize, usize, usize, usize, bool), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cfg = cfg_init;
+                    let mut st = crate::ai::probe_server(&cfg);
+                    if !st.reachable
+                        && let Some(bundle) = st.local_bundle.clone()
+                    {
+                        if let Ok(mut g) = prog_state.lock() {
+                            g.3 = if lang == Lang::PtBr {
+                                "Iniciando VLM local na GPU (~8–15 s)...".into()
+                            } else {
+                                "Starting local VLM on GPU (~8–15 s)...".into()
+                            };
+                        }
+                        let srv =
+                            match crate::ai::ManagedLlamaServer::start(&bundle, 18088, &cancel_bg) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    done_flag.store(true, Ordering::Relaxed);
+                                    return Err(e.to_string());
+                                }
+                            };
+                        srv.endpoint().clone_into(&mut cfg.endpoint);
+                        cfg.model.clear();
+                        if let Ok(mut g) = managed_handle.lock() {
+                            *g = Some(srv);
+                        }
+                        st = crate::ai::probe_server(&cfg);
+                    }
+                    if !st.reachable {
+                        done_flag.store(true, Ordering::Relaxed);
+                        return Err(if lang == Lang::PtBr {
+                            format!(
+                                "Servidor IA inacessível em {}. Inicie Ollama/LM Studio ou coloque o pacote portátil em vlm\\.",
+                                cfg.endpoint
+                            )
+                        } else {
+                            format!(
+                                "AI server unreachable at {}. Start Ollama/LM Studio or place portable bundle in vlm\\.",
+                                cfg.endpoint
+                            )
+                        });
+                    }
+                    if cfg.model.trim().is_empty()
+                        && let Some(m) = st.active_model
+                    {
+                        cfg.model = m;
+                    }
+
+                    let mut cache = crate::cache::Cache::open(&cache_path).ok();
+                    let lang_code = lang.code();
+                    let mut done_n = 0usize;
+                    let mut cached_n = 0usize;
+                    let mut unrelated_n = 0usize;
+                    let mut variant_n = 0usize;
+                    let mut same_char_n = 0usize;
+                    let mut cancelled = false;
+
+                    for (aid, ha, hb, pa, pb, mode) in targets {
+                        if cancel_bg.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break;
+                        }
+                        let verdict = if let Some(c) = cache.as_ref()
+                            && !cfg.model.is_empty()
+                            && let Ok(Some(hit)) = c.get_ai_verdict(
+                                &ha,
+                                &hb,
+                                &cfg.model,
+                                crate::ai::AI_PROMPT_VERSION,
+                                lang_code,
+                            ) {
+                            cached_n += 1;
+                            hit
+                        } else {
+                            match crate::ai::classify_pair(&cfg, &pa, &pb, mode, lang) {
+                                Ok(v) => {
+                                    if let Some(c) = cache.as_mut() {
+                                        let _ = c.put_ai_verdict(&ha, &hb, lang_code, &v);
+                                    }
+                                    v
+                                }
+                                Err(e) => {
+                                    if cancel_bg.load(Ordering::Relaxed) {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                    done_flag.store(true, Ordering::Relaxed);
+                                    return Err(e.to_string());
+                                }
+                            }
+                        };
+                        done_n += 1;
+                        match verdict.class {
+                            crate::ai::AiClass::Unrelated => unrelated_n += 1,
+                            crate::ai::AiClass::SameArtworkVariant => variant_n += 1,
+                            crate::ai::AiClass::SameCharacterDiffPose => same_char_n += 1,
+                            crate::ai::AiClass::NearIdentical => {}
+                        }
+                        if let Ok(mut g) = prog_state.lock() {
+                            g.0 = done_n;
+                            g.2 = unrelated_n;
+                            g.3.clear();
+                        }
+                        let _ = tx.send((aid, verdict, done_n, unrelated_n, variant_n, same_char_n));
+                    }
+                    if let Some(c) = cache.as_ref() {
+                        let _ = c.checkpoint();
+                    }
+                    done_flag.store(true, Ordering::Relaxed);
+                    Ok((done_n, cached_n, unrelated_n, variant_n, same_char_n, cancelled))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.ai_cancel = None;
+                view.busy_visible = false;
+                view.ws.rebuild_yellow_groups_preserving_decisions();
+                view.refresh_cached_counts();
+                view.refresh_active_flat();
+                view.schedule_comparer_refresh(cx);
+                match res {
+                    Ok((done_n, cached_n, unrel_n, var_n, same_n, cancelled)) => {
+                        view.clear_error();
+                        view.status_text = if lang == Lang::PtBr {
+                            format!(
+                                "IA {}: {done_n} pares ({cached_n} do cache) — {unrel_n} sem relação, {var_n} variante(s), {same_n} mesmo personagem.",
+                                if cancelled { "cancelada" } else { "concluída" }
+                            )
+                        } else {
+                            format!(
+                                "AI {}: {done_n} pairs ({cached_n} cached) — {unrel_n} unrelated, {var_n} variant(s), {same_n} same character.",
+                                if cancelled { "cancelled" } else { "complete" }
+                            )
+                        };
+                    }
+                    Err(msg) => view.set_error(msg),
+                }
+                view.refresh_ai_status_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_folder_scan(&mut self, folder: &Path, cx: &mut Context<Self>) {
@@ -1785,7 +2257,7 @@ impl WorkspaceView {
         let labels = i18n::labels(self.ws.lang);
         let theme = cx.theme();
         let busy = self.busy_active();
-        let scanning = self.ws.scan_cancel.is_some();
+        let scanning = self.ws.scan_cancel.is_some() || self.ai_cancel.is_some();
         let has_greens = !self.ws.green_groups.is_empty();
         let (pending_files, _) = if self.active_tab == NavTab::Yellow {
             self.cached_yellow_pending
@@ -1851,16 +2323,40 @@ impl WorkspaceView {
                     YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
                     YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
                     YellowCategory::Similar => (labels.badge_similar, cat_counts[2]),
+                    YellowCategory::Unrelated => (labels.badge_unrelated, cat_counts[3]),
                 };
-                left = left.child(
-                    Button::new("cmd-auto-yellow-best")
-                        .small()
-                        .label(format!("{} ({cat_lbl})", labels.btn_auto_best))
-                        .disabled(busy || cat_count == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.auto_select_yellow_best(cx);
-                        })),
-                );
+                let ai_cat = match self.ws.yellow_filter {
+                    Some(YellowCategory::Unrelated) | None => YellowCategory::Similar,
+                    Some(c) => c,
+                };
+                let (ai_lbl, ai_count) = match ai_cat {
+                    YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
+                    YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
+                    YellowCategory::Similar => (labels.badge_similar, cat_counts[2]),
+                    YellowCategory::Unrelated => (labels.badge_unrelated, cat_counts[3]),
+                };
+                left = left
+                    .child(
+                        Button::new("cmd-ai-review")
+                            .small()
+                            .primary()
+                            .label(format!("{} ({ai_lbl})", labels.btn_ai_review))
+                            .disabled(busy || ai_count == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_ai_review_yellow(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cmd-auto-yellow-best")
+                            .small()
+                            .label(format!("{} ({cat_lbl})", labels.btn_auto_best))
+                            .disabled(
+                                busy || cat_count == 0 || target_cat == YellowCategory::Unrelated,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.auto_select_yellow_best(cx);
+                            })),
+                    );
             }
             if pending_files > 0 {
                 left = left.child(
@@ -2297,6 +2793,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: None,
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["visual_diff(cell_err=0.0050,bias=0.0048)".into()],
@@ -2326,6 +2826,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: None,
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["local_variant(cell_err=0.1681,mean=0.0120)".into()],
@@ -2355,6 +2859,10 @@ mod tests {
                 tone_cell_err: None,
                 frame_grad_cos: None,
                 geom_inliers: None,
+                ai_class: None,
+                ai_confidence: None,
+                ai_reason: None,
+                ai_model: None,
                 crop_ncc: None,
                 crop_cover: None,
                 reasons: vec!["local_variant(cell_err=0.1900,mean=0.0150)".into()],
@@ -2413,7 +2921,9 @@ mod tests {
             // survivor guard, and strict isolation from Green decisions.
             this.select_tab(NavTab::Yellow, cx);
             assert_eq!(this.ws.yellow_groups.len(), 2);
-            assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0]);
+            assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0, 0]);
+            this.set_yellow_filter(Some(YellowCategory::Unrelated), cx);
+            assert_eq!(this.ws.filtered_yellow_indices.len(), 0);
             this.set_yellow_filter(Some(YellowCategory::Variant), cx);
             assert_eq!(this.ws.filtered_yellow_indices.len(), 1);
             assert_eq!(this.active_yellow_flat.len(), 3);
