@@ -5,6 +5,10 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Optional local VLM review for Yellow alerts (`ADR 0003`).** Added a pure-stdlib OpenAI-compatible HTTP/1.1 local VLM client and managed `llama-server.exe` supervisor in `src/ai.rs` (zero new crates in `Cargo.toml`, local/RFC1918 privacy boundary, `--alias` model normalization, clean `Drop` reaping). Reclassifies non-aligned `Similar` alerts into `SameCharacterDiffPose` (stays `Similar` with `[AI XX%]` reason in EN or PT-BR), `SameArtworkVariant` (promotes to `Variant`), or `YellowCategory::Unrelated` (hidden from `All` behind an explicit `Unrelated` filter pill) while strictly preserving pixel/RANSAC authority over `Green`, `Near-identical`, and structurally aligned `Variant` pairs. Persists verdicts in SQLite (`ai_verdicts` table in `cache.sqlite` + `alerts` columns in the review session) for 0 ms cache hits and resumable cancellation, with Settings controls for `llama-server`, Ollama, and LM Studio.
+
 ## [0.2.0] - 2026-12-17
 
 ### Changed

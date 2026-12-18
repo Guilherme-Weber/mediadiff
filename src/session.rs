@@ -177,6 +177,9 @@ pub enum YellowCategory {
     NearIdentical,
     Variant,
     Similar,
+    /// Pairs classified by optional local VLM review as unrelated noise (kept inspectable in their
+    /// own filter pill, excluded from active `All` alerts so nothing is silently lost).
+    Unrelated,
 }
 
 impl YellowCategory {
@@ -186,6 +189,7 @@ impl YellowCategory {
             Self::NearIdentical => "near_identical",
             Self::Variant => "variant",
             Self::Similar => "similar",
+            Self::Unrelated => "unrelated",
         }
     }
 }
@@ -225,6 +229,14 @@ pub struct StoredYellowAlert {
     pub frame_grad_cos: Option<f32>,
     #[serde(default)]
     pub geom_inliers: Option<u32>,
+    #[serde(default)]
+    pub ai_class: Option<String>,
+    #[serde(default)]
+    pub ai_confidence: Option<f32>,
+    #[serde(default)]
+    pub ai_reason: Option<String>,
+    #[serde(default)]
+    pub ai_model: Option<String>,
     pub crop_ncc: Option<f32>,
     pub crop_cover: Option<f32>,
     pub reasons: Vec<String>,
@@ -243,6 +255,33 @@ impl StoredYellowAlert {
     /// without re-scanning.
     #[must_use]
     pub fn category(&self) -> YellowCategory {
+        let base = self.base_category();
+        // Hybrid ADR 0003 authority boundary: AI never overrides `NearIdentical` or pixel/RANSAC-
+        // proven `Variant`; it refines non-aligned `Similar` pairs (promoting missed crops to
+        // `Variant` and routing unrelated noise to `Unrelated`).
+        if base == YellowCategory::Similar
+            && let Some(ai_cls) = self
+                .ai_class
+                .as_deref()
+                .and_then(crate::ai::AiClass::from_label)
+            && self
+                .ai_confidence
+                .is_some_and(|c| c >= crate::ai::AI_RECLASSIFY_MIN_CONFIDENCE)
+        {
+            return match ai_cls {
+                crate::ai::AiClass::SameArtworkVariant => YellowCategory::Variant,
+                crate::ai::AiClass::Unrelated => YellowCategory::Unrelated,
+                crate::ai::AiClass::SameCharacterDiffPose | crate::ai::AiClass::NearIdentical => {
+                    YellowCategory::Similar
+                }
+            };
+        }
+        base
+    }
+
+    /// Deterministic pixel/geometric category before optional local-VLM refinement.
+    #[must_use]
+    pub fn base_category(&self) -> YellowCategory {
         let has_geom_signals = self.frame_grad_cos.is_some() || self.geom_inliers.is_some();
         let geom_confirmed = self
             .geom_inliers
@@ -705,6 +744,40 @@ impl ReviewSession {
         Ok(())
     }
 
+    /// Persists a local-VLM [`crate::ai::AiVerdict`] onto a stored yellow alert so it survives
+    /// across UI restarts.
+    ///
+    /// # Errors
+    /// On SQLite or JSON serialization error.
+    pub fn update_alert_ai_verdict(
+        &mut self,
+        alert_id: u64,
+        verdict: &crate::ai::AiVerdict,
+    ) -> Result<(), SessionError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM yellow_alerts WHERE alert_id = ?1",
+                [alert_id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(());
+        };
+        let mut alert: StoredYellowAlert = serde_json::from_str(&json)?;
+        alert.ai_class = Some(verdict.class.label().to_owned());
+        alert.ai_confidence = Some(verdict.confidence);
+        alert.ai_reason = Some(verdict.reason.clone());
+        alert.ai_model = Some(verdict.model.clone());
+        let updated = serde_json::to_string(&alert)?;
+        self.conn.execute(
+            "UPDATE yellow_alerts SET payload_json = ?1 WHERE alert_id = ?2",
+            params![updated, alert_id as i64],
+        )?;
+        Ok(())
+    }
+
     /// Persists an on-demand FFT/NCC [`CropMatch`] onto a stored yellow alert so it is preserved
     /// across UI restarts.
     ///
@@ -1031,6 +1104,10 @@ fn stored_from_yellow(y: &YellowAlert) -> StoredYellowAlert {
         tone_cell_err: y.frame.map(|f| f.tone_cell_err),
         frame_grad_cos: y.frame.map(|f| f.grad_cos),
         geom_inliers: y.geom.filter(|g| g.is_confirmed()).map(|g| g.inliers),
+        ai_class: None,
+        ai_confidence: None,
+        ai_reason: None,
+        ai_model: None,
         crop_ncc: y.crop.map(|c| c.ncc),
         crop_cover: y.crop.map(|c| c.cover),
         reasons: y.reasons.clone(),

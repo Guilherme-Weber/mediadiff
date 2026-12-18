@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
+pub mod ai;
 pub mod cache;
 pub mod comparer;
 pub mod decode;

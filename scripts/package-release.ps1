@@ -26,7 +26,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release --locked failed" }
     }
 
-    $exe = Join-Path $repoRoot 'target\release\mediadiff.exe'
+    $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
+    $releaseDir = Join-Path $targetRoot 'release'
+    $exe = Join-Path $releaseDir 'mediadiff.exe'
     if (-not (Test-Path $exe)) {
         throw "Release binary not found at $exe"
     }
@@ -52,8 +54,7 @@ try {
         Copy-Item $src (Join-Path $stageDir $doc)
     }
 
-    # Dereference and copy required ONNX Runtime provider DLLs from target\release.
-    $releaseDir = Join-Path $repoRoot 'target\release'
+    # Dereference and copy required ONNX Runtime provider DLLs from the release target dir.
     foreach ($dll in @('DirectML.dll', 'onnxruntime_providers_shared.dll', 'onnxruntime_providers_cuda.dll')) {
         $p = Join-Path $releaseDir $dll
         if (-not (Test-Path $p)) {
