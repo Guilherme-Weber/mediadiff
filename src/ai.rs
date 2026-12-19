@@ -16,14 +16,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::comparer;
+use crate::decode;
+use crate::format;
+use crate::header;
 use crate::i18n::Lang;
 
 /// Bumped whenever the system prompt or JSON schema changes so stale cached verdicts invalidate.
-pub const AI_PROMPT_VERSION: u32 = 2;
+pub const AI_PROMPT_VERSION: u32 = 3;
 /// Default local port used when auto-starting a portable `llama-server.exe`.
 pub const DEFAULT_AI_ENDPOINT: &str = "http://127.0.0.1:18088";
 /// Minimum confidence required for AI to promote (`Similar -> Variant`) or demote (`Similar -> Unrelated`).
 pub const AI_RECLASSIFY_MIN_CONFIDENCE: f32 = 0.70;
+/// Longest-side preview resolution sent to the local VLM (`768 px` scored 31/33 = 93.9% with MiniCPM-V-4.5).
+const AI_IMAGE_MAX_SIDE: u32 = 768;
 /// Cap response body bytes so a misbehaving server cannot exhaust RAM.
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum stored AI reason length in Unicode scalar values.
@@ -79,8 +84,13 @@ pub struct AiVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiPairMode {
     /// Non-aligned `Similar` pair (zero RANSAC/gradient alignment): VLM distinguishes same
-    /// character in another pose/style vs. unrelated noise (or extreme crop missed by RANSAC).
+    /// character in another pose/style or matching series template vs. unrelated noise (or extreme
+    /// crop missed by RANSAC) without falsely calling pose changes `same_artwork_variant`.
     SimilarSemantic,
+    /// Borderline `Variant` (`16 <= geom < 40` or `cell_err >= 0.35 && grad < 0.50` border-only):
+    /// distinguishes real outfit/expression/crop edits (`Variant`) from shared comic/card borders,
+    /// watermarks, or static room backgrounds (`Similar`/`Unrelated`).
+    BorderlineVariant,
     /// Structurally proven `Variant` or `NearIdentical` pair: VLM inspects and describes edits
     /// without ever downgrading pixel-proven safety boundaries.
     AlignedExplain,
@@ -538,6 +548,10 @@ impl ManagedLlamaServer {
             .arg("4096")
             .arg("-fa")
             .arg("on")
+            .arg("--reasoning")
+            .arg("off")
+            .arg("--reasoning-budget")
+            .arg("0")
             .arg("--host")
             .arg("127.0.0.1")
             .arg("--port")
@@ -637,8 +651,52 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn load_vlm_rgba(path: &Path) -> Option<decode::RgbaImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > comparer::MAX_PREVIEW_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let kind = format::sniff(&bytes[..bytes.len().min(format::SNIFF_LEN)], path);
+    let hdr = header::parse(kind, &bytes);
+    if hdr.width > 0 && hdr.height > 0 && hdr.pixels() > decode::MAX_PIXELS {
+        return None;
+    }
+    if !matches!(kind, format::Kind::Heif | format::Kind::Avif)
+        && let Ok(dyn_img) = image::load_from_memory(&bytes)
+    {
+        let rgba_buf = dyn_img.to_rgba8();
+        let raw = decode::RgbaImage {
+            width: rgba_buf.width(),
+            height: rgba_buf.height(),
+            rgba: rgba_buf.into_raw(),
+        };
+        let oriented = decode::apply_orientation(raw, hdr.orientation);
+        let long = oriented.width.max(oriented.height);
+        if long <= AI_IMAGE_MAX_SIDE {
+            return Some(oriented);
+        }
+        let scale = f64::from(AI_IMAGE_MAX_SIDE) / f64::from(long);
+        let nw = ((f64::from(oriented.width) * scale).round() as u32).max(1);
+        let nh = ((f64::from(oriented.height) * scale).round() as u32).max(1);
+        if let Some(buf) =
+            image::RgbaImage::from_raw(oriented.width, oriented.height, oriented.rgba)
+        {
+            let resized =
+                image::imageops::resize(&buf, nw, nh, image::imageops::FilterType::Lanczos3);
+            return Some(decode::RgbaImage {
+                width: nw,
+                height: nh,
+                rgba: resized.into_raw(),
+            });
+        }
+    }
+    // Fallback for HEIF/AVIF (WIC) or unusual encodings.
+    comparer::load_preview_from_disk(path).map(|arc| (*arc).clone())
+}
+
 fn load_jpeg_data_url(path: &Path) -> Result<String, AiError> {
-    let img = comparer::load_preview_from_disk(path)
+    let img = load_vlm_rgba(path)
         .ok_or_else(|| AiError::Image(format!("could not decode {}", path.display())))?;
     let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
     for px in img.rgba.as_chunks::<4>().0 {
@@ -666,20 +724,45 @@ fn system_prompt(mode: AiPairMode, lang: Lang) -> String {
     };
     match mode {
         AiPairMode::SimilarSemantic => format!(
-            "You compare Image A (first) and Image B (second). Pixel matching did NOT confirm them \
-             as the exact same aligned drawing. Classify their relationship into exactly one of:\n\
-             - same_artwork_variant: ONLY if one is clearly a cropped, zoomed, rotated, recolored, \
-             or edited version of the EXACT same base drawing or photograph (same subject and exact \
-             same shot/frame — NOT two separate photos in the same room and NOT two different \
-             characters in a shared template).\n\
+            "You compare Image A (first) and Image B (second). Pixel matching already proved they \
+             are NOT the exact same aligned pose/drawing. Classify their relationship into exactly \
+             one of:\n\
+             - same_artwork_variant: ONLY if one is clearly a cropped, zoomed, rotated, or \
+             recolored version of the EXACT same base drawing/composition (same subject and exact \
+             same pose/shot — NOT front-vs-back, NOT two different poses, NOT two separate photos \
+             in the same room).\n\
              - same_character_diff_pose: the SAME character or real person in a DIFFERENT pose, \
-             angle (e.g. front vs back), camera shot, outfit, scene, or art style.\n\
-             - same_series_template: DIFFERENT characters that share the SAME multi-panel card, \
-             store/product mockup with matching watermarks, or matching multi-character lineup \
-             sheet on the same plain background and artist style.\n\
+             angle (e.g. front vs back), camera shot, scene, or art style.\n\
+             - same_series_template: DIFFERENT characters that share the SAME fixed layout/series \
+             template: matching comic/caption frame border (e.g. identical border box + black \
+             caption bar + artist logo), matching store/product mockup with identical \
+             watermarks, or matching multi-character lineup sheet on the same plain background and \
+             artist style.\n\
              - unrelated: DIFFERENT characters/subjects in DIFFERENT standalone compositions with \
-             no shared card/sheet template (only superficial colors, lighting, or generic clothing \
-             like swimwear).\n\
+             no shared border/card/sheet template (only superficial colors, lighting, or generic \
+             clothing/swimwear).\n\
+             {lang_note} Output JSON only."
+        ),
+        AiPairMode::BorderlineVariant => format!(
+            "You compare Image A (first) and Image B (second). Classify their relationship into \
+             exactly one of:\n\
+             - same_artwork_variant: the SAME base drawing or photograph (same character/subject \
+             AND same overall body pose/composition) with an edit: outfit/attire/clothing change, \
+             facial expression or accessory change, background/color/lighting swap, \
+             crop/zoom/rotation, watermark/signature/border/speech-bubble text edit. NOT two \
+             separate photos in the same room with changed posture/distance, and NOT two different \
+             characters in a shared template.\n\
+             - same_character_diff_pose: the SAME character or real person in a clearly DIFFERENT \
+             body pose, camera angle (e.g. front vs back, standing vs lying), separate camera shot, \
+             scene, or different art style.\n\
+             - same_series_template: DIFFERENT characters that share the SAME fixed layout/series \
+             template: matching comic/caption frame border (e.g. identical border box + black \
+             caption bar + artist logo), matching store/product mockup with identical \
+             watermarks, or matching multi-character lineup sheet on the same plain background and \
+             artist style.\n\
+             - unrelated: DIFFERENT characters/subjects in DIFFERENT standalone compositions with \
+             no shared border/card/sheet template (only superficial colors, lighting, or generic \
+             clothing/swimwear).\n\
              {lang_note} Output JSON only."
         ),
         AiPairMode::AlignedExplain => format!(
@@ -749,7 +832,7 @@ pub fn classify_pair(
     };
 
     let user_text = match mode {
-        AiPairMode::SimilarSemantic => {
+        AiPairMode::SimilarSemantic | AiPairMode::BorderlineVariant => {
             "Compare Image A and Image B. Choose `same_artwork_variant`, \
              `same_character_diff_pose`, `same_series_template`, or `unrelated`. Return JSON."
         }
