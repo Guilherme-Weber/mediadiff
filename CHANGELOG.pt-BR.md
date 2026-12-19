@@ -5,6 +5,17 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [1.0.0] - 2026-12-19
+
+### Adicionado
+
+- **Revisão opcional por VLM local nos alertas Amarelos (`ADR 0003`).** Adicionados cliente HTTP/1.1 compatível com OpenAI em Rust puro (zero crates novas no `Cargo.toml`, barreira de privacidade restrita a `localhost`/LAN RFC1918) e supervisor opcional de `llama-server.exe` portátil em `src/ai.rs` (com `--alias` normalizado e encerramento limpo no `Drop`). Reclassifica alertas `Parecida` sem alinhamento geométrico e `Variante` limítrofes (`geom < 40` sem alinhamento de pixel, como marcas d'água ou mobília fixa) em `SameCharacterDiffPose` / `SameSeriesTemplate` (`Parecida` com motivo `[AI XX%]` em EN ou PT-BR), `SameArtworkVariant` (`Variante`) ou `YellowCategory::Unrelated` (oculto de `Todos` sob a pílula dedicada `Sem relação (IA)`), preservando integralmente a autoridade determinística de pixel/RANSAC sobre `Verde`, `Quase idêntica`, `Variante` alinhada por pixel e recortes fortes (`geom >= 40`). Persiste vereditos em SQLite (`ai_verdicts` em `cache.sqlite` + colunas em `alerts` da sessão) para reuso em 0 ms e cancelamento retomável, com controles em Opções para `llama-server`, Ollama e LM Studio.
+
+### Corrigido
+
+- **Eliminados alertas Amarelos duplicados entre cópias do mesmo `GreenGroup`.** A deduplicação de alertas em `src/groups.rs` passou a agrupar por `(GreenGroup | EqClass)` preferindo a cópia âncora de maior qualidade do grupo Verde, evitando que duas cópias `Reencoded` já agrupadas no Verde gerem dois alertas Amarelos separados contra a mesma terceira imagem.
+- **Suporte a `CARGO_TARGET_DIR` em `scripts/package-release.ps1`.** Permite empacotar builds de diretórios de saída customizados sem fixar `target\release`.
+
 ## [0.2.0] - 2026-12-17
 
 ### Alterado

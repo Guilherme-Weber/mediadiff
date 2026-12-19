@@ -121,6 +121,17 @@ CREATE TABLE IF NOT EXISTS features (
     data BLOB NOT NULL,
     PRIMARY KEY (hash, pipeline, model)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ai_verdicts (
+    hash_a TEXT NOT NULL,
+    hash_b TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_ver INTEGER NOT NULL,
+    lang TEXT NOT NULL,
+    class TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (hash_a, hash_b, model, prompt_ver, lang)
+) WITHOUT ROWID;
 ";
 
 fn i64_of(v: u64) -> i64 {
@@ -484,8 +495,85 @@ impl Cache {
         Ok(u64_of(n))
     }
 
-    /// Deletes all cached file records and feature blobs, then vacuums and truncates the WAL so
-    /// disk space is reclaimed while keeping the database schema and `application_id` intact.
+    /// Looks up a cached local-VLM verdict for unordered pair `(hash_a, hash_b)` and language.
+    ///
+    /// # Errors
+    /// On a database error.
+    pub fn get_ai_verdict(
+        &self,
+        hash_a_hex: &str,
+        hash_b_hex: &str,
+        model: &str,
+        prompt_ver: u32,
+        lang_code: &str,
+    ) -> Result<Option<crate::ai::AiVerdict>> {
+        let (lo, hi) = if hash_a_hex <= hash_b_hex {
+            (hash_a_hex, hash_b_hex)
+        } else {
+            (hash_b_hex, hash_a_hex)
+        };
+        let row = self
+            .conn
+            .query_row(
+                "SELECT class, confidence, reason FROM ai_verdicts
+                 WHERE hash_a = ?1 AND hash_b = ?2 AND model = ?3 AND prompt_ver = ?4 AND lang = ?5",
+                params![lo, hi, model, prompt_ver, lang_code],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(cls, conf, reason)| {
+            crate::ai::AiClass::from_label(&cls).map(|class| crate::ai::AiVerdict {
+                class,
+                confidence: conf as f32,
+                reason,
+                model: model.to_owned(),
+                prompt_version: prompt_ver,
+            })
+        }))
+    }
+
+    /// Stores a local-VLM verdict in `ai_verdicts` so re-scans reuse prior evaluations at 0 ms.
+    ///
+    /// # Errors
+    /// On a database error.
+    pub fn put_ai_verdict(
+        &mut self,
+        hash_a_hex: &str,
+        hash_b_hex: &str,
+        lang_code: &str,
+        verdict: &crate::ai::AiVerdict,
+    ) -> Result<()> {
+        let (lo, hi) = if hash_a_hex <= hash_b_hex {
+            (hash_a_hex, hash_b_hex)
+        } else {
+            (hash_b_hex, hash_a_hex)
+        };
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ai_verdicts
+             (hash_a, hash_b, model, prompt_ver, lang, class, confidence, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                lo,
+                hi,
+                verdict.model,
+                verdict.prompt_version,
+                lang_code,
+                verdict.class.label(),
+                f64::from(verdict.confidence),
+                verdict.reason,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes all cached file records, feature blobs, and AI verdicts, then vacuums and truncates
+    /// the WAL so disk space is reclaimed while keeping the database schema intact.
     ///
     /// Returns `(deleted_files, deleted_features)`.
     ///
@@ -495,6 +583,7 @@ impl Cache {
         let tx = self.conn.transaction()?;
         let del_files = tx.execute("DELETE FROM files", [])? as u64;
         let del_features = tx.execute("DELETE FROM features", [])? as u64;
+        let _ = tx.execute("DELETE FROM ai_verdicts", [])?;
         tx.commit()?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         self.conn.execute_batch("VACUUM;")?;
@@ -709,6 +798,50 @@ mod tests {
         assert_eq!(c.feature_count().unwrap(), 0);
         c.put_batch(&rows[..1]).unwrap();
         assert_eq!(c.file_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn ai_verdicts_round_trip_order_independent_and_clear() {
+        let mut c = Cache::in_memory().unwrap();
+        let v = crate::ai::AiVerdict {
+            class: crate::ai::AiClass::SameCharacterDiffPose,
+            confidence: 0.94,
+            reason: "Mesmo personagem de frente e de costas.".into(),
+            model: "qwen3-vl-8b".into(),
+            prompt_version: 1,
+        };
+        c.put_ai_verdict("bbbb", "aaaa", "pt-BR", &v).unwrap();
+        // Order-independent lookup hits regardless of (a, b) vs (b, a).
+        let hit = c
+            .get_ai_verdict("aaaa", "bbbb", "qwen3-vl-8b", 1, "pt-BR")
+            .unwrap()
+            .expect("expected cached verdict");
+        assert_eq!(hit.class, crate::ai::AiClass::SameCharacterDiffPose);
+        assert!((hit.confidence - 0.94).abs() < 1e-4);
+        assert_eq!(hit.reason, v.reason);
+        // Different language, model, or prompt version is a cache miss.
+        assert!(
+            c.get_ai_verdict("aaaa", "bbbb", "qwen3-vl-8b", 1, "en")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            c.get_ai_verdict("aaaa", "bbbb", "qwen3-vl-8b", 2, "pt-BR")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            c.get_ai_verdict("aaaa", "bbbb", "other-model", 1, "pt-BR")
+                .unwrap()
+                .is_none()
+        );
+        // `clear()` must also purge `ai_verdicts`.
+        c.clear().unwrap();
+        assert!(
+            c.get_ai_verdict("aaaa", "bbbb", "qwen3-vl-8b", 1, "pt-BR")
+                .unwrap()
+                .is_none()
+        );
     }
 
     proptest! {

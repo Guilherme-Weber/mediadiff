@@ -17,7 +17,7 @@
 
 O `mediadiff` é um aplicativo desktop e CLI em Rust para Windows que encontra imagens duplicadas em bibliotecas grandes sem misturar fotos editadas, recortadas ou apenas parecidas em lotes de remoção. Ele combina hash exato de bytes (`BLAKE3`), hash de pixels nativos, embeddings na GPU (`SSCD` em DirectML ou CUDA), hashes perceptuais nas 8 orientações e verificação em camadas no espaço Oklab em duas filas separadas: duplicatas confirmadas (**Verde**) e alertas visuais (**Amarelo**).
 
-**Situação:** `v0.2.0` (em desenvolvimento ativo para Windows 10 e 11 x64). A interface desktop usa GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR` ou na aba **Opções**).
+**Situação:** `v1.0.0` (Windows 10 e 11 x64). A interface desktop usa GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR` ou na aba **Opções**).
 
 ## Por que usar o mediadiff
 
@@ -46,13 +46,14 @@ As medições abaixo vêm de um corpus rotulado de 9.315 pares (8.719 imagens, 7
 - **Velocidade de varredura:** varredura fria das Etapas 1 a 3 em 8.719 imagens em `25,8 s` (embeddings DirectML + kNN CUDA `f16`); reexecução quente do cache SQLite em `1,2 s` com 0 leituras de disco. Verificação Oklab (Etapa 4) de 67.306 candidatos com teto de 512 MiB em `148,4 s` (`1,01x` decodificações por componente conexa). Em 1,32 milhão de arquivos (1,17 milhão de imagens) em HDDs, a Etapa 1 levou 118 min a frio e 126 s do cache.
 - **Sem remoção permanente:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create` e `fs::write` são bloqueados pelo compilador via [clippy.toml](clippy.toml). Arquivos só saem das pastas varridas pela Lixeira do Windows (`IFileOperation` com `FOFX_RECYCLEONDELETE`, após checar cota por volume e `NukeOnDelete`) ou por movimentação sem sobrescrita (`MoveFileW` no mesmo volume; cópia `create_new` + `sync_all` + verificação `BLAKE3` entre volumes).
 - **Ao menos uma cópia física sempre sobrevive:** `actions::plan_actions` recusa qualquer lote que deixe zero cópias físicas sobreviventes em um grupo, e `execute_plan` refaz o hash `BLAKE3` tanto de um sobrevivente quanto do alvo imediatamente antes de agir (proteção TOCTOU). Cada lote grava um manifesto JSON durável validado no `mediadiff undo`.
-- **Compilações verificadas:** 146 testes unitários, de integração em disco real, de UI GPUI headless e `proptest` (incluindo hard links NTFS, colisão de nomes, invariante multi-grupo, leitura de metadados EXIF, RANSAC geométrico de pontos-chave, ajuste afim de tom em Oklab, sincronia de descarte entre grupos e navegação/rebaixamento no GPUI headless), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
+- **Compilações verificadas:** 152 testes unitários, de integração em disco real, de UI GPUI headless, de VLM local simulado e `proptest` (incluindo hard links NTFS, colisão de nomes, invariante multi-grupo, deduplicação Verde→Amarelo, leitura de metadados EXIF, RANSAC geométrico de pontos-chave, ajuste afim de tom em Oklab, sincronia de descarte entre grupos, cache SQLite `ai_verdicts`, limites de autoridade do VLM híbrido e navegação/rebaixamento no GPUI headless), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
 
 ## Instalação
 
 1. Baixe `mediadiff-<versao>-x86_64-pc-windows-msvc.zip` em [GitHub Releases](https://github.com/Guilherme-Weber/mediadiff/releases) e extraia em uma pasta local.
 2. Dê duplo clique em `mediadiff.exe` para abrir a interface desktop, ou execute pelo PowerShell para varreduras via CLI.
 3. Modelo opcional de GPU: coloque `sscd_disc_mixup.onnx` na pasta `models\` ao lado do `mediadiff.exe` (ou em `%LOCALAPPDATA%\mediadiff\models\`). Sem o modelo, o `mediadiff` continua funcionando com bytes exatos, mesmos pixels nativos e candidatos `pHash`/`dHash` nas 8 orientações.
+4. Revisão opcional por VLM local (`ADR 0003`): conecte **Opções → Revisão por IA local (VLM)** a um servidor local compatível com OpenAI (`llama-server`, Ollama ou LM Studio), ou coloque `llama-server.exe` portátil + `.gguf` + `*mmproj*.gguf` em `vlm\` ao lado do `mediadiff.exe` para início automático ao refinar alertas `Parecida`.
 
 > [!NOTE]
 > O `mediadiff.exe` não possui assinatura Authenticode, então o SmartScreen do Windows pode exibir um aviso de editor desconhecido na primeira abertura. Confira o download antes de executar:
