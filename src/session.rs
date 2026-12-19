@@ -253,13 +253,37 @@ impl StoredYellowAlert {
     ///
     /// Re-evaluates persisted records so previously saved SQLite sessions benefit immediately
     /// without re-scanning.
+    /// True when this alert is classified as `Variant` ONLY via a low-inlier geometric RANSAC
+    /// match (`16..40` inliers, e.g. shared watermark/logo/template or static room furniture)
+    /// without strong pixel-frame alignment (`cell_err <= 0.20` or `grad_cos >= 0.50`).
+    ///
+    /// Eligible for local-VLM refinement (`ADR 0003` Option 2A): genuine crops stay `Variant`,
+    /// while shared-watermark/same-room pairs refine cleanly to `Similar` or `Unrelated`.
+    /// Pixel-aligned edits (e.g. 4 px glasses/mouth) and strong crops (`geom >= 40`) stay locked.
+    #[must_use]
+    pub fn is_borderline_geom_variant(&self) -> bool {
+        if self.base_category() != YellowCategory::Variant || self.crop_ncc.is_some() {
+            return false;
+        }
+        let low_geom = self
+            .geom_inliers
+            .is_some_and(|n| (crate::verify::geom::MIN_GEOM_INLIERS..40).contains(&n));
+        if !low_geom {
+            return false;
+        }
+        let pixel_aligned = self.cell_err.is_some_and(|ce| ce <= 0.20)
+            || self.frame_grad_cos.is_some_and(|gc| gc >= 0.50);
+        !pixel_aligned
+    }
+
     #[must_use]
     pub fn category(&self) -> YellowCategory {
         let base = self.base_category();
-        // Hybrid ADR 0003 authority boundary: AI never overrides `NearIdentical` or pixel/RANSAC-
-        // proven `Variant`; it refines non-aligned `Similar` pairs (promoting missed crops to
-        // `Variant` and routing unrelated noise to `Unrelated`).
-        if base == YellowCategory::Similar
+        // Hybrid ADR 0003 authority boundary: AI never overrides `NearIdentical`, pixel-aligned
+        // `Variant`, or strong geometric crops (`geom >= 40`). It refines non-aligned `Similar`
+        // pairs and low-inlier borderline `Variant` pairs (`geom < 40`, no pixel alignment).
+        let refinable = base == YellowCategory::Similar || self.is_borderline_geom_variant();
+        if refinable
             && let Some(ai_cls) = self
                 .ai_class
                 .as_deref()
@@ -271,9 +295,9 @@ impl StoredYellowAlert {
             return match ai_cls {
                 crate::ai::AiClass::SameArtworkVariant => YellowCategory::Variant,
                 crate::ai::AiClass::Unrelated => YellowCategory::Unrelated,
-                crate::ai::AiClass::SameCharacterDiffPose | crate::ai::AiClass::NearIdentical => {
-                    YellowCategory::Similar
-                }
+                crate::ai::AiClass::SameCharacterDiffPose
+                | crate::ai::AiClass::SameSeriesTemplate => YellowCategory::Similar,
+                crate::ai::AiClass::NearIdentical => base,
             };
         }
         base

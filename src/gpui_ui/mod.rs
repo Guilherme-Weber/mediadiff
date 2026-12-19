@@ -1670,7 +1670,8 @@ impl WorkspaceView {
                         match verdict.class {
                             crate::ai::AiClass::Unrelated => unrelated_n += 1,
                             crate::ai::AiClass::SameArtworkVariant => variant_n += 1,
-                            crate::ai::AiClass::SameCharacterDiffPose => same_char_n += 1,
+                            crate::ai::AiClass::SameCharacterDiffPose
+                            | crate::ai::AiClass::SameSeriesTemplate => same_char_n += 1,
                             crate::ai::AiClass::NearIdentical => {}
                         }
                         if let Ok(mut g) = prog_state.lock() {
@@ -2332,7 +2333,10 @@ impl WorkspaceView {
                 let (ai_lbl, ai_count) = match ai_cat {
                     YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
                     YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
-                    YellowCategory::Similar => (labels.badge_similar, cat_counts[2]),
+                    YellowCategory::Similar => (
+                        labels.badge_similar,
+                        cat_counts[2] + self.ws.borderline_variant_count(),
+                    ),
                     YellowCategory::Unrelated => (labels.badge_unrelated, cat_counts[3]),
                 };
                 left = left

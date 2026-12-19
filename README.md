@@ -17,7 +17,7 @@
 
 `mediadiff` is a Windows desktop and CLI tool in Rust for finding duplicate images across large libraries without merging edited, cropped, or visually similar photos into bulk deletion groups. It combines exact byte hashing (`BLAKE3`), native pixel hashing, GPU embeddings (`SSCD` on DirectML or CUDA), 8-orientation perceptual hashes, and layered Oklab verification into two strictly separated queues: confirmed duplicates (**Green**) and visual alerts (**Yellow**).
 
-**Status:** `v0.2.0` (active development, Windows 10 and 11 x64). The desktop interface uses GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), defaults to English, and switches to Brazilian Portuguese at runtime (`--lang pt-BR` or the **Settings** tab).
+**Status:** `v1.0.0` (Windows 10 and 11 x64). The desktop interface uses GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), defaults to English, and switches to Brazilian Portuguese at runtime (`--lang pt-BR` or the **Settings** tab).
 
 ## Why mediadiff
 
@@ -46,7 +46,7 @@ Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB
 - **Scan speed:** cold Stage 1 to 3 scan of 8,719 images finishes in `25.8 s` (DirectML embeddings + CUDA `f16` kNN); warm rerun from the SQLite cache finishes in `1.2 s` with 0 disk reads. Stage 4 Oklab verification of 67,306 candidates under a 512 MiB thumbnail budget finishes in `148.4 s` (`1.01x` unique decodes via connected-component batching). On 1.32M files (1.17M images) on seek-bound HDDs, Stage 1 completed in 118 min cold and 126 s warm.
 - **No permanent deletion:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create`, and `fs::write` are disallowed across the crate by [clippy.toml](clippy.toml). Files leave scanned folders only through the Windows Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE` after checking per-volume quota and `NukeOnDelete`) or a non-overwriting move (`MoveFileW` on the same volume; `create_new` copy + `sync_all` + `BLAKE3` verify across volumes).
 - **One physical copy always survives:** `actions::plan_actions` rejects any batch that leaves zero surviving physical copies in any group, and `execute_plan` re-hashes both a surviving copy and the target file with `BLAKE3` right before acting (TOCTOU guard). Every batch writes a durable JSON manifest validated on `mediadiff undo`.
-- **Verified builds:** 151 unit, real-disk integration, headless GPUI UI, mock local VLM, and `proptest` tests (including NTFS hard links, collision suffixing, multi-group survivor invariants, EXIF metadata parsing, geometric keypoint RANSAC, affine Oklab tone-fit, cross-group discard sync, SQLite `ai_verdicts` cache, hybrid VLM authority boundaries, and headless GPUI navigation/downgrade checks), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
+- **Verified builds:** 152 unit, real-disk integration, headless GPUI UI, mock local VLM, and `proptest` tests (including NTFS hard links, collision suffixing, multi-group survivor invariants, Green-group Yellow dedup, EXIF metadata parsing, geometric keypoint RANSAC, affine Oklab tone-fit, cross-group discard sync, SQLite `ai_verdicts` cache, hybrid VLM authority boundaries, and headless GPUI navigation/downgrade checks), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
 
 ## Installation
 

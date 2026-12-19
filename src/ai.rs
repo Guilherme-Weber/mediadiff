@@ -19,7 +19,7 @@ use crate::comparer;
 use crate::i18n::Lang;
 
 /// Bumped whenever the system prompt or JSON schema changes so stale cached verdicts invalidate.
-pub const AI_PROMPT_VERSION: u32 = 1;
+pub const AI_PROMPT_VERSION: u32 = 2;
 /// Default local port used when auto-starting a portable `llama-server.exe`.
 pub const DEFAULT_AI_ENDPOINT: &str = "http://127.0.0.1:18088";
 /// Minimum confidence required for AI to promote (`Similar -> Variant`) or demote (`Similar -> Unrelated`).
@@ -36,6 +36,7 @@ pub enum AiClass {
     NearIdentical,
     SameArtworkVariant,
     SameCharacterDiffPose,
+    SameSeriesTemplate,
     Unrelated,
 }
 
@@ -46,6 +47,7 @@ impl AiClass {
             Self::NearIdentical => "near_identical",
             Self::SameArtworkVariant => "same_artwork_variant",
             Self::SameCharacterDiffPose => "same_character_diff_pose",
+            Self::SameSeriesTemplate => "same_series_template",
             Self::Unrelated => "unrelated",
         }
     }
@@ -56,6 +58,7 @@ impl AiClass {
             "near_identical" => Some(Self::NearIdentical),
             "same_artwork_variant" => Some(Self::SameArtworkVariant),
             "same_character_diff_pose" => Some(Self::SameCharacterDiffPose),
+            "same_series_template" => Some(Self::SameSeriesTemplate),
             "unrelated" => Some(Self::Unrelated),
             _ => None,
         }
@@ -663,15 +666,20 @@ fn system_prompt(mode: AiPairMode, lang: Lang) -> String {
     };
     match mode {
         AiPairMode::SimilarSemantic => format!(
-            "You compare Image A (first) and Image B (second). Pixel and geometric matching already \
-             proved they are NOT the same aligned drawing. Classify their semantic relationship into \
-             exactly one of:\n\
-             - same_artwork_variant: ONLY if one is clearly a cropped/zoomed/rotated/recolored \
-             version of the EXACT same drawing/composition.\n\
-             - same_character_diff_pose: the SAME character/subject drawn in a DIFFERENT pose, \
-             angle (e.g. front vs back), scene, or different art style.\n\
-             - unrelated: DIFFERENT characters or subjects that only superficially share colors, \
-             background, or generic clothing.\n\
+            "You compare Image A (first) and Image B (second). Pixel matching did NOT confirm them \
+             as the exact same aligned drawing. Classify their relationship into exactly one of:\n\
+             - same_artwork_variant: ONLY if one is clearly a cropped, zoomed, rotated, recolored, \
+             or edited version of the EXACT same base drawing or photograph (same subject and exact \
+             same shot/frame — NOT two separate photos in the same room and NOT two different \
+             characters in a shared template).\n\
+             - same_character_diff_pose: the SAME character or real person in a DIFFERENT pose, \
+             angle (e.g. front vs back), camera shot, outfit, scene, or art style.\n\
+             - same_series_template: DIFFERENT characters that share the SAME multi-panel card, \
+             store/product mockup with matching watermarks, or matching multi-character lineup \
+             sheet on the same plain background and artist style.\n\
+             - unrelated: DIFFERENT characters/subjects in DIFFERENT standalone compositions with \
+             no shared card/sheet template (only superficial colors, lighting, or generic clothing \
+             like swimwear).\n\
              {lang_note} Output JSON only."
         ),
         AiPairMode::AlignedExplain => format!(
@@ -700,6 +708,7 @@ fn response_schema() -> Value {
                             "near_identical",
                             "same_artwork_variant",
                             "same_character_diff_pose",
+                            "same_series_template",
                             "unrelated"
                         ]
                     },
@@ -741,8 +750,8 @@ pub fn classify_pair(
 
     let user_text = match mode {
         AiPairMode::SimilarSemantic => {
-            "Compare Image A and Image B. Are they the same character in another pose/style, \
-             same cropped artwork, or unrelated? Return JSON."
+            "Compare Image A and Image B. Choose `same_artwork_variant`, \
+             `same_character_diff_pose`, `same_series_template`, or `unrelated`. Return JSON."
         }
         AiPairMode::AlignedExplain => {
             "Compare Image A and Image B and describe any visible edit (crop, border, text, \

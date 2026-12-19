@@ -1514,7 +1514,25 @@ impl ReviewWorkspace {
         Ok(())
     }
 
+    /// Counts live unreviewed borderline low-`geom` `Variant` alerts (`geom < 40`, no pixel
+    /// alignment) eligible for one-click AI refinement alongside `Similar`.
+    #[must_use]
+    pub fn borderline_variant_count(&self) -> usize {
+        self.yellow_alerts
+            .iter()
+            .filter(|al| {
+                al.is_borderline_geom_variant()
+                    && !self.disposed_keys.contains(&path_key(&al.rep_a))
+                    && !self.disposed_keys.contains(&path_key(&al.rep_b))
+            })
+            .count()
+    }
+
     /// Collects unreviewed live Yellow alerts in `category` ready for off-thread local VLM review.
+    ///
+    /// When `category == YellowCategory::Similar`, also includes borderline low-`geom` `Variant`
+    /// alerts (`geom_inliers < 40`, no pixel alignment, e.g. shared watermarks or static room
+    /// backgrounds) per `ADR 0003` Option 2A so one click cleans both queues.
     ///
     /// Returns `(alert_id, hash_a_hex, hash_b_hex, rep_a, rep_b, mode)` tuples, skipping alerts
     /// that already carry a persisted `ai_reason` so cancelled runs resume cleanly.
@@ -1525,7 +1543,9 @@ impl ReviewWorkspace {
     ) -> Vec<(u64, String, String, PathBuf, PathBuf, crate::ai::AiPairMode)> {
         let mut out = Vec::new();
         for al in &self.yellow_alerts {
-            if al.category() != category || al.ai_reason.is_some() {
+            let matches_cat = al.category() == category
+                || (category == YellowCategory::Similar && al.is_borderline_geom_variant());
+            if !matches_cat || al.ai_reason.is_some() {
                 continue;
             }
             if self.disposed_keys.contains(&path_key(&al.rep_a))
@@ -1533,7 +1553,9 @@ impl ReviewWorkspace {
             {
                 continue;
             }
-            let mode = if al.base_category() == YellowCategory::Similar {
+            let mode = if al.base_category() == YellowCategory::Similar
+                || al.is_borderline_geom_variant()
+            {
                 crate::ai::AiPairMode::SimilarSemantic
             } else {
                 crate::ai::AiPairMode::AlignedExplain
@@ -3591,13 +3613,24 @@ mod tests {
                 Some(0.30),
                 Some(0.08),
             ),
+            // 7: Borderline low-geom Variant (e.g. shared watermark/desk, geom=24, no cell_err)
+            // — eligible for Option 2A AI refinement alongside Similar.
+            mk(
+                7,
+                "variant",
+                r"F:\lib\wm1.jpg",
+                r"F:\lib\wm2.jpg",
+                Some(24),
+                None,
+                None,
+            ),
         ];
         ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
-        assert_eq!(ws.yellow_category_counts(), [1, 1, 4, 0]);
+        assert_eq!(ws.yellow_category_counts(), [1, 2, 4, 0]);
         assert_eq!(
             ws.collect_ai_review_targets(YellowCategory::Similar).len(),
-            4
+            5
         );
 
         // Pre-mark one member in NearIdentical so we verify decision preservation across rebuild.
@@ -3610,7 +3643,7 @@ mod tests {
             confidence,
             reason: reason.into(),
             model: "qwen3-vl-8b".into(),
-            prompt_version: 1,
+            prompt_version: 2,
         };
 
         // 1: Similar + Unrelated (0.95) -> Unrelated (hidden from All, shown in Unrelated filter).
@@ -3653,7 +3686,7 @@ mod tests {
             )
             .unwrap()
         );
-        // 5 & 6: ADR 0003 authority invariant — AI NEVER downgrades NearIdentical or RANSAC Variant.
+        // 5 & 6: ADR 0003 authority invariant — AI NEVER downgrades NearIdentical or strong RANSAC Variant.
         assert!(
             !ws.apply_ai_verdict(
                 5,
@@ -3668,20 +3701,32 @@ mod tests {
             )
             .unwrap()
         );
+        // 7: Borderline low-geom Variant (shared watermark) + SameCharacterDiffPose -> moves to Similar.
+        assert!(
+            ws.apply_ai_verdict(
+                7,
+                &verdict(
+                    crate::ai::AiClass::SameCharacterDiffPose,
+                    0.94,
+                    "Same card template"
+                )
+            )
+            .unwrap()
+        );
 
         ws.rebuild_yellow_groups_preserving_decisions();
-        assert_eq!(ws.yellow_category_counts(), [1, 2, 2, 1]);
+        assert_eq!(ws.yellow_category_counts(), [1, 2, 3, 1]);
         // Pending Discard on NearIdentical survived the rebuild.
         assert_eq!(ws.pending_yellow_discard_counts().0, 1);
-        // `All` filter excludes `Unrelated` (1 + 2 + 2 = 5 active groups).
+        // `All` filter excludes `Unrelated` (1 + 2 + 3 = 6 active groups).
         ws.set_yellow_filter(None);
-        assert_eq!(ws.filtered_yellow_indices.len(), 5);
+        assert_eq!(ws.filtered_yellow_indices.len(), 6);
         // `Unrelated` filter shows the 1 demoted group with its `[AI 95%]` reason.
         ws.set_yellow_filter(Some(YellowCategory::Unrelated));
         assert_eq!(ws.filtered_yellow_indices.len(), 1);
         let unrel_group = ws.active_yellow_group().unwrap();
         assert!(unrel_group.members[1].reasons[0].starts_with("[AI 95%] Different characters"));
-        // All 4 originally Similar alerts now have `ai_reason` so re-collecting skips them.
+        // All 5 originally eligible alerts now have `ai_reason` so re-collecting skips them.
         assert!(
             ws.collect_ai_review_targets(YellowCategory::Similar)
                 .is_empty()
