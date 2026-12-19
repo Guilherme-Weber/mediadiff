@@ -33,8 +33,9 @@ A measured Spike on 19 real hard pairs (`Qwen3-VL-8B` `Q4_K_M` + `mmproj-Q8_0` v
      - `unrelated` (`confidence >= 0.70`) routes to `YellowCategory::Unrelated` (kept inspectable in its own filter pill, excluded from `All` active review noise so zero pairs are silently deleted).
 3. **Durable SQLite persistence and pair cache.**
    - Every AI verdict is saved immediately into `StoredYellowAlert` (`#[serde(default)]` fields, backward-compatible with v0.2.0 sessions) and cached by `(hash_a, hash_b, model, prompt_version, lang)` in `cache.sqlite` so re-scans reuse prior verdicts at `0 ms`.
-4. **Post-`1.0.0` model scaling roadmap.**
-   - Because `src/ai.rs` is decoupled from model weights via OpenAI-compatible HTTP, benchmarking higher-precision (`Q8_0`) or larger (`12B–14B`) local VLMs and higher preview resolutions on 16 GB GPUs (e.g. RTX 5070 Ti) against a curated labeled benchmark set requires zero architectural rework.
+4. **Measured 7-model RTX 5070 Ti benchmark (`v1.1.0`, 45-pair blind ground truth / 33 VLM-frontier pairs).**
+   - Evaluated `Qwen3-VL-8B` (`Q4_K_M`, `Q8_0`), `Qwen3.5-9B` (`Q6_K`, thinking off/256), `InternVL3.5-14B` (`Q4_K_M`), `Gemma-3-12B` (`Q6_K`), `Qwen2.5-VL-7B` (`Q6_K`), and `MiniCPM-V-4.5` (`Q6_K`, `512 px` and `768 px`) with zero content-filter refusals.
+   - **Recommended 16 GB GPU bundle (`v1.1.0`):** `openbmb/MiniCPM-V-4_5-gguf` (`MiniCPM-V-4_5-Q6_K.gguf` + `mmproj-model-f16.gguf`) at **`768 px`** preview input with split `SimilarSemantic` / `BorderlineVariant` prompts (`AI_PROMPT_VERSION = 3`, `--reasoning off --reasoning-budget 0`), achieving **`31 / 33` (`93.9%`)** UI accuracy, **`0` false `Unrelated`**, **`5 / 5` `Unrelated`**, **`10 / 10` `Variant`**, **`9 / 9` pose/IRL**, **`6 / 7` templates/borders**, `1.58 s/pair`, and `12.0 GiB` peak VRAM (fits comfortably alongside desktop apps without RAM spill).
 
 ## Rejected alternatives
 
