@@ -218,8 +218,8 @@ pub fn render_yellow_list(
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
     let count = view.ws.filtered_yellow_indices.len();
-    let total_groups = view.ws.yellow_groups.len();
     let cat_counts = view.ws.yellow_category_counts();
+    let active_total = cat_counts[0] + cat_counts[1] + cat_counts[2];
     let active_filter = view.ws.yellow_filter;
     let labels = i18n::labels(view.ws.lang);
     let theme = cx.theme();
@@ -229,13 +229,13 @@ pub fn render_yellow_list(
     let muted_bg = theme.muted;
     let muted_fg = theme.muted_foreground;
 
-    let filter_bar = h_flex()
+    let mut filter_bar = h_flex()
         .flex_wrap()
         .gap_1()
         .child(
             Button::new("yellow-filter-all")
                 .xsmall()
-                .label(format!("{} ({total_groups})", labels.filter_all))
+                .label(format!("{} ({active_total})", labels.filter_all))
                 .selected(active_filter.is_none())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_yellow_filter(None, cx);
@@ -271,6 +271,17 @@ pub fn render_yellow_list(
                     this.set_yellow_filter(Some(YellowCategory::Similar), cx);
                 })),
         );
+    if cat_counts[3] > 0 || active_filter == Some(YellowCategory::Unrelated) {
+        filter_bar = filter_bar.child(
+            Button::new("yellow-filter-unrelated")
+                .xsmall()
+                .label(format!("{} ({})", labels.badge_unrelated, cat_counts[3]))
+                .selected(active_filter == Some(YellowCategory::Unrelated))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_yellow_filter(Some(YellowCategory::Unrelated), cx);
+                })),
+        );
+    }
 
     let body = if count == 0 {
         div()
@@ -347,6 +358,7 @@ pub fn render_yellow_list(
                                 YellowCategory::NearIdentical => (l.badge_near_identical, accent),
                                 YellowCategory::Variant => (l.badge_variant, danger),
                                 YellowCategory::Similar => (l.badge_similar, muted),
+                                YellowCategory::Unrelated => (l.badge_unrelated, muted),
                             };
                             let reason = g
                                 .members
