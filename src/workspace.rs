@@ -1553,10 +1553,10 @@ impl ReviewWorkspace {
             {
                 continue;
             }
-            let mode = if al.base_category() == YellowCategory::Similar
-                || al.is_borderline_geom_variant()
-            {
+            let mode = if al.base_category() == YellowCategory::Similar {
                 crate::ai::AiPairMode::SimilarSemantic
+            } else if al.is_borderline_geom_variant() {
+                crate::ai::AiPairMode::BorderlineVariant
             } else {
                 crate::ai::AiPairMode::AlignedExplain
             };
@@ -3614,7 +3614,7 @@ mod tests {
                 Some(0.08),
             ),
             // 7: Borderline low-geom Variant (e.g. shared watermark/desk, geom=24, no cell_err)
-            // — eligible for Option 2A AI refinement alongside Similar.
+            // — eligible for Option 2A AI refinement alongside Similar via `BorderlineVariant`.
             mk(
                 7,
                 "variant",
@@ -3624,13 +3624,37 @@ mod tests {
                 None,
                 None,
             ),
+            // 8: Borderline border-only grad Variant (e.g. comic panel border: cell_err=0.45,
+            // grad=0.39, geom=None) — eligible for `BorderlineVariant` refinement.
+            {
+                let mut a = mk(
+                    8,
+                    "variant",
+                    r"F:\lib\panel1.png",
+                    r"F:\lib\panel2.png",
+                    None,
+                    Some(0.45),
+                    Some(0.18),
+                );
+                a.frame_glob_bias = Some(0.02);
+                a.frame_grad_cos = Some(0.39);
+                a
+            },
         ];
         ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
-        assert_eq!(ws.yellow_category_counts(), [1, 2, 4, 0]);
-        assert_eq!(
-            ws.collect_ai_review_targets(YellowCategory::Similar).len(),
-            5
+        assert_eq!(ws.yellow_category_counts(), [1, 3, 4, 0]);
+        let targets = ws.collect_ai_review_targets(YellowCategory::Similar);
+        assert_eq!(targets.len(), 6);
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.0 == 7 && t.5 == crate::ai::AiPairMode::BorderlineVariant)
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.0 == 8 && t.5 == crate::ai::AiPairMode::BorderlineVariant)
         );
 
         // Pre-mark one member in NearIdentical so we verify decision preservation across rebuild.
@@ -3701,26 +3725,37 @@ mod tests {
             )
             .unwrap()
         );
-        // 7: Borderline low-geom Variant (shared watermark) + SameCharacterDiffPose -> moves to Similar.
+        // 7 & 8: Borderline low-geom / border-only Variants -> refine cleanly to Similar.
         assert!(
             ws.apply_ai_verdict(
                 7,
                 &verdict(
-                    crate::ai::AiClass::SameCharacterDiffPose,
+                    crate::ai::AiClass::SameSeriesTemplate,
                     0.94,
                     "Same card template"
                 )
             )
             .unwrap()
         );
+        assert!(
+            ws.apply_ai_verdict(
+                8,
+                &verdict(
+                    crate::ai::AiClass::SameSeriesTemplate,
+                    0.95,
+                    "Same comic panel border"
+                )
+            )
+            .unwrap()
+        );
 
         ws.rebuild_yellow_groups_preserving_decisions();
-        assert_eq!(ws.yellow_category_counts(), [1, 2, 3, 1]);
+        assert_eq!(ws.yellow_category_counts(), [1, 2, 4, 1]);
         // Pending Discard on NearIdentical survived the rebuild.
         assert_eq!(ws.pending_yellow_discard_counts().0, 1);
-        // `All` filter excludes `Unrelated` (1 + 2 + 3 = 6 active groups).
+        // `All` filter excludes `Unrelated` (1 + 2 + 4 = 7 active groups).
         ws.set_yellow_filter(None);
-        assert_eq!(ws.filtered_yellow_indices.len(), 6);
+        assert_eq!(ws.filtered_yellow_indices.len(), 7);
         // `Unrelated` filter shows the 1 demoted group with its `[AI 95%]` reason.
         ws.set_yellow_filter(Some(YellowCategory::Unrelated));
         assert_eq!(ws.filtered_yellow_indices.len(), 1);

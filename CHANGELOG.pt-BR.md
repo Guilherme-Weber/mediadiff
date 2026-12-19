@@ -5,6 +5,13 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [1.1.0] - 2026-12-19
+
+### Alterado
+
+- **Pipeline de VLM local evoluído para prévia em `768 px`, Prompt Híbrido v3 (`SimilarSemantic` + `BorderlineVariant`) e `--reasoning off` (`ADR 0003`).** Em benchmark cego de 7 famílias de VLM (11 rodadas) sobre 45 pares reais rotulados (33 na fronteira VLM) na RTX 5070 Ti 16 GB, a combinação de prévia Lanczos `768 px` + prompts separados elevou o **`MiniCPM-V-4.5 Q6_K`** para **`31 / 33` (`93,9%` de acurácia de UI)** com **`0` recusas**, **`0` falsos `Unrelated`**, **`5 / 5` `Unrelated`**, **`10 / 10` `Variant`** (recortes, edições de `geom` baixo e trocas de roupa), **`9 / 9` poses/IRL** e **`6 / 7` templates/bordas** (`12,0 GiB` pico de VRAM, `1,58 s/par`), contra `21 / 33` (`63,6%`) na `v1.0.0`.
+- **Refinamento da Opção 2A estendido para molduras de alto erro e baixo gradiente.** Alertas com `geom_inliers.is_none()`, `cell_err >= 0,35` e `0,35 <= frame_grad_cos < 0,50` (como bordas de quadrinhos com personagens diferentes vs. trocas de roupa na mesma arte) agora passam por `AiPairMode::BorderlineVariant` junto aos `16 <= geom_inliers < 40`, mantendo estritamente travados `Near-identical`, edições alinhadas por pixel (`cell_err <= 0,20`), `grad >= 0,50`, recortes confirmados e `geom >= 40`.
+
 ## [1.0.0] - 2026-12-19
 
 ### Adicionado

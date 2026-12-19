@@ -5,6 +5,13 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-19
+
+### Changed
+
+- **Upgraded local VLM pipeline to `768 px` preview decoding, Hybrid Prompt v3 (`SimilarSemantic` + `BorderlineVariant`), and `--reasoning off` (`ADR 0003`).** Benchmarked 7 VLM families (11 configurations) on a blind 45-pair ground-truth corpus (33 VLM-frontier pairs) on RTX 5070 Ti 16 GB: switching to `768 px` Lanczos previews + split `SimilarSemantic`/`BorderlineVariant` prompts lifted **`MiniCPM-V-4.5 Q6_K`** to **`31 / 33` (`93.9%` UI accuracy)** with **`0` refusals**, **`0` false `Unrelated`**, **`5 / 5` `Unrelated`**, **`10 / 10` `Variant`** (crops, low-inlier edits, and full-body outfit changes), **`9 / 9` pose/IRL**, and **`6 / 7` templates/borders** (`12.0 GiB` peak VRAM, `1.58 s/pair`), up from `21 / 33` (`63.6%`) in `v1.0.0`.
+- **Extended Option 2A borderline `Variant` refinement to border-only high-error frames.** Alerts with `geom_inliers.is_none()`, `cell_err >= 0.35`, and `0.35 <= frame_grad_cos < 0.50` (such as matching comic-panel borders with different characters vs. outfit-swap variants) now pass through `AiPairMode::BorderlineVariant` alongside `16 <= geom_inliers < 40`, while pixel-aligned edits (`cell_err <= 0.20`), `grad >= 0.50`, confirmed crops, and `geom >= 40` remain strictly locked.
+
 ## [1.0.0] - 2026-12-19
 
 ### Added

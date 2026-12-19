@@ -253,13 +253,16 @@ impl StoredYellowAlert {
     ///
     /// Re-evaluates persisted records so previously saved SQLite sessions benefit immediately
     /// without re-scanning.
-    /// True when this alert is classified as `Variant` ONLY via a low-inlier geometric RANSAC
-    /// match (`16..40` inliers, e.g. shared watermark/logo/template or static room furniture)
-    /// without strong pixel-frame alignment (`cell_err <= 0.20` or `grad_cos >= 0.50`).
+    /// True when this alert is classified as `Variant` ONLY via a borderline signal:
+    /// 1. Low-inlier geometric RANSAC (`16..40` inliers, e.g. shared watermark/logo/template or
+    ///    static room furniture) without strong pixel alignment (`cell_err <= 0.20` / `grad >= 0.50`), OR
+    /// 2. High-error, low-gradient border-only overlap (`geom_inliers.is_none()`, `cell_err >= 0.35`,
+    ///    `0.35 <= grad < 0.50`, e.g. comic-panel borders vs full-body outfit swaps).
     ///
-    /// Eligible for local-VLM refinement (`ADR 0003` Option 2A): genuine crops stay `Variant`,
-    /// while shared-watermark/same-room pairs refine cleanly to `Similar` or `Unrelated`.
-    /// Pixel-aligned edits (e.g. 4 px glasses/mouth) and strong crops (`geom >= 40`) stay locked.
+    /// Eligible for local-VLM refinement (`ADR 0003` Option 2A, `AiPairMode::BorderlineVariant`):
+    /// genuine crops and outfit swaps stay `Variant`, while shared-border/same-room pairs refine
+    /// cleanly to `Similar` or `Unrelated`. Pixel-aligned edits (4 px glasses/mouth), `grad >= 0.50`,
+    /// confirmed crops (`crop_ncc`), and strong geometric matches (`geom >= 40`) stay strictly locked.
     #[must_use]
     pub fn is_borderline_geom_variant(&self) -> bool {
         if self.base_category() != YellowCategory::Variant || self.crop_ncc.is_some() {
@@ -268,12 +271,16 @@ impl StoredYellowAlert {
         let low_geom = self
             .geom_inliers
             .is_some_and(|n| (crate::verify::geom::MIN_GEOM_INLIERS..40).contains(&n));
-        if !low_geom {
-            return false;
+        if low_geom {
+            let pixel_aligned = self.cell_err.is_some_and(|ce| ce <= 0.20)
+                || self.frame_grad_cos.is_some_and(|gc| gc >= 0.50);
+            return !pixel_aligned;
         }
-        let pixel_aligned = self.cell_err.is_some_and(|ce| ce <= 0.20)
-            || self.frame_grad_cos.is_some_and(|gc| gc >= 0.50);
-        !pixel_aligned
+        self.geom_inliers.is_none()
+            && self.cell_err.is_some_and(|ce| ce >= 0.35)
+            && self
+                .frame_grad_cos
+                .is_some_and(|gc| (crate::verify::DEFAULT_VARIANT_GRAD_COS_MIN..0.50).contains(&gc))
     }
 
     #[must_use]
