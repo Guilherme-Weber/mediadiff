@@ -19,7 +19,7 @@ use crate::comparer;
 use crate::i18n::Lang;
 
 /// Bumped whenever the system prompt or JSON schema changes so stale cached verdicts invalidate.
-pub const AI_PROMPT_VERSION: u32 = 1;
+pub const AI_PROMPT_VERSION: u32 = 2;
 /// Default local port used when auto-starting a portable `llama-server.exe`.
 pub const DEFAULT_AI_ENDPOINT: &str = "http://127.0.0.1:18088";
 /// Minimum confidence required for AI to promote (`Similar -> Variant`) or demote (`Similar -> Unrelated`).
@@ -36,6 +36,7 @@ pub enum AiClass {
     NearIdentical,
     SameArtworkVariant,
     SameCharacterDiffPose,
+    SameSeriesTemplate,
     Unrelated,
 }
 
@@ -46,6 +47,7 @@ impl AiClass {
             Self::NearIdentical => "near_identical",
             Self::SameArtworkVariant => "same_artwork_variant",
             Self::SameCharacterDiffPose => "same_character_diff_pose",
+            Self::SameSeriesTemplate => "same_series_template",
             Self::Unrelated => "unrelated",
         }
     }
@@ -56,6 +58,7 @@ impl AiClass {
             "near_identical" => Some(Self::NearIdentical),
             "same_artwork_variant" => Some(Self::SameArtworkVariant),
             "same_character_diff_pose" => Some(Self::SameCharacterDiffPose),
+            "same_series_template" => Some(Self::SameSeriesTemplate),
             "unrelated" => Some(Self::Unrelated),
             _ => None,
         }
@@ -663,15 +666,20 @@ fn system_prompt(mode: AiPairMode, lang: Lang) -> String {
     };
     match mode {
         AiPairMode::SimilarSemantic => format!(
-            "You compare Image A (first) and Image B (second). Pixel and geometric matching already \
-             proved they are NOT the same aligned drawing. Classify their semantic relationship into \
-             exactly one of:\n\
-             - same_artwork_variant: ONLY if one is clearly a cropped/zoomed/rotated/recolored \
-             version of the EXACT same drawing/composition.\n\
-             - same_character_diff_pose: the SAME character/subject drawn in a DIFFERENT pose, \
-             angle (e.g. front vs back), scene, or different art style.\n\
-             - unrelated: DIFFERENT characters or subjects that only superficially share colors, \
-             background, or generic clothing.\n\
+            "You compare Image A (first) and Image B (second). Pixel matching did NOT confirm them \
+             as the exact same aligned drawing. Classify their relationship into exactly one of:\n\
+             - same_artwork_variant: ONLY if one is clearly a cropped, zoomed, rotated, recolored, \
+             or edited version of the EXACT same base drawing or photograph (same subject and exact \
+             same shot/frame — NOT two separate photos in the same room and NOT two different \
+             characters in a shared template).\n\
+             - same_character_diff_pose: the SAME character or real person in a DIFFERENT pose, \
+             angle (e.g. front vs back), camera shot, outfit, scene, or art style.\n\
+             - same_series_template: DIFFERENT characters that share the SAME multi-panel card, \
+             store/dakimakura mockup with matching watermarks, or matching multi-character lineup \
+             sheet on the same plain background and artist style.\n\
+             - unrelated: DIFFERENT characters/subjects in DIFFERENT standalone compositions with \
+             no shared card/sheet template (only superficial colors, lighting, or generic clothing \
+             like bikinis).\n\
              {lang_note} Output JSON only."
         ),
         AiPairMode::AlignedExplain => format!(
@@ -700,6 +708,7 @@ fn response_schema() -> Value {
                             "near_identical",
                             "same_artwork_variant",
                             "same_character_diff_pose",
+                            "same_series_template",
                             "unrelated"
                         ]
                     },
@@ -741,8 +750,8 @@ pub fn classify_pair(
 
     let user_text = match mode {
         AiPairMode::SimilarSemantic => {
-            "Compare Image A and Image B. Are they the same character in another pose/style, \
-             same cropped artwork, or unrelated? Return JSON."
+            "Compare Image A and Image B. Choose `same_artwork_variant`, \
+             `same_character_diff_pose`, `same_series_template`, or `unrelated`. Return JSON."
         }
         AiPairMode::AlignedExplain => {
             "Compare Image A and Image B and describe any visible edit (crop, border, text, \
@@ -1051,7 +1060,69 @@ mod tests {
         assert_eq!(v_crop.class, AiClass::SameArtworkVariant);
         assert!(!v_crop.reason.is_empty());
 
+        // 4–7. Prompt v2 + Option 2A benchmark: shared card/sheet templates & IRL same-room diff
+        // photo must classify as SameCharacterDiffPose (`Similar`), while unrelated bikini/outfit
+        // collisions remain `Unrelated` (zero false-positive spike).
+        let irl = Path::new(r"F:\USER\Pictures\WTGQ\IRL");
+        let extra_cases: [(&str, PathBuf, PathBuf, &[AiClass]); 6] = [
+            (
+                "MOE_518_monika_yuri",
+                root.join("02cc96ad1f48a2cd2d18d213e9adcb0c.jpg"),
+                root.join("3d763d704c501dd36e3fe940ca9a7df3.jpeg"),
+                &[AiClass::SameSeriesTemplate, AiClass::SameCharacterDiffPose],
+            ),
+            (
+                "MOE_962_natsuki_sayori",
+                root.join("6eef5a94034af63ba8584c8a55265e0c.jpeg"),
+                root.join("dff6e93c5b7d542c50747ed98217b721.jpeg"),
+                &[
+                    AiClass::SameSeriesTemplate,
+                    AiClass::SameCharacterDiffPose,
+                    AiClass::Unrelated,
+                ],
+            ),
+            (
+                "OTO_508_sheets",
+                root.join("HZHsp2WXYAEjrp9.jpg"),
+                root.join("HZHsp2XWEAA_2z7.jpg"),
+                &[
+                    AiClass::SameSeriesTemplate,
+                    AiClass::SameCharacterDiffPose,
+                    AiClass::Unrelated,
+                ],
+            ),
+            (
+                "IRL_6_same_room",
+                irl.join("IMG_9121.jpeg"),
+                irl.join("IMG_9122.jpeg"),
+                &[AiClass::SameCharacterDiffPose],
+            ),
+            (
+                "UNREL_507_cloth",
+                root.join("cb662a4d72d67935811d9bdacc9fc1b6.jpeg"),
+                root.join("Gi_XB2UWEAAlUgn.jpg"),
+                &[AiClass::Unrelated],
+            ),
+            (
+                "UNREL_515_bikini",
+                root.join("95a58bb065164cdbfbf6ad9bdeef7317.jpeg"),
+                root.join("FYo2Ap4UsAAeIYV.jpg"),
+                &[AiClass::Unrelated],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (tag, pa, pb, allowed) in extra_cases {
+            let v = classify_pair(&cfg, &pa, &pb, AiPairMode::SimilarSemantic, Lang::PtBr)
+                .unwrap_or_else(|e| panic!("{tag} classify failed: {e}"));
+            let ok = allowed.contains(&v.class);
+            eprintln!("LIVE_VLM_{tag}: ok={ok} allowed={allowed:?} got={v:?}");
+            assert!(!v.reason.is_empty());
+            if !ok {
+                mismatches.push(format!("{tag}: got {:?} ({})", v.class, v.reason));
+            }
+        }
         srv.stop();
+        assert!(mismatches.is_empty(), "mismatches: {mismatches:?}");
         let after = probe_server(&cfg);
         assert!(!after.reachable, "server should be offline after stop");
     }

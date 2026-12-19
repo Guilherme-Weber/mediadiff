@@ -5,9 +5,16 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-19
+
 ### Added
 
-- **Optional local VLM review for Yellow alerts (`ADR 0003`).** Added a pure-stdlib OpenAI-compatible HTTP/1.1 local VLM client and managed `llama-server.exe` supervisor in `src/ai.rs` (zero new crates in `Cargo.toml`, local/RFC1918 privacy boundary, `--alias` model normalization, clean `Drop` reaping). Reclassifies non-aligned `Similar` alerts into `SameCharacterDiffPose` (stays `Similar` with `[AI XX%]` reason in EN or PT-BR), `SameArtworkVariant` (promotes to `Variant`), or `YellowCategory::Unrelated` (hidden from `All` behind an explicit `Unrelated` filter pill) while strictly preserving pixel/RANSAC authority over `Green`, `Near-identical`, and structurally aligned `Variant` pairs. Persists verdicts in SQLite (`ai_verdicts` table in `cache.sqlite` + `alerts` columns in the review session) for 0 ms cache hits and resumable cancellation, with Settings controls for `llama-server`, Ollama, and LM Studio.
+- **Optional local VLM review for Yellow alerts (`ADR 0003`).** Added a pure-stdlib OpenAI-compatible HTTP/1.1 local VLM client and managed `llama-server.exe` supervisor in `src/ai.rs` (zero new crates in `Cargo.toml`, local/RFC1918 privacy boundary, `--alias` model normalization, clean `Drop` reaping). Reclassifies non-aligned `Similar` alerts and borderline low-inlier (`geom < 40`, non-pixel-aligned) `Variant` alerts into `SameCharacterDiffPose` / `SameSeriesTemplate` (`Similar` with `[AI XX%]` reason in EN or PT-BR), `SameArtworkVariant` (`Variant`), or `YellowCategory::Unrelated` (hidden from `All` behind an explicit `Unrelated (AI)` filter pill) while strictly preserving pixel/RANSAC authority over `Green`, `Near-identical`, pixel-aligned `Variant`, and strong geometric crops (`geom >= 40`). Persists verdicts in SQLite (`ai_verdicts` table in `cache.sqlite` + `alerts` columns in the review session) for 0 ms cache hits and resumable cancellation, with Settings controls for `llama-server`, Ollama, and LM Studio.
+
+### Fixed
+
+- **Eliminated duplicate Yellow alerts across members of the same `GreenGroup`.** Deduplicated Yellow alert emission in `src/groups.rs` by `(GreenGroup | EqClass)` instead of exact/pixel class only, preferring the Green group's highest-quality anchor copy so two `Reencoded` duplicates inside one Green group never spawn duplicate Yellow alerts against the same third image.
+- **Respected `CARGO_TARGET_DIR` in `scripts/package-release.ps1`.** Allows staging release builds from custom target directories without hardcoding `target\release`.
 
 ## [0.2.0] - 2026-12-17
 

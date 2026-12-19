@@ -26,13 +26,15 @@ A measured Spike on 19 real hard pairs (`Qwen3-VL-8B-Instruct-abliterated-v2.0` 
    - **Privacy boundary:** rejects non-loopback/non-RFC1918 endpoints by default (`allow_remote_host = false`) so private user images never leave the local network accidentally.
 2. **Strict hybrid authority boundary (never loosens Green or pixel-proven Variant).**
    - AI never touches `Green` and never performs deletions.
-   - AI never downgrades a `Near-identical` pair or a pixel/RANSAC-proven `Variant` (micro-spike, `grad_cos >= 0.35`, confirmed crop/RANSAC/rotation); on those pairs AI only attaches an optional human-readable explanation.
-   - On `Similar` pairs (non-aligned semantic frontier):
-     - `same_artwork_variant` (`confidence >= 0.70`) promotes the pair to `YellowCategory::Variant`.
-     - `same_character_diff_pose` keeps it in `YellowCategory::Similar` with an AI badge and explanation.
-     - `unrelated` (`confidence >= 0.70`) routes it to `YellowCategory::Unrelated` (kept inspectable in its own filter pill, excluded from `All` active review noise so zero pairs are silently deleted).
+   - AI never downgrades a `Near-identical` pair, a pixel-aligned `Variant` (`cell_err <= 0.20` or `grad_cos >= 0.50`), a confirmed crop (`crop_ncc`), or a strong geometric match (`geom_inliers >= 40`); on those pairs AI only attaches an optional human-readable explanation.
+   - On `Similar` pairs and borderline low-inlier geometric-only `Variant` pairs (`16 <= geom_inliers < 40`, no pixel alignment — e.g. shared store watermarks or static room backgrounds in IRL photos):
+     - `same_artwork_variant` (`confidence >= 0.70`) classifies as `YellowCategory::Variant`.
+     - `same_character_diff_pose` and `same_series_template` classify as `YellowCategory::Similar` with an AI badge and explanation.
+     - `unrelated` (`confidence >= 0.70`) routes to `YellowCategory::Unrelated` (kept inspectable in its own filter pill, excluded from `All` active review noise so zero pairs are silently deleted).
 3. **Durable SQLite persistence and pair cache.**
-   - Every AI verdict is saved immediately into `StoredYellowAlert` (`#[serde(default)]` fields, backward-compatible with v0.2.0 sessions) and cached by `(hash_a, hash_b, model, prompt_version)` in `cache.sqlite` so re-scans reuse prior verdicts at `0 ms`.
+   - Every AI verdict is saved immediately into `StoredYellowAlert` (`#[serde(default)]` fields, backward-compatible with v0.2.0 sessions) and cached by `(hash_a, hash_b, model, prompt_version, lang)` in `cache.sqlite` so re-scans reuse prior verdicts at `0 ms`.
+4. **Post-`1.0.0` model scaling roadmap.**
+   - Because `src/ai.rs` is decoupled from model weights via OpenAI-compatible HTTP, benchmarking higher-precision (`Q8_0`) or larger (`12B–14B`) local VLMs and higher preview resolutions on 16 GB GPUs (e.g. RTX 5070 Ti) against a curated labeled benchmark set requires zero architectural rework.
 
 ## Rejected alternatives
 

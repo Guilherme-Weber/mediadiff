@@ -365,6 +365,7 @@ pub fn build_groups(
 
     // 3. Non-chaining greedy star formation in descending quality order.
     let mut assigned_group: Vec<Option<usize>> = vec![None; classes.len()];
+    let mut is_group_anchor: Vec<bool> = vec![false; classes.len()];
     let mut green_groups: Vec<GreenGroup> = Vec::new();
     let mut used_green_edges: HashSet<(usize, usize)> = HashSet::new();
 
@@ -398,6 +399,7 @@ pub fn build_groups(
 
         let gid = green_groups.len();
         assigned_group[ci] = Some(gid);
+        is_group_anchor[ci] = true;
         for &nb in &direct_nbrs {
             assigned_group[nb] = Some(gid);
             let key = if ci < nb { (ci, nb) } else { (nb, ci) };
@@ -487,8 +489,12 @@ pub fn build_groups(
 
     // 4. Separate yellow alerts (all `Yellow` verdicts between distinct groups/classes + any
     //    direct `Reencoded` edge intentionally not merged across two green groups to avoid
-    //    transitive chaining). Deduplicated per equivalence-class pair.
-    let mut yellow_by_class_pair: BTreeMap<(usize, usize), YellowAlert> = BTreeMap::new();
+    //    transitive chaining). Deduplicated per `(GreenGroup | EqClass)` pair so two Reencoded
+    //    copies already inside the same GreenGroup never emit duplicate Yellow alerts against
+    //    the same third image; prefers the Green group's highest-quality anchor copy.
+    type EntityId = (bool, usize);
+    let mut yellow_by_entity_pair: BTreeMap<(EntityId, EntityId), (u8, YellowAlert)> =
+        BTreeMap::new();
 
     for v in verdicts {
         let (Some(&ca), Some(&cb)) = (hash_to_class.get(&v.hash_a), hash_to_class.get(&v.hash_b))
@@ -505,6 +511,17 @@ pub fn build_groups(
             continue;
         }
         let class_key = if ca < cb { (ca, cb) } else { (cb, ca) };
+        let ea = match assigned_group[ca] {
+            Some(g) => (true, g),
+            None => (false, ca),
+        };
+        let eb = match assigned_group[cb] {
+            Some(g) => (true, g),
+            None => (false, cb),
+        };
+        let entity_key = if ea < eb { (ea, eb) } else { (eb, ea) };
+        let anchor_score = u8::from(assigned_group[ca].is_none() || is_group_anchor[ca])
+            + u8::from(assigned_group[cb].is_none() || is_group_anchor[cb]);
         let alert = if v.certainty == Certainty::Yellow {
             Some(YellowAlert {
                 id: 0,
@@ -549,17 +566,23 @@ pub fn build_groups(
             None
         };
         if let Some(cand) = alert {
-            yellow_by_class_pair
-                .entry(class_key)
-                .and_modify(|existing| {
-                    if better_yellow_alert(&cand, existing) {
+            yellow_by_entity_pair
+                .entry(entity_key)
+                .and_modify(|(best_score, existing)| {
+                    if anchor_score > *best_score
+                        || (anchor_score == *best_score && better_yellow_alert(&cand, existing))
+                    {
+                        *best_score = anchor_score;
                         *existing = cand.clone();
                     }
                 })
-                .or_insert(cand);
+                .or_insert((anchor_score, cand));
         }
     }
-    let mut yellow_alerts: Vec<YellowAlert> = yellow_by_class_pair.into_values().collect();
+    let mut yellow_alerts: Vec<YellowAlert> = yellow_by_entity_pair
+        .into_values()
+        .map(|(_, alert)| alert)
+        .collect();
 
     // Deterministic sort of yellow alerts: Edited before Similar, then descending SSCD cosine.
     yellow_alerts.sort_by(|a, b| {
@@ -911,5 +934,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn green_group_members_do_not_emit_duplicate_yellow_alerts_against_same_third_image() {
+        // A (2000x3000) and B (1200x1800) form one Reencoded GreenGroup anchored on A.
+        // Both A and B have Yellow edges to C (another pose in the same room).
+        // `build_groups` must emit only ONE YellowAlert against C, using anchor A.
+        let mut contents = HashMap::new();
+        contents.insert(
+            [1; 32],
+            meta(r"F:\lib\IMG_9121.jpeg", 480_000, Kind::Jpeg, 2000, 3000),
+        );
+        contents.insert(
+            [2; 32],
+            meta(r"F:\lib\Gdkkuh.jpg", 165_000, Kind::Jpeg, 1200, 1800),
+        );
+        contents.insert(
+            [3; 32],
+            meta(r"F:\lib\IMG_9122.jpeg", 226_000, Kind::Jpeg, 2000, 3000),
+        );
+        let verdicts = vec![
+            verdict(
+                1,
+                2,
+                r"F:\lib\IMG_9121.jpeg",
+                r"F:\lib\Gdkkuh.jpg",
+                PairClass::Reencoded,
+            ),
+            verdict(
+                2,
+                3,
+                r"F:\lib\Gdkkuh.jpg",
+                r"F:\lib\IMG_9122.jpeg",
+                PairClass::Variant,
+            ),
+            verdict(
+                1,
+                3,
+                r"F:\lib\IMG_9121.jpeg",
+                r"F:\lib\IMG_9122.jpeg",
+                PairClass::Similar,
+            ),
+        ];
+        let out = build_groups(&contents, &[], &verdicts);
+        assert_eq!(out.green_groups.len(), 1);
+        assert_eq!(out.yellow_alerts.len(), 1);
+        assert_eq!(out.yellow_alerts[0].hash_a, [1; 32]);
+        assert_eq!(out.yellow_alerts[0].hash_b, [3; 32]);
     }
 }
