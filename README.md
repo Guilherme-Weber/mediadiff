@@ -17,7 +17,7 @@
 
 `mediadiff` is a Windows desktop and CLI tool in Rust for finding duplicate images across large libraries without merging edited, cropped, or visually similar photos into bulk deletion groups. It combines exact byte hashing (`BLAKE3`), native pixel hashing, GPU embeddings (`SSCD` on DirectML or CUDA), 8-orientation perceptual hashes, and layered Oklab verification into two strictly separated queues: confirmed duplicates (**Green**) and visual alerts (**Yellow**).
 
-**Status:** `v1.2.0` (Windows 10 and 11 x64). The desktop interface uses GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), defaults to English, and switches to Brazilian Portuguese at runtime (`--lang pt-BR` or the **Settings** tab).
+**Status:** `v1.3.0` (Windows 10 and 11 x64). The desktop interface uses GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), defaults to English, and switches to Brazilian Portuguese at runtime (`--lang pt-BR` or the **Settings** tab).
 
 <p align="center">
   <img src="docs/images/ui-green-sbs.png" alt="mediadiff Duplicates (Green) Side-by-Side review" width="49%" />
@@ -51,14 +51,14 @@ Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB
 - **Scan speed:** cold Stage 1 to 3 scan of 8,719 images finishes in `25.8 s` (DirectML embeddings + CUDA `f16` kNN); warm rerun from the SQLite cache finishes in `1.2 s` with 0 disk reads. Stage 4 Oklab verification of 67,306 candidates under a 512 MiB thumbnail budget finishes in `148.4 s` (`1.01x` unique decodes via connected-component batching). On 1.32M files (1.17M images) on seek-bound HDDs, Stage 1 completed in 118 min cold and 126 s warm.
 - **No permanent deletion:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create`, and `fs::write` are disallowed across the crate by [clippy.toml](clippy.toml). Files leave scanned folders only through the Windows Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE` after checking per-volume quota and `NukeOnDelete`) or a non-overwriting move (`MoveFileW` on the same volume; `create_new` copy + `sync_all` + `BLAKE3` verify across volumes).
 - **One physical copy always survives:** `actions::plan_actions` rejects any batch that leaves zero surviving physical copies in any group, and `execute_plan` re-hashes both a surviving copy and the target file with `BLAKE3` right before acting (TOCTOU guard). Every batch writes a durable JSON manifest validated on `mediadiff undo`.
-- **Verified builds:** 158 unit, real-disk integration, headless GPUI UI, mock local VLM, exact Multi-Index Hashing, SHA-256 self-update, and `proptest` tests (plus 1 opt-in live GitHub Releases test), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
+- **Verified builds:** 161 unit, real-disk integration, headless GPUI UI, mock local VLM, exact Multi-Index Hashing, SHA-256 self-update, VLM Quick Setup, and `proptest` tests (plus 2 opt-in live GitHub tests), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
 
 ## Installation
 
 1. Download `mediadiff-<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/Guilherme-Weber/mediadiff/releases) and extract it to a local folder.
 2. Double-click `mediadiff.exe` to open the desktop review UI, or run it from PowerShell for CLI scans.
 3. Optional GPU embedding model: place `sscd_disc_mixup.onnx` inside `models\` next to `mediadiff.exe` (or in `%LOCALAPPDATA%\mediadiff\models\`). Without the model, `mediadiff` still finds exact bytes, same native pixels, and 8-orientation `pHash`/`dHash` candidates.
-4. Optional local VLM review (`ADR 0003`): connect **Settings → Local AI / VLM review** to a local OpenAI-compatible server (`llama-server`, Ollama, or LM Studio), or place a portable `llama-server.exe` + vision `.gguf` + `*mmproj*.gguf` under `vlm\` next to `mediadiff.exe` for one-click auto-start when refining `Similar` Yellow alerts.
+4. Optional local VLM review (`ADR 0003`): open **Settings → Local AI / VLM review** and click **Download & install VLM** (1-click Quick Setup for official `ggml-org/llama.cpp` CUDA/Vulkan + `openbmb/MiniCPM-V-4_5-gguf` with SHA-256 verification and resumable downloads), or point it at an existing local OpenAI-compatible server (`llama-server`, Ollama, or LM Studio).
 
 > [!NOTE]
 > `mediadiff.exe` is not Authenticode-signed, so Windows SmartScreen may show an unknown publisher warning on first launch. Verify the download before running:

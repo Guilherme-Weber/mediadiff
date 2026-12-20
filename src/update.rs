@@ -470,7 +470,7 @@ fn build_apply_script(
     )
 }
 
-fn system32_tool(rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn system32_tool(rel: &str) -> Result<PathBuf, String> {
     let root =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let tool = root.join("System32").join(rel);
@@ -581,7 +581,7 @@ fn curl_download_file(url: &str, dest: &Path, max_bytes: u64) -> Result<(), Stri
     Ok(())
 }
 
-fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+pub(crate) fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let tar = system32_tool("tar.exe")?;
     let mut cmd = Command::new(tar);
     cmd.arg("-xf").arg(zip_path).arg("-C").arg(dest_dir);
@@ -645,7 +645,7 @@ fn locate_and_validate_payload(extract_dir: &Path) -> Result<PathBuf, String> {
     Ok(payload_dir)
 }
 
-fn verify_no_reparse_points(dir: &Path) -> Result<(), String> {
+pub(crate) fn verify_no_reparse_points(dir: &Path) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| format!("Cannot inspect staging folder: {e}"))? {
         let entry = entry.map_err(|e| format!("Staging entry error: {e}"))?;
         let path = entry.path();

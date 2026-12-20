@@ -133,6 +133,13 @@ pub(crate) struct WorkspaceView {
     pub(crate) ai_status: Option<crate::ai::AiServerStatus>,
     pub(crate) ai_cancel: Option<Arc<AtomicBool>>,
     pub(crate) managed_llama: Arc<Mutex<Option<crate::ai::ManagedLlamaServer>>>,
+    pub(crate) ai_setup_preset: crate::ai_setup::VlmPreset,
+    pub(crate) ai_setup_backend: crate::ai_setup::LlamaBackend,
+    pub(crate) ai_setup_busy: bool,
+    pub(crate) ai_setup_progress: f32,
+    pub(crate) ai_setup_indeterminate: bool,
+    pub(crate) ai_setup_status: String,
+    pub(crate) ai_setup_cancel: Option<Arc<AtomicBool>>,
     pub(crate) cached_extra_bytes: u64,
     pub(crate) cached_pending: (u64, u64),
     pub(crate) cached_yellow_pending: (u64, u64),
@@ -147,6 +154,9 @@ impl Drop for WorkspaceView {
             flag.store(true, Ordering::Relaxed);
         }
         if let Some(flag) = &self.ai_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = &self.ai_setup_cancel {
             flag.store(true, Ordering::Relaxed);
         }
         if let Ok(mut guard) = self.managed_llama.lock() {
@@ -226,6 +236,13 @@ impl WorkspaceView {
             ai_status: None,
             ai_cancel: None,
             managed_llama: Arc::new(Mutex::new(None)),
+            ai_setup_preset: crate::ai_setup::VlmPreset::MiniCpmQ6K,
+            ai_setup_backend: crate::ai_setup::LlamaBackend::detect_default(),
+            ai_setup_busy: false,
+            ai_setup_progress: 0.0,
+            ai_setup_indeterminate: false,
+            ai_setup_status: String::new(),
+            ai_setup_cancel: None,
             cached_extra_bytes: 0,
             cached_pending: (0, 0),
             cached_yellow_pending: (0, 0),
@@ -1183,6 +1200,185 @@ impl WorkspaceView {
             self.set_error(format!("Error: {e}"));
             cx.notify();
         }
+    }
+
+    pub(crate) fn set_ai_setup_preset(
+        &mut self,
+        preset: crate::ai_setup::VlmPreset,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_setup_busy {
+            return;
+        }
+        self.ai_setup_preset = preset;
+        cx.notify();
+    }
+
+    pub(crate) fn set_ai_setup_backend(
+        &mut self,
+        backend: crate::ai_setup::LlamaBackend,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_setup_busy {
+            return;
+        }
+        self.ai_setup_backend = backend;
+        cx.notify();
+    }
+
+    pub(crate) fn open_vlm_folder(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .ai_status
+            .as_ref()
+            .and_then(|s| s.local_bundle.as_ref())
+            .and_then(|b| b.model_path.parent().and_then(Path::parent))
+            .map(Path::to_path_buf)
+            .or_else(|| crate::ai_setup::default_vlm_dir().ok());
+        let Some(dir) = target else {
+            self.set_error("Cannot resolve %LOCALAPPDATA%\\mediadiff\\vlm.".to_owned());
+            cx.notify();
+            return;
+        };
+        if let Err(e) = crate::ai_setup::open_vlm_folder(&dir) {
+            self.set_error(e);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_ai_quick_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.ai_setup_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.ai_setup_status = if self.ws.lang == Lang::PtBr {
+                "Cancelando download...".to_owned()
+            } else {
+                "Cancelling download...".to_owned()
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_ai_quick_setup(&mut self, cx: &mut Context<Self>) {
+        if self.ai_setup_busy || self.busy_active() {
+            return;
+        }
+        let vlm_dir = match crate::ai_setup::default_vlm_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_error(e);
+                cx.notify();
+                return;
+            }
+        };
+        // Stop any running managed llama-server first so DLLs/files are not locked.
+        if let Ok(mut guard) = self.managed_llama.lock()
+            && let Some(mut srv) = guard.take()
+        {
+            srv.stop();
+        }
+
+        let lang = self.ws.lang;
+        let opts = crate::ai_setup::QuickSetupOptions {
+            vlm_dir,
+            preset: self.ai_setup_preset,
+            backend: self.ai_setup_backend,
+            lang,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_setup_cancel = Some(Arc::clone(&cancel));
+        self.ai_setup_busy = true;
+        self.ai_setup_indeterminate = true;
+        self.ai_setup_progress = 0.0;
+        self.clear_error();
+        self.ai_setup_status = if lang == Lang::PtBr {
+            "Iniciando configuração rápida do VLM local...".to_owned()
+        } else {
+            "Starting local VLM Quick Setup...".to_owned()
+        };
+        self.status_text.clone_from(&self.ai_setup_status);
+        cx.notify();
+
+        let prog_shared: Arc<Mutex<Option<crate::ai_setup::SetupProgress>>> =
+            Arc::new(Mutex::new(None));
+        let prog_writer = Arc::clone(&prog_shared);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = crate::ai_setup::run_quick_setup(&opts, &cancel, |p| {
+                if let Ok(mut g) = prog_writer.lock() {
+                    *g = Some(p);
+                }
+            });
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = loop {
+                if let Ok(Some(p)) = prog_shared.lock().map(|g| g.clone()) {
+                    let _ = this.update(cx, |view, cx| {
+                        if p.total_bytes > 0 {
+                            let step_base = (p.step_index.saturating_sub(1)) as f32
+                                / p.total_steps.max(1) as f32;
+                            let step_frac = (p.downloaded_bytes as f32 / p.total_bytes as f32)
+                                .clamp(0.0, 1.0)
+                                / p.total_steps.max(1) as f32;
+                            view.ai_setup_indeterminate = false;
+                            view.ai_setup_progress = (step_base + step_frac).clamp(0.0, 1.0);
+                        } else {
+                            view.ai_setup_indeterminate = true;
+                        }
+                        view.ai_setup_status.clone_from(&p.message);
+                        view.status_text = p.message;
+                        cx.notify();
+                    });
+                }
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        break Err("VLM setup worker stopped unexpectedly".to_owned());
+                    }
+                }
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.ai_setup_busy = false;
+                view.ai_setup_cancel = None;
+                view.ai_setup_indeterminate = false;
+                match res {
+                    Ok(out) => {
+                        view.ai_setup_progress = 1.0;
+                        let model_name = out
+                            .model_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("MiniCPM-V-4.5");
+                        let msg = if view.ws.lang == Lang::PtBr {
+                            format!(
+                                "VLM local pronto em {} ({model_name}). Clique em Iniciar VLM local ou Revisar com IA.",
+                                out.vlm_dir.display()
+                            )
+                        } else {
+                            format!(
+                                "Local VLM ready in {} ({model_name}). Click Start local VLM or AI review.",
+                                out.vlm_dir.display()
+                            )
+                        };
+                        view.ai_setup_status.clone_from(&msg);
+                        view.status_text = msg;
+                        view.clear_error();
+                        view.refresh_ai_status_async(cx);
+                    }
+                    Err(e) => {
+                        view.ai_setup_status.clone_from(&e);
+                        view.set_error(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_compare_mode(&mut self, mode: CompareMode, cx: &mut Context<Self>) {
@@ -3141,6 +3337,10 @@ mod tests {
             assert_eq!(this.ws.lang, Lang::PtBr);
             this.set_language(Lang::En, cx);
             assert_eq!(this.ws.lang, Lang::En);
+            this.set_ai_setup_preset(crate::ai_setup::VlmPreset::MiniCpmQ4KM, cx);
+            this.set_ai_setup_backend(crate::ai_setup::LlamaBackend::Vulkan, cx);
+            assert_eq!(this.ai_setup_preset, crate::ai_setup::VlmPreset::MiniCpmQ4KM);
+            assert_eq!(this.ai_setup_backend, crate::ai_setup::LlamaBackend::Vulkan);
             this.clear_cache(cx);
             this.apply_update_check_result(
                 Ok(crate::update::UpdateCheck::Available {

@@ -5,6 +5,12 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-20
+
+### Added
+
+- **One-click Local VLM Quick Setup in Settings (`src/ai_setup.rs`, `src/gpui_ui/settings.rs`).** Added a built-in Quick Setup panel inside **Settings → Local AI / VLM review** with zero new Cargo dependencies: auto-detects NVIDIA CUDA (`nvcuda.dll`) vs. Vulkan (`AMD / Intel / NVIDIA`), offers `MiniCPM-V 4.5 Q6_K` (`16 GB+ VRAM`, ~7.3 GiB) and `MiniCPM-V 4.5 Q4_K_M` (`8–12 GB VRAM`, ~5.7 GiB) presets, downloads official `ggml-org/llama.cpp` Windows x64 archives and `openbmb/MiniCPM-V-4_5-gguf` weights into `%LOCALAPPDATA%\mediadiff\vlm\` via resumable `curl.exe -C -` with live progress bar and clean cancellation, verifies every downloaded archive and GGUF file against official SHA-256 digests in pure Rust, and includes an **Open `vlm/` folder** shortcut.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added

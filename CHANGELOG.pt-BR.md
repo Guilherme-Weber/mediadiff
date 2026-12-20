@@ -5,6 +5,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [1.3.0] - 2026-12-20
+
+### Adicionado
+
+- **Configuração rápida (1 clique) do VLM local em Opções (`src/ai_setup.rs`, `src/gpui_ui/settings.rs`).** Adicionado painel de Quick Setup dentro de **Opções → Revisão local por IA / VLM** sem novas dependências Cargo: detecta automaticamente NVIDIA CUDA (`nvcuda.dll`) vs. Vulkan (`AMD / Intel / NVIDIA`), oferece presets `MiniCPM-V 4.5 Q6_K` (`16 GB+ VRAM`, ~7,3 GiB) e `MiniCPM-V 4.5 Q4_K_M` (`8–12 GB VRAM`, ~5,7 GiB), baixa os binários oficiais `ggml-org/llama.cpp` Windows x64 e os pesos `openbmb/MiniCPM-V-4_5-gguf` em `%LOCALAPPDATA%\mediadiff\vlm\` via `curl.exe -C -` retomável com barra de progresso ao vivo e cancelamento limpo, valida todos os arquivos em SHA-256 em Rust puro e inclui o botão **Abrir pasta `vlm/`**.
+
 ## [1.2.0] - 2026-12-20
 
 ### Adicionado

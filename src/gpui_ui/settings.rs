@@ -1,6 +1,7 @@
 //! Settings page for the GPUI Kit front end (Language, SQLite cache clear, Updates, About).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress as UiProgress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -11,6 +12,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
 };
 
+use crate::ai_setup::{LlamaBackend, VlmPreset};
 use crate::i18n::{self, Lang};
 use crate::workspace::GITHUB_REPO_URL;
 
@@ -327,6 +329,141 @@ pub fn render_settings_page(
                                     this.set_ai_endpoint_preset("http://127.0.0.1:1234", cx);
                                 })),
                         ),
+                )
+                .child(
+                    v_flex()
+                        .mt_2()
+                        .p_3()
+                        .gap_2()
+                        .rounded_sm()
+                        .bg(theme.muted)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(fg)
+                                                .child(labels.settings_ai_quick_setup_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child(labels.settings_ai_quick_setup_note),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .when(view.ai_setup_busy, |row| {
+                                            row.child(
+                                                Button::new("settings-ai-setup-cancel")
+                                                    .small()
+                                                    .danger()
+                                                    .label(labels.btn_cancel)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_ai_quick_setup(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when(!view.ai_setup_busy, |row| {
+                                            let install_btn =
+                                                Button::new("settings-ai-quick-setup")
+                                                    .small()
+                                                    .label(labels.btn_ai_quick_setup)
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_ai_quick_setup(cx);
+                                                    }));
+                                            row.child(if has_local_bundle {
+                                                install_btn
+                                            } else {
+                                                install_btn.primary()
+                                            })
+                                        })
+                                        .child(
+                                            Button::new("settings-ai-open-folder")
+                                                .small()
+                                                .icon(IconName::FolderOpen)
+                                                .label(labels.btn_ai_open_folder)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_vlm_folder(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("settings-ai-model-q6")
+                                        .xsmall()
+                                        .label(VlmPreset::MiniCpmQ6K.label(lang))
+                                        .selected(view.ai_setup_preset == VlmPreset::MiniCpmQ6K)
+                                        .disabled(busy || view.ai_setup_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_ai_setup_preset(VlmPreset::MiniCpmQ6K, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-ai-model-q4")
+                                        .xsmall()
+                                        .label(VlmPreset::MiniCpmQ4KM.label(lang))
+                                        .selected(view.ai_setup_preset == VlmPreset::MiniCpmQ4KM)
+                                        .disabled(busy || view.ai_setup_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_ai_setup_preset(VlmPreset::MiniCpmQ4KM, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("settings-ai-backend-cuda")
+                                        .xsmall()
+                                        .label(LlamaBackend::Cuda.label())
+                                        .selected(view.ai_setup_backend == LlamaBackend::Cuda)
+                                        .disabled(busy || view.ai_setup_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_ai_setup_backend(LlamaBackend::Cuda, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-ai-backend-vulkan")
+                                        .xsmall()
+                                        .label(LlamaBackend::Vulkan.label())
+                                        .selected(view.ai_setup_backend == LlamaBackend::Vulkan)
+                                        .disabled(busy || view.ai_setup_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_ai_setup_backend(LlamaBackend::Vulkan, cx);
+                                        })),
+                                ),
+                        )
+                        .children(view.ai_setup_busy.then(|| {
+                            UiProgress::new("settings-ai-setup-progress")
+                                .xsmall()
+                                .loading(view.ai_setup_indeterminate)
+                                .value((view.ai_setup_progress * 100.0).clamp(0.0, 100.0))
+                        }))
+                        .children((!view.ai_setup_status.is_empty()).then(|| {
+                            div()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(view.ai_setup_status.clone())
+                        })),
                 ),
         )
         // Updates card
