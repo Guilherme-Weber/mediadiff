@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod ai;
+pub mod ai_setup;
 pub mod cache;
 pub mod comparer;
 pub mod decode;
