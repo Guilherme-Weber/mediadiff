@@ -6,8 +6,8 @@ Este guia cobre a interface desktop, os comandos da CLI, as ações seguras sobr
 
 - **Interface desktop:** dê duplo clique em `mediadiff.exe`, ou execute `mediadiff` sem argumentos. Ao abrir pelo Explorador do Windows, a janela de console é fechada automaticamente.
 - **Abrir sessão salva:** `mediadiff ui [--session "D:\work\session.sqlite"] [--cache <arquivo>] [--model <arquivo>] [--lang en|pt-BR]`.
-- **Trocar idioma:** clique no botão que exibe o idioma ativo (`EN` / `PT-BR`) no canto superior direito ou use a aba **Opções** no rodapé da barra lateral esquerda.
-- **Limpar cache e sobre o programa:** abra **Opções** no rodapé lateral para ver tamanho e contagem de linhas do cache SQLite, limpar e compactar o cache (**Limpar cache**), verificar atualizações ou abrir o repositório e Releases no GitHub.
+- **Trocar idioma:** abra a aba **Opções** no rodapé da barra lateral esquerda para alternar entre Português (BR) e Inglês (`EN`).
+- **Limpar cache, atualizações e sobre o programa:** abra **Opções** no rodapé lateral para ver tamanho e contagem de linhas do cache SQLite, limpar e compactar o cache (**Limpar cache**), verificar e instalar atualizações verificadas por SHA-256 das Releases do GitHub (**Verificar atualizações** / **Baixar e instalar**), configurar a revisão opcional por IA/VLM local ou abrir o repositório e Releases no GitHub.
 
 ## Diferença entre Grupos Verdes e Alertas Amarelos
 
@@ -52,6 +52,7 @@ mediadiff undo "D:\work\manifests\batch-....json" --session "D:\work\session.sql
 
 ```powershell
 mediadiff scan <pasta>... [opções]
+mediadiff update [--check]
 ```
 
 | Opção | Padrão | Efeito |

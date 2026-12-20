@@ -5,6 +5,20 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-20
+
+### Added
+
+- **Verified GitHub Releases self-update in Settings and CLI (`src/update.rs`).** Added zero-dependency HTTPS update checking and installation (`mediadiff update [--check]` and **Settings → Updates → Check for updates / Download & install**) using Windows' built-in `System32\curl.exe` (strict HTTPS + GitHub host allowlist, Schannel native TLS) and `System32\tar.exe`, pure-Rust FIPS 180-4 SHA-256 verification against `SHA256SUMS.txt`, symlink/reparse-point staging guards, writable portable-install validation, and detached in-place replacement preserving `models/`, `vlm/`, review sessions, and SQLite caches.
+- **Side-by-side CLI regression harness (`scripts/regression.ps1`).** Compares any baseline release tag or binary against a candidate build on a read-only copy corpus, diffing Green groups, Yellow alerts, and wall time with optional `-FailOnGreenDiff`.
+- **High-DPI UI screenshots (`docs/images/`).** Added synthetic-artwork screenshots of **Duplicates (Green)** Side-by-Side and **Alerts (Yellow)** Diff Map in `README.md` and `README.pt-BR.md`.
+
+### Changed
+
+- **Exact Multi-Index Hashing (MIH) for large `phash_candidates` collections (`src/knn.rs`).** Replaced the `O(N^2)` 256-bit Hamming scan for large collections (`>= 2,048` unique hashes, `max_dist <= 49`) with exact 25-slice pigeonhole CSR bucket indexing across all 8 dihedral orientations, verified bit-for-bit identical against linear scan.
+- **GPU-native zoom and pan in the GPUI comparer (`src/gpui_ui/comparer.rs`, `src/comparer.rs`).** Replaced per-frame CPU `ZoomState::slice_viewport` re-slicing and D3D11 texture re-uploads on zoom/pan with GPU quad scale/offset transforms (`ZoomState::gpu_quad_transform`) inside clipped viewport wells.
+- **Updated dependencies.** Bumped `rusqlite` `0.43.0` -> `0.44.0` (bundled SQLite) and `serde` `1.0.228` -> `1.0.230` across the workspace and `fuzz/`.
+
 ## [1.1.0] - 2026-12-19
 
 ### Changed

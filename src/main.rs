@@ -3,6 +3,7 @@
 //!   session (`--session <file>`) or JSON/CSV report.
 //! - `mediadiff ui [--session <file>]` opens the GPUI desktop review interface (English / pt-BR).
 //! - `mediadiff undo <manifest.json>` safely restores a moved action batch from its manifest.
+//! - `mediadiff update [--check]` checks GitHub Releases, verifies SHA-256, and updates in place.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use mediadiff::knn::{
 use mediadiff::read::ReadOptions;
 use mediadiff::report;
 use mediadiff::session::ReviewSession;
+use mediadiff::update;
 use mediadiff::verify::{CropMode, VerifyOptions};
 #[cfg(feature = "ui")]
 use mediadiff::workspace::UiOptions;
@@ -35,6 +37,7 @@ Usage:
   mediadiff ui [--session <file>] [--cache <file>] [--model <file>] [--lang pt-BR|en]
   mediadiff scan <folder>... [options]
   mediadiff undo <manifest.json> [--session <file>]
+  mediadiff update [--check]
 
 Scan options:
   --exclude <folder>     Leave a folder out (repeatable)
@@ -107,12 +110,17 @@ struct UndoArgs {
     session: Option<PathBuf>,
 }
 
+struct UpdateArgs {
+    check_only: bool,
+}
+
 enum Command {
     Help,
     Version,
     Scan(Box<Args>),
     Ui(UiArgs),
     Undo(UndoArgs),
+    Update(UpdateArgs),
 }
 
 fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, lexopt::Error> {
@@ -120,6 +128,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
     let mut p = lexopt::Parser::from_args(args);
     let mut command: Option<String> = None;
     let mut lang = Lang::default();
+    let mut update_check_only = false;
     let mut a = Args {
         roots: Vec::new(),
         exclude: Vec::new(),
@@ -188,9 +197,10 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
             Long("max-phash") => a.max_phash = p.value()?.parse()?,
             Long("memory-mib") => a.memory_mib = p.value()?.parse()?,
             Long("allow-drive-root") => a.allow_drive_root = true,
+            Long("check") => update_check_only = true,
             Value(v) if command.is_none() => {
                 let v = v.string()?;
-                if !matches!(v.as_str(), "scan" | "ui" | "undo") {
+                if !matches!(v.as_str(), "scan" | "ui" | "undo" | "update") {
                     return Err(format!("unknown command {v:?}").into());
                 }
                 command = Some(v);
@@ -233,6 +243,9 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
                 session: a.session,
             }))
         }
+        Some("update") => Ok(Command::Update(UpdateArgs {
+            check_only: update_check_only,
+        })),
         Some("scan") if a.roots.is_empty() => Err("scan needs at least one folder".into()),
         Some("scan") if a.threads == 0 || a.memory_mib == 0 => {
             Err("--threads and --memory-mib must be at least 1".into())
@@ -280,6 +293,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::Update(args)) => match run_update_cmd(&args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
             ExitCode::from(2)
@@ -314,6 +334,44 @@ fn run_ui_cmd(args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(not(feature = "ui"))]
 fn run_ui_cmd(_args: &UiArgs) -> Result<(), Box<dyn std::error::Error>> {
     Err("this binary was built without the desktop UI (`--features ui`)".into())
+}
+
+fn run_update_cmd(args: &UpdateArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let check = update::check_latest_release(update::CURRENT_VERSION)?;
+    match check {
+        update::UpdateCheck::UpToDate { current, latest } => {
+            println!("mediadiff v{current} is up to date (latest: v{latest}).");
+            Ok(ExitCode::SUCCESS)
+        }
+        update::UpdateCheck::Available { current, release } => {
+            let mib = release.zip_size as f64 / (1024.0 * 1024.0);
+            println!(
+                "Update available: v{} (current: v{current}, {mib:.1} MiB) — {}",
+                release.version, release.html_url
+            );
+            if args.check_only {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let exe = std::env::current_exe()?;
+            let install_dir = exe
+                .parent()
+                .ok_or("cannot determine mediadiff executable directory")?;
+            update::validate_install_dir(install_dir)?;
+            println!("Downloading {} and verifying SHA-256...", release.zip_name);
+            let staged = update::download_and_stage(&release)?;
+            println!(
+                "SHA-256 verified ({}). Applying update...",
+                staged.sha256_hex
+            );
+            update::spawn_detached_apply(&staged, install_dir, false)?;
+            println!(
+                "Update to v{} scheduled in '{}'; preserving models/, vlm/, and sessions.",
+                staged.version,
+                install_dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn run_undo_cmd(args: &UndoArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {

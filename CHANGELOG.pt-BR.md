@@ -5,6 +5,20 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [1.2.0] - 2026-12-20
+
+### Adicionado
+
+- **Atualização automática verificada por SHA-256 nas Opções e CLI (`src/update.rs`).** Adicionadas verificação e instalação de atualizações oficiais do GitHub Releases (`mediadiff update [--check]` e **Opções → Atualizações → Verificar atualizações / Baixar e instalar**) sem crates externas de rede, usando `System32\curl.exe` (HTTPS estrito + allowlist de hosts GitHub + TLS nativo Schannel) e `System32\tar.exe`, validação SHA-256 FIPS 180-4 em Rust puro contra `SHA256SUMS.txt`, bloqueio de symlinks/reparse points, checagem de diretório portátil gravável e substituição segura preservando `models/`, `vlm/`, sessões e cache SQLite.
+- **Script de regressão CLI lado a lado (`scripts/regression.ps1`).** Compara qualquer tag de release ou executável base contra um binário candidato em cópias somente leitura, comparando grupos Verdes, alertas Amarelos e tempo total com opção `-FailOnGreenDiff`.
+- **Capturas de tela em alta resolução da interface (`docs/images/`).** Adicionadas imagens sintéticas de **Duplicatas (Verde)** Lado a lado e **Alertas (Amarelo)** Mapa de diferenças no `README.md` e `README.pt-BR.md`.
+
+### Alterado
+
+- **Multi-Index Hashing (MIH) exato para `phash_candidates` em coleções grandes (`src/knn.rs`).** Substituída a varredura `O(N^2)` para coleções com `>= 2.048` hashes únicos (`max_dist <= 49`) por índice CSR exato em 25 fatias disjuntas sobre as 8 orientações, validado bit a bit contra a busca linear.
+- **Zoom e arrasto (pan) nativos na GPU no comparador GPUI (`src/gpui_ui/comparer.rs`, `src/comparer.rs`).** Eliminado o fatiamento em CPU e re-upload de textura D3D11 a cada quadro de zoom/pan, usando transformações de escala/deslocamento diretamente na GPU (`ZoomState::gpu_quad_transform`).
+- **Atualização de dependências.** Atualizados `rusqlite` `0.43.0` -> `0.44.0` (SQLite embutido) e `serde` `1.0.228` -> `1.0.230` no workspace e em `fuzz/`.
+
 ## [1.1.0] - 2026-12-19
 
 ### Alterado

@@ -13,16 +13,58 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, ImageSource, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px, uniform_list,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, RenderImage, ScrollEvent,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px,
+    relative, uniform_list,
 };
 
-use crate::comparer::CompareMode;
+use crate::comparer::{CompareMode, ZoomState};
 use crate::i18n;
 use crate::paths::path_key;
 use crate::session::Decision;
 
 use super::{NavTab, WorkspaceView};
+
+/// Renders an image inside a clipped viewport well using GPU-native scale/translate transforms
+/// (`ZoomState::gpu_quad_transform`) so pan and zoom never re-slice pixels or re-upload textures.
+fn zoomed_image_well(tex: Option<std::sync::Arc<RenderImage>>, zoom: ZoomState) -> gpui_kit::Div {
+    let (scale, left_frac, top_frac) = zoom.gpu_quad_transform();
+    if scale <= 1.01 {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(tex.map(|ri| {
+                img(ImageSource::Render(ri))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+            }))
+    } else {
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .children(tex.map(|ri| {
+                div()
+                    .absolute()
+                    .left(relative(left_frac))
+                    .top(relative(top_frac))
+                    .w(relative(scale))
+                    .h(relative(scale))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(ImageSource::Render(ri))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+            }))
+    }
+}
 
 /// Renders the right-hand comparer workspace (toolbar, viewport, reason bar, and Green member list).
 pub fn render_comparer_pane(
@@ -156,19 +198,7 @@ pub fn render_comparer_pane(
                     .h_full()
                     .min_w_0()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .children(view.left_img.clone().map(|ri| {
-                                img(ImageSource::Render(ri))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain)
-                            })),
-                    )
+                    .child(zoomed_image_well(view.left_img.clone(), view.ws.zoom))
                     .child(
                         h_flex()
                             .items_center()
@@ -204,19 +234,7 @@ pub fn render_comparer_pane(
                     .h_full()
                     .min_w_0()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .children(view.right_img.clone().map(|ri| {
-                                img(ImageSource::Render(ri))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain)
-                            })),
-                    )
+                    .child(zoomed_image_well(view.right_img.clone(), view.ws.zoom))
                     .child(
                         h_flex()
                             .items_center()
@@ -272,19 +290,7 @@ pub fn render_comparer_pane(
                 .on_mouse_down(MouseButton::Left, cx.listener(on_viewport_mouse_down))
                 .on_mouse_move(cx.listener(on_viewport_mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(on_blink_mouse_up))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .children(active_tex.map(|ri| {
-                            img(ImageSource::Render(ri))
-                                .size_full()
-                                .object_fit(ObjectFit::Contain)
-                        })),
-                )
+                .child(zoomed_image_well(active_tex, view.ws.zoom))
                 .child(
                     div()
                         .text_xs()
@@ -309,19 +315,7 @@ pub fn render_comparer_pane(
             .on_mouse_down(MouseButton::Left, cx.listener(on_viewport_mouse_down))
             .on_mouse_move(cx.listener(on_viewport_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(on_viewport_mouse_up))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .children(view.diff_img.clone().map(|ri| {
-                        img(ImageSource::Render(ri))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                    })),
-            )
+            .child(zoomed_image_well(view.diff_img.clone(), view.ws.zoom))
             .into_any_element(),
     };
 
