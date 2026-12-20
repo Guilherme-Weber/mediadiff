@@ -800,7 +800,15 @@ impl WorkspaceView {
                             view.status_text = summary_msg;
                         }
                     }
-                    Err(msg) => view.set_error(msg),
+                    Err(msg) => {
+                        view.status_text = if lang == Lang::PtBr {
+                            "Revisão por IA falhou — verifique Opções → Revisão local por IA / VLM."
+                                .to_owned()
+                        } else {
+                            "AI review failed — check Settings → Local AI / VLM review.".to_owned()
+                        };
+                        view.set_error(msg);
+                    }
                 }
                 view.schedule_comparer_refresh(cx);
                 cx.notify();
@@ -1801,7 +1809,15 @@ impl WorkspaceView {
                             format!("Local VLM ready on GPU ({model}).")
                         };
                     }
-                    Err(msg) => view.set_error(msg),
+                    Err(msg) => {
+                        view.status_text = if lang == Lang::PtBr {
+                            "Revisão por IA falhou — verifique Opções → Revisão local por IA / VLM."
+                                .to_owned()
+                        } else {
+                            "AI review failed — check Settings → Local AI / VLM review.".to_owned()
+                        };
+                        view.set_error(msg);
+                    }
                 }
                 view.refresh_ai_status_async(cx);
                 cx.notify();
@@ -1969,12 +1985,12 @@ impl WorkspaceView {
                         done_flag.store(true, Ordering::Relaxed);
                         return Err(if lang == Lang::PtBr {
                             format!(
-                                "Servidor IA inacessível em {}. Inicie Ollama/LM Studio ou coloque o pacote portátil em vlm\\.",
+                                "Servidor IA inacessível em {}. Use Opções → Configuração rápida (1 clique) ou inicie Ollama/LM Studio.",
                                 cfg.endpoint
                             )
                         } else {
                             format!(
-                                "AI server unreachable at {}. Start Ollama/LM Studio or place portable bundle in vlm\\.",
+                                "AI server unreachable at {}. Use Settings → Quick Setup (1-click local VLM) or start Ollama/LM Studio.",
                                 cfg.endpoint
                             )
                         });
@@ -2073,7 +2089,15 @@ impl WorkspaceView {
                             )
                         };
                     }
-                    Err(msg) => view.set_error(msg),
+                    Err(msg) => {
+                        view.status_text = if lang == Lang::PtBr {
+                            "Revisão por IA falhou — verifique Opções → Revisão local por IA / VLM."
+                                .to_owned()
+                        } else {
+                            "AI review failed — check Settings → Local AI / VLM review.".to_owned()
+                        };
+                        view.set_error(msg);
+                    }
                 }
                 view.refresh_ai_status_async(cx);
                 cx.notify();

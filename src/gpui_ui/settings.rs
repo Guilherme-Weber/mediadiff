@@ -198,6 +198,7 @@ pub fn render_settings_page(
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 h_flex()
@@ -223,13 +224,15 @@ pub fn render_settings_page(
                             .child(div().text_xs().text_color(muted_fg).child(cache_stats_line)),
                     )
                     .child(
-                        Button::new("settings-clear-cache")
-                            .small()
-                            .label(labels.btn_clear_cache)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_cache(cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("settings-clear-cache")
+                                .small()
+                                .label(labels.btn_clear_cache)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_cache(cx);
+                                })),
+                        ),
                     ),
             ),
         )
@@ -244,6 +247,7 @@ pub fn render_settings_page(
                         .child(
                             v_flex()
                                 .flex_1()
+                                .min_w_0()
                                 .gap_1()
                                 .child(
                                     h_flex()
@@ -265,6 +269,7 @@ pub fn render_settings_page(
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_2()
                                 .child(
                                     Button::new("settings-ai-test")
@@ -340,66 +345,21 @@ pub fn render_settings_page(
                         .border_1()
                         .border_color(theme.border)
                         .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
+                            v_flex()
+                                .min_w_0()
+                                .gap_0p5()
                                 .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(fg)
-                                                .child(labels.settings_ai_quick_setup_title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted_fg)
-                                                .child(labels.settings_ai_quick_setup_note),
-                                        ),
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(fg)
+                                        .child(labels.settings_ai_quick_setup_title),
                                 )
                                 .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .when(view.ai_setup_busy, |row| {
-                                            row.child(
-                                                Button::new("settings-ai-setup-cancel")
-                                                    .small()
-                                                    .danger()
-                                                    .label(labels.btn_cancel)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cancel_ai_quick_setup(cx);
-                                                    })),
-                                            )
-                                        })
-                                        .when(!view.ai_setup_busy, |row| {
-                                            let install_btn =
-                                                Button::new("settings-ai-quick-setup")
-                                                    .small()
-                                                    .label(labels.btn_ai_quick_setup)
-                                                    .disabled(busy)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.start_ai_quick_setup(cx);
-                                                    }));
-                                            row.child(if has_local_bundle {
-                                                install_btn
-                                            } else {
-                                                install_btn.primary()
-                                            })
-                                        })
-                                        .child(
-                                            Button::new("settings-ai-open-folder")
-                                                .small()
-                                                .icon(IconName::FolderOpen)
-                                                .label(labels.btn_ai_open_folder)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_vlm_folder(cx);
-                                                })),
-                                        ),
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(labels.settings_ai_quick_setup_note),
                                 ),
                         )
                         .child(
@@ -452,6 +412,46 @@ pub fn render_settings_page(
                                         })),
                                 ),
                         )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .pt_1()
+                                .when(view.ai_setup_busy, |row| {
+                                    row.child(
+                                        Button::new("settings-ai-setup-cancel")
+                                            .small()
+                                            .danger()
+                                            .label(labels.btn_cancel)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_ai_quick_setup(cx);
+                                            })),
+                                    )
+                                })
+                                .when(!view.ai_setup_busy, |row| {
+                                    let install_btn = Button::new("settings-ai-quick-setup")
+                                        .small()
+                                        .label(labels.btn_ai_quick_setup)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_ai_quick_setup(cx);
+                                        }));
+                                    row.child(if has_local_bundle {
+                                        install_btn
+                                    } else {
+                                        install_btn.primary()
+                                    })
+                                })
+                                .child(
+                                    Button::new("settings-ai-open-folder")
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .label(labels.btn_ai_open_folder)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_vlm_folder(cx);
+                                        })),
+                                ),
+                        )
                         .children(view.ai_setup_busy.then(|| {
                             UiProgress::new("settings-ai-setup-progress")
                                 .xsmall()
@@ -476,6 +476,7 @@ pub fn render_settings_page(
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 h_flex()
@@ -496,6 +497,8 @@ pub fn render_settings_page(
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
+                            .flex_wrap()
                             .gap_2()
                             .when_some(view.available_update.as_ref(), |row, rel| {
                                 row.child(
@@ -543,6 +546,7 @@ pub fn render_settings_page(
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 h_flex()
@@ -575,14 +579,16 @@ pub fn render_settings_page(
                             ),
                     )
                     .child(
-                        Button::new("settings-open-github")
-                            .small()
-                            .primary()
-                            .icon(IconName::Github)
-                            .label(labels.btn_open_github)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_github(cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("settings-open-github")
+                                .small()
+                                .primary()
+                                .icon(IconName::Github)
+                                .label(labels.btn_open_github)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_github(cx);
+                                })),
+                        ),
                     ),
             ),
         )

@@ -170,6 +170,7 @@ pub fn default_vlm_dir() -> Result<PathBuf, String> {
 
 /// Ensures `dir` exists and opens it in Windows Explorer.
 pub fn open_vlm_folder(dir: &Path) -> Result<(), String> {
+    ensure_clean_vlm_root(dir)?;
     fs::create_dir_all(dir).map_err(|e| format!("Failed to create '{}': {e}", dir.display()))?;
     #[cfg(windows)]
     {
@@ -348,6 +349,7 @@ pub fn run_quick_setup(
     on_progress: impl Fn(SetupProgress),
 ) -> Result<SetupOutcome, String> {
     let lang = opts.lang;
+    ensure_clean_vlm_root(&opts.vlm_dir)?;
     let server_dir = opts.vlm_dir.join("llama-server");
     let models_dir = opts.vlm_dir.join("models");
     let tmp_dir = opts.vlm_dir.join(".setup-tmp");
@@ -751,6 +753,44 @@ fn copy_flat_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
             fs::copy(&p, dst_dir.join(name))
                 .map_err(|e| format!("Failed to install '{}': {e}", name.to_string_lossy()))?;
         }
+    }
+    Ok(())
+}
+
+/// If `vlm_dir` is a dangling directory junction or symlink (whose target was removed), clears the
+/// broken reparse entry so `fs::create_dir_all` does not fail with Windows `ERROR_ALREADY_EXISTS`.
+fn ensure_clean_vlm_root(vlm_dir: &Path) -> Result<(), String> {
+    let Ok(sym) = fs::symlink_metadata(vlm_dir) else {
+        return Ok(());
+    };
+    if fs::metadata(vlm_dir).is_ok() {
+        return Ok(());
+    }
+    let is_broken_link = sym.file_type().is_symlink() || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            (sym.file_attributes() & 0x0400) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    if is_broken_link {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "remove broken dangling VLM directory junction before creating %LOCALAPPDATA%\\mediadiff\\vlm"
+        )]
+        fs::remove_dir(vlm_dir)
+            .or_else(|_| {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "fallback removal for dangling VLM symlink file"
+                )]
+                fs::remove_file(vlm_dir)
+            })
+            .map_err(|e| format!("Cannot clear broken VLM link '{}': {e}", vlm_dir.display()))?;
     }
     Ok(())
 }
