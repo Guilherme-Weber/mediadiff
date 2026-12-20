@@ -1223,7 +1223,6 @@ impl WorkspaceView {
             return;
         }
         self.ws.zoom.zoom_in();
-        self.render_zoomed_from_cache();
         cx.notify();
     }
 
@@ -1232,7 +1231,6 @@ impl WorkspaceView {
             return;
         }
         self.ws.zoom.zoom_out();
-        self.render_zoomed_from_cache();
         cx.notify();
     }
 
@@ -1241,7 +1239,6 @@ impl WorkspaceView {
             return;
         }
         self.ws.zoom.reset();
-        self.render_zoomed_from_cache();
         cx.notify();
     }
 
@@ -1250,7 +1247,6 @@ impl WorkspaceView {
             return;
         }
         self.ws.zoom.pan(dx, dy);
-        self.render_zoomed_from_cache();
         cx.notify();
     }
 
@@ -2113,16 +2109,15 @@ impl WorkspaceView {
         self.compare_reason = info.reason;
 
         self.left_img = self.ws.lru.get_cached(&info.left_path).and_then(|a| {
-            let base_a = if !is_green
+            if !is_green
                 && let Some(cm) = self.ws.active_crop
                 && cm.a_is_larger
             {
-                cmp::draw_crop_box(&a, &cm)
+                let boxed = cmp::draw_crop_box(&a, &cm);
+                rgba_to_render_image(&boxed)
             } else {
-                (*a).clone()
-            };
-            let sliced = self.ws.zoom.slice_viewport(&base_a);
-            rgba_to_render_image(&sliced)
+                rgba_to_render_image(&a)
+            }
         });
         self.right_img = self.ws.lru.get_cached(&info.right_path).and_then(|b| {
             let mut b_rot = verify::orient_rgba(&b, info.orient);
@@ -2132,8 +2127,7 @@ impl WorkspaceView {
             {
                 b_rot = cmp::draw_crop_box(&b_rot, &cm);
             }
-            let sliced = self.ws.zoom.slice_viewport(&b_rot);
-            rgba_to_render_image(&sliced)
+            rgba_to_render_image(&b_rot)
         });
         self.diff_img = if self.ws.compare_mode == CompareMode::DiffMap {
             let diff_key = (
@@ -2146,10 +2140,7 @@ impl WorkspaceView {
                 .as_ref()
                 .filter(|(k, _)| *k == diff_key)
                 .map(|(_, d)| Arc::clone(d))
-                .and_then(|d| {
-                    let sliced = self.ws.zoom.slice_viewport(&d);
-                    rgba_to_render_image(&sliced)
-                })
+                .and_then(|d| rgba_to_render_image(&d))
         } else {
             None
         };

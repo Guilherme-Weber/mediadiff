@@ -78,6 +78,17 @@ impl ZoomState {
         *self = Self::default();
     }
 
+    /// Returns `(scale, left_frac, top_frac)` for GPU-native quad zoom/pan inside an
+    /// `overflow_hidden` viewport container without CPU pixel slicing or texture re-upload.
+    #[must_use]
+    pub fn gpu_quad_transform(&self) -> (f32, f32, f32) {
+        if self.zoom <= 1.01 {
+            return (1.0, 0.0, 0.0);
+        }
+        let z = self.zoom;
+        (z, 0.5 - self.center_x * z, 0.5 - self.center_y * z)
+    }
+
     fn clamp_center(&mut self) {
         let half = (0.5 / self.zoom).min(0.5);
         self.center_x = self.center_x.clamp(half, 1.0 - half);
@@ -380,6 +391,10 @@ mod tests {
         assert_eq!(z.slice_viewport(&img).width, 100);
         z.zoom_in();
         z.zoom_in();
+        let (scale, lx, ty) = z.gpu_quad_transform();
+        assert!((scale - z.zoom).abs() < 1e-5);
+        assert!((lx - (0.5 - 0.5 * scale)).abs() < 1e-5);
+        assert!((ty - (0.5 - 0.5 * scale)).abs() < 1e-5);
         let view = z.slice_viewport(&img);
         assert!(view.width < 100 && view.height < 80);
         z.reset();
