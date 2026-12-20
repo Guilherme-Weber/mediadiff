@@ -29,6 +29,7 @@ pub mod recycle;
 pub mod report;
 pub mod scan;
 pub mod session;
+pub mod update;
 pub mod verify;
 #[cfg(windows)]
 pub mod wic;

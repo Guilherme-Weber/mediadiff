@@ -6,8 +6,8 @@ This guide covers the desktop interface, CLI commands, safe file actions, and op
 
 - **Desktop UI:** double-click `mediadiff.exe`, or run `mediadiff` with no arguments. Running from Windows Explorer detaches the console window automatically.
 - **Open a saved session:** `mediadiff ui [--session "D:\work\session.sqlite"] [--cache <file>] [--model <file>] [--lang en|pt-BR]`.
-- **Switch language:** click the active language button (`EN` / `PT-BR`) in the top-right corner or use the **Settings** tab in the left sidebar footer.
-- **Clear cache and program info:** open **Settings** in the bottom-left navigation pane to inspect cache size and row counts, clear and vacuum the SQLite scan cache (`Clear cache`), check update status, or open the GitHub repository and Releases page.
+- **Switch language:** open the **Settings** tab in the left sidebar footer to switch between English (`EN`) and Brazilian Portuguese (`PT-BR`).
+- **Clear cache, updates, and program info:** open **Settings** in the bottom-left navigation pane to inspect cache size and row counts, clear and vacuum the SQLite scan cache (`Clear cache`), check for and install verified GitHub Release updates (`Check for updates` / `Download & install`), configure optional local VLM review, or open the GitHub repository and Releases page.
 
 ## Understanding Green Groups vs Yellow Alerts
 
@@ -52,6 +52,7 @@ mediadiff undo "D:\work\manifests\batch-....json" --session "D:\work\session.sql
 
 ```powershell
 mediadiff scan <folder>... [options]
+mediadiff update [--check]
 ```
 
 | Option | Default | Effect |

@@ -6,6 +6,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
 };
@@ -359,11 +360,26 @@ pub fn render_settings_page(
                     .child(
                         h_flex()
                             .gap_2()
+                            .when_some(view.available_update.as_ref(), |row, rel| {
+                                row.child(
+                                    Button::new("settings-install-update")
+                                        .small()
+                                        .primary()
+                                        .label(format!(
+                                            "{} v{}",
+                                            labels.btn_install_update, rel.version
+                                        ))
+                                        .disabled(busy || view.update_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_available_update(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("settings-check-updates")
                                     .small()
                                     .label(labels.btn_check_updates)
-                                    .disabled(busy)
+                                    .disabled(busy || view.update_busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_updates(cx);
                                     })),

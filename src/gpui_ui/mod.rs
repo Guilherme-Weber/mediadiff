@@ -126,6 +126,9 @@ pub(crate) struct WorkspaceView {
     pub(crate) cache_stats: CacheStats,
     pub(crate) model_status: String,
     pub(crate) update_status: String,
+    pub(crate) update_busy: bool,
+    pub(crate) last_update_check: Option<crate::update::UpdateCheck>,
+    pub(crate) available_update: Option<crate::update::ReleaseInfo>,
     pub(crate) ai_config: crate::ai::AiConfig,
     pub(crate) ai_status: Option<crate::ai::AiServerStatus>,
     pub(crate) ai_cancel: Option<Arc<AtomicBool>>,
@@ -216,6 +219,9 @@ impl WorkspaceView {
             cache_stats,
             model_status,
             update_status: String::new(),
+            update_busy: false,
+            last_update_check: None,
+            available_update: None,
             ai_config,
             ai_status: None,
             ai_cancel: None,
@@ -351,8 +357,8 @@ impl WorkspaceView {
                 .status_ready
                 .clone_into(&mut self.status_text);
         }
-        if !self.update_status.is_empty() {
-            self.update_status = Self::format_update_notice(lang);
+        if let Some(check) = &self.last_update_check {
+            self.update_status = crate::update::format_check_status(check, lang);
         }
         self.refresh_active_flat();
         self.refresh_settings_meta_async(cx);
@@ -979,26 +985,190 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn format_update_notice(lang: Lang) -> String {
-        if lang == Lang::PtBr {
-            format!(
-                "Versão atual: v{}. A verificação e atualização automática entra na próxima release; use Abrir Releases para conferir novas versões.",
-                env!("CARGO_PKG_VERSION")
-            )
-        } else {
-            format!(
-                "Current version: v{}. Automatic update checking is planned for the next release; use Open Releases to check GitHub.",
-                env!("CARGO_PKG_VERSION")
-            )
+    pub(crate) fn apply_update_check_result(
+        &mut self,
+        res: Result<crate::update::UpdateCheck, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_busy = false;
+        match res {
+            Ok(check) => {
+                self.available_update = match &check {
+                    crate::update::UpdateCheck::Available { release, .. } => Some(release.clone()),
+                    crate::update::UpdateCheck::UpToDate { .. } => None,
+                };
+                let msg = crate::update::format_check_status(&check, self.ws.lang);
+                self.last_update_check = Some(check);
+                self.update_status.clone_from(&msg);
+                self.status_text = msg;
+                self.clear_error();
+            }
+            Err(e) => {
+                let msg = if self.ws.lang == Lang::PtBr {
+                    format!("Falha ao verificar atualizações: {e}")
+                } else {
+                    format!("Update check failed: {e}")
+                };
+                self.update_status.clone_from(&msg);
+                self.set_error(msg);
+            }
         }
+        cx.notify();
     }
 
     pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
-        let msg = Self::format_update_notice(self.ws.lang);
-        self.update_status.clone_from(&msg);
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
         self.clear_error();
+        let checking = if self.ws.lang == Lang::PtBr {
+            format!(
+                "Consultando GitHub Releases (versão atual: v{})...",
+                crate::update::CURRENT_VERSION
+            )
+        } else {
+            format!(
+                "Checking GitHub Releases (current: v{})...",
+                crate::update::CURRENT_VERSION
+            )
+        };
+        self.update_status.clone_from(&checking);
+        self.status_text = checking;
+        cx.notify();
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = crate::update::check_latest_release(crate::update::CURRENT_VERSION);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        break Err("update check worker stopped unexpectedly".to_owned());
+                    }
+                }
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.apply_update_check_result(res, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_busy || self.busy_visible {
+            return;
+        }
+        let Some(release) = self.available_update.clone() else {
+            return;
+        };
+        let Some(install_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        else {
+            self.set_error("Cannot determine mediadiff executable directory.".to_owned());
+            cx.notify();
+            return;
+        };
+        if let Err(e) = crate::update::validate_install_dir(&install_dir) {
+            self.update_status.clone_from(&e);
+            self.set_error(e);
+            cx.notify();
+            return;
+        }
+
+        self.update_busy = true;
+        self.clear_error();
+        let msg = if self.ws.lang == Lang::PtBr {
+            format!(
+                "Baixando v{} e validando SHA-256 (pode levar alguns segundos)...",
+                release.version
+            )
+        } else {
+            format!(
+                "Downloading v{} and verifying SHA-256 (this may take a few seconds)...",
+                release.version
+            )
+        };
+        self.update_status.clone_from(&msg);
         self.status_text = msg;
         cx.notify();
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = crate::update::download_and_stage(&release);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        break Err("update download worker stopped unexpectedly".to_owned());
+                    }
+                }
+            };
+            let should_quit = this
+                .update(cx, |view, cx| match res {
+                    Ok(staged) => {
+                        if let Ok(mut guard) = view.managed_llama.lock()
+                            && let Some(mut srv) = guard.take()
+                        {
+                            srv.stop();
+                        }
+                        match crate::update::spawn_detached_apply(&staged, &install_dir, true) {
+                            Ok(()) => {
+                                view.update_status = if view.ws.lang == Lang::PtBr {
+                                    format!("Aplicando v{} e reiniciando...", staged.version)
+                                } else {
+                                    format!("Applying v{} and restarting...", staged.version)
+                                };
+                                cx.notify();
+                                true
+                            }
+                            Err(e) => {
+                                view.update_busy = false;
+                                view.update_status.clone_from(&e);
+                                view.set_error(e);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        view.update_busy = false;
+                        let msg = if view.ws.lang == Lang::PtBr {
+                            format!("Falha ao baixar/verificar atualização: {e}")
+                        } else {
+                            format!("Update download/verification failed: {e}")
+                        };
+                        view.update_status.clone_from(&msg);
+                        view.set_error(msg);
+                        cx.notify();
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_quit {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn open_github(&mut self, cx: &mut Context<Self>) {
@@ -2981,8 +3151,24 @@ mod tests {
             this.set_language(Lang::En, cx);
             assert_eq!(this.ws.lang, Lang::En);
             this.clear_cache(cx);
-            this.check_updates(cx);
-            assert!(!this.update_status.is_empty());
+            this.apply_update_check_result(
+                Ok(crate::update::UpdateCheck::Available {
+                    current: crate::update::SemVer::parse("1.1.0").unwrap(),
+                    release: crate::update::ReleaseInfo {
+                        tag_name: "v1.2.0".to_owned(),
+                        version: crate::update::SemVer::parse("1.2.0").unwrap(),
+                        html_url: "https://github.com/Guilherme-Weber/mediadiff/releases/tag/v1.2.0"
+                            .to_owned(),
+                        zip_name: "mediadiff-1.2.0-x86_64-pc-windows-msvc.zip".to_owned(),
+                        zip_url: "https://github.com/Guilherme-Weber/mediadiff/releases/download/v1.2.0/mediadiff-1.2.0-x86_64-pc-windows-msvc.zip".to_owned(),
+                        zip_size: 90_000_000,
+                        checksums_url: "https://github.com/Guilherme-Weber/mediadiff/releases/download/v1.2.0/SHA256SUMS.txt".to_owned(),
+                    },
+                }),
+                cx,
+            );
+            assert!(this.available_update.is_some());
+            assert!(this.update_status.contains("v1.2.0"));
         });
 
         // Verify rendering across all 5 tabs never panics in headless GPUI.
