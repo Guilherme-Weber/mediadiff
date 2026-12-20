@@ -5,6 +5,13 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+## [1.3.1] - 2026-12-20
+
+### Corrigido
+
+- **Corrigido corte horizontal de botões nos cards de Opções (`src/gpui_ui/settings.rs`).** Adicionados `.min_w_0()` nas colunas de texto `.flex_1()` e `.flex_shrink_0()` nos grupos de botões de todos os cards de Opções, e movidos os botões do Quick Setup (**Baixar e instalar VLM** / **Cancelar** + **Abrir pasta `vlm/`**) para sua própria linha inferior com quebra automática para nunca cortar em nenhuma largura de janela.
+- **Tratamento de junctions quebradas no Windows durante o Quick Setup (`src/ai_setup.rs`).** Remove automaticamente uma junction órfã em `%LOCALAPPDATA%\mediadiff\vlm` antes de criar `llama-server\` e `models\`, evitando o erro `os error 183`.
+
 ## [1.3.0] - 2026-12-20
 
 ### Adicionado

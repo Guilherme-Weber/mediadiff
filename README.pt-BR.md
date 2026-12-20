@@ -17,7 +17,7 @@
 
 O `mediadiff` é um aplicativo desktop e CLI em Rust para Windows que encontra imagens duplicadas em bibliotecas grandes sem misturar fotos editadas, recortadas ou apenas parecidas em lotes de remoção. Ele combina hash exato de bytes (`BLAKE3`), hash de pixels nativos, embeddings na GPU (`SSCD` em DirectML ou CUDA), hashes perceptuais nas 8 orientações e verificação em camadas no espaço Oklab em duas filas separadas: duplicatas confirmadas (**Verde**) e alertas visuais (**Amarelo**).
 
-**Situação:** `v1.3.0` (Windows 10 e 11 x64). A interface desktop usa GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR` ou na aba **Opções**).
+**Situação:** `v1.3.1` (Windows 10 e 11 x64). A interface desktop usa GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR` ou na aba **Opções**).
 
 <p align="center">
   <img src="docs/images/ui-green-sbs.png" alt="mediadiff Duplicatas (Verde) Lado a lado" width="49%" />

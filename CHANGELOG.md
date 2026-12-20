@@ -5,6 +5,13 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-20
+
+### Fixed
+
+- **Fixed horizontal button clipping in Settings cards (`src/gpui_ui/settings.rs`).** Added `.min_w_0()` on `.flex_1()` text columns and `.flex_shrink_0()` on action button containers across all Settings cards, and placed the VLM Quick Setup action buttons (**Download & install VLM** / **Cancel** + **Open `vlm/` folder**) on their own wrapping bottom row so buttons never clip at any window width.
+- **Handled dangling Windows directory junctions in VLM Quick Setup (`src/ai_setup.rs`).** Automatically clears a broken/dangling `%LOCALAPPDATA%\mediadiff\vlm` junction before creating `llama-server\` and `models\` so `create_dir_all` no longer fails with `os error 183`.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added
