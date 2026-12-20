@@ -6,7 +6,7 @@ Date: 2026-12-14. Example: `examples/decode.rs` (feature `spikes-native`). Raw o
 ## Setup
 
 - Windows 11 x64 workstation: Ryzen 7 5700X3D (8 cores, 16 threads), 32 GB RAM, Rust 1.100.1, release build.
-- Sample: 834 files **copied** from `<library-root>` to `<work-dir>\decode` (SSD):
+- Sample: 834 files **copied** from the reference library to `<work-dir>\decode` (SSD):
   200 camera JPEGs (`Camera Photos`), 200 JPEGs from `Wallpapers`, 150 PNGs (`Screenshots`,
   `Other`), 100 WebPs, 50 GIFs, 18 BMPs and every HEIC/HEIF, AVIF and TIFF of the library
   (47 + 58 + 11). Selection: `bench/copy-decode-sample.sh` (fixed-seed `shuf`).

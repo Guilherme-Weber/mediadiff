@@ -4,7 +4,7 @@ Date: 2026-12-14. Status: accepted.
 
 ## Context
 
-The first scan of `D:\Photos` reads about 1.17 million images from seek-bound HDDs (spike a: about
+The first scan of the reference library reads about 1.17 million images from seek-bound HDDs (spike a: about
 80 minutes). Every later scan must reuse that work: a file whose path, size and time did not
 change is not read again, a file moved or renamed on its volume is found by its file id, and
 later stages store their features per content hash, pipeline version and model id (v2 plan,

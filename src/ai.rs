@@ -400,7 +400,9 @@ pub fn discover_local_vlm(cfg: &AiConfig) -> Option<LocalVlmBundle> {
     if let Some(la) = std::env::var_os("LOCALAPPDATA") {
         roots.push(PathBuf::from(la).join("mediadiff").join("vlm"));
     }
-    if let Some(custom) = std::env::var_os("MEDIADIFF_VLM_DIR") { roots.push(PathBuf::from(custom)); }
+    if let Some(custom) = std::env::var_os("MEDIADIFF_VLM_DIR") {
+        roots.push(PathBuf::from(custom));
+    }
 
     for root in roots {
         let bin = if root.join("llama-server").join("llama-server.exe").is_file() {
@@ -1087,5 +1089,4 @@ mod tests {
         )]
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

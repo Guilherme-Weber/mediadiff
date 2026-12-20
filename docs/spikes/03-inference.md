@@ -123,7 +123,7 @@ Example: `examples/embed.rs`. Whole folders picked at random (fixed seed) from t
 until 100,000 images with a shorter side of at least 64 px: 100,244 images, 6,508 folders,
 26.6 GiB. 8 readers in listing order (one whole-file read each) -> 12 decoding threads (JPEG
 scaled in the DCT through libjpeg-turbo, others through `image`; alpha over mid-gray; 288x288
-squash; ImageNet normalization) -> SSCD on DirectML, batch 64. Read-only on `D:\Photos`.
+squash; ImageNet normalization) -> SSCD on DirectML, batch 64. Read-only on the reference library.
 
 | | |
 | --- | --- |
@@ -258,7 +258,7 @@ Findings:
     DirectML. The models that v1 runs (SSCD only, spike d) gain nothing that matters: the HDD
     (161 images/s) is the bottleneck by 4x.
 17. **Decision, by total scan time** (size and distribution are no longer reasons to refuse).
-    First scan of `D:\Photos`: about 80 minutes of HDD reading, plus the self-join: 12.7 minutes on
+    First scan of the reference library: about 80 minutes of HDD reading, plus the self-join: 12.7 minutes on
     DirectML against under 1 minute on CUDA, so **CUDA saves about 12 minutes of a ~93 minute
     first scan (13%)**. Incremental scans: the read of the new files dominates; the top-k is
     seconds either way. Against that, costs that stay:

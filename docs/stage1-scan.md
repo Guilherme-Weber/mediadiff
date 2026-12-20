@@ -1,12 +1,12 @@
 # Stage 1: scan of the main library with the engine
 
 Date: 2026-12-14. Binary: release build of `0b0ba06` (`mediadiff scan`), 8 readers, 1 GiB budget,
-cache on the SSD (`D:`), library `D:\Photos` read-only (Storage Space of 5 HDDs, spike a). Raw
+cache on the SSD (`D:`), reference library read-only (Storage Space of 5 HDDs, spike a). Raw
 output: `bench/stage1/` (out of git: `first-scan.log`, `second-scan.log`, `threads-ab.md`,
 `spot-check.txt`).
 
 ```text
-mediadiff scan D:\Photos --cache <work-dir>\stage1\user-v1.sqlite --json ... --csv ...
+mediadiff scan <library-root> --cache <work-dir>\stage1\library-v1.sqlite --json ... --csv ...
 ```
 
 ## First scan (empty cache)
@@ -49,9 +49,9 @@ The listing dominates: after two hours of reads the folder metadata was no longe
 
 ## Correctness checks
 
-- `<library-root>\AlbumArt` (12,252 files): 291 groups and 495 extra copies, the same as an
+- `Album Art` subset (12,252 files): 291 groups and 495 extra copies, the same as an
   independent SHA-256 pass in Python over every image.
-- `D:\Photos`: 300 random groups (902 files) re-hashed with SHA-256 in Python: 0 groups with
+- Full reference library: 300 random groups (902 files) re-hashed with SHA-256 in Python: 0 groups with
   different bytes.
 - Crash safety (copy corpus on `D:`): a scan killed with `Stop-Process -Force` mid-run left a
   cache that passes `PRAGMA integrity_check` with its committed batch; the next scan read only
@@ -60,7 +60,7 @@ The listing dominates: after two hours of reads the folder metadata was no longe
 
 ## Readers: 8, 16 or 32 (measured, not changed)
 
-90 s per cold folder of `Collection A` (mean file size 80–120 KiB; one folder per run, so the
+90 s per cold subfolder of `Collection A` (mean file size 80–120 KiB; one folder per run, so the
 folders differ):
 
 | Folder | Readers | files/s | MiB/s |

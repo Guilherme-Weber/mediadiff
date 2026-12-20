@@ -1,7 +1,7 @@
 //! Recursive enumeration of the folders the user picked.
 //!
-//! The filesystem is behind [`FsView`], so the
-//! rules are tested on an in-memory tree ([`MemFs`]) without touching a disk. Rules:
+//! The filesystem is behind [`FsView`], so the rules are tested on an in-memory tree ([`MemFs`])
+//! without touching a disk. Rules:
 //! - links (name-surrogate reparse points: junctions, symlinks, mount points) are **never**
 //!   followed or listed: a linked folder would show the same files twice and make a file a
 //!   "duplicate of itself". Other reparse points (files compressed by `compact /EXE`,

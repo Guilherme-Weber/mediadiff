@@ -6,7 +6,7 @@ Each graph holds one chunk of the base vectors as an f16 initializer, transposed
     Q [batch, dim] f32 -> Cast f16 -> MatMul(Q, D^T) -> Cast f32 -> TopK(k, axis 1)
     outputs: scores [batch, k] f32, indices [batch, k] int64 (local to the chunk)
 
-Usage (venv of <work-dir>):
+Usage (in a Python venv with onnx + numpy):
     python scripts/build-knn-graph.py <vectors.f32> <dim> <chunk> <k> <out-dir>
 """
 

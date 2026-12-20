@@ -3,7 +3,7 @@
 //!
 //! A review session stores a completed scan's `GreenGroup`s and `YellowAlert`s alongside per-file
 //! review decisions (`Keep` / `Discard` / `Undecided`) and applied batch manifests so the user can
-//! review thousands of groups over multiple days without re-scanning `D:\Photos`.
+//! review thousands of groups over multiple days without re-scanning the library.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

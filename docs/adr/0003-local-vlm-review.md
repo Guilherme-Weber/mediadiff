@@ -13,7 +13,7 @@ One boundary cannot be solved by pixel or geometric signals alone: the `Similar`
 2. **Unrelated subjects** that only superficially share generic clothing, colors, or background.
 
 A measured Spike on 19 real hard pairs (`Qwen3-VL-8B` `Q4_K_M` + `mmproj-Q8_0` via `llama-server.exe` `b13435` CUDA 13.5 on RTX 5070 Ti 16 GB) established:
-- Server startup: `8.2 s`, VRAM usage: `~6.4 GiB` delta (`7.5 / 16.0 GiB` total), latency: `~1.3 s/pair`, `0 / 19` refusals on illustrated and photographic artwork.
+- Server startup: `8.2 s`, VRAM usage: `~6.4 GiB` delta (`7.5 / 16.0 GiB` total), latency: `~1.3 s/pair`, `0 / 19` content-filter refusals on illustrated and photographic artwork.
 - On the 7 non-aligned `Similar` pairs: **`7 / 7` (`100%`)** exact separation between `same_character_diff_pose` (`3 / 3`) and `unrelated` (`4 / 4`).
 - On the 4 cropped `Variant` pairs: **`4 / 4` (`100%`)** confirmed with accurate natural-language explanations.
 - On micro-pixel edits (`4 px` glasses/mouth), downscaled 448–512 px VLM input misses fine pixel spikes that Oklab `micro_spike` already detects with `100%` certainty.

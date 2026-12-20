@@ -1,6 +1,6 @@
 //! Spike b: decoding throughput per format and decoder, and limits against decompression bombs.
 //!
-//! Input: a folder of **copies** (<work-dir>\decode). Every file is loaded into memory
+//! Input: a folder of **copies** (`<work-dir>\decode`). Every file is loaded into memory
 //! first, so the numbers are CPU only (the HDD is spike a).
 //!
 //! JPEG paths compared (target: an analysis thumbnail whose shorter side is >= 256 px):

@@ -1,4 +1,4 @@
-# Spike 0: inventory of the main library (`D:\Photos`, read-only)
+# Spike 0: inventory of the reference library (read-only)
 
 Date: 2026-12-14. Example: `examples/inventory.rs` (feature `spikes`). Raw output:
 `bench/inventory/` (out of git: `inventory.csv` with one row per file, 221 MB;
@@ -6,7 +6,7 @@ Date: 2026-12-14. Example: `examples/inventory.rs` (feature `spikes`). Raw outpu
 
 ## Method
 
-- `mediadiff::scan` lists `D:\Photos` (reparse points never followed, `.stfolder` Syncthing
+- `mediadiff::scan` lists the reference library root (reparse points never followed, `.stfolder` Syncthing
   folders skipped as dot names).
 - Every file is opened **read-only**; the first 64 KiB and the last 32 bytes are read (GIFs:
   the whole file, to count frames). Real format by signature (`format::sniff`), dimensions
@@ -114,7 +114,7 @@ or more.
    our own header parser must read as signed) is "skipped, with reason".
 7. **Throughput budget:** a first full read of the images is about 1.17M files at the rate of
    spike a; this pass alone took 76 min reading 64 KiB per file with 16 threads, so the first
-   scan of `D:\Photos` is an hour-plus job and the content cache (plan step 3) is what makes the
+   scan of the reference library is an hour-plus job and the content cache (plan step 3) is what makes the
    next ones fast.
 8. **Files named with the wrong extension: 136** (plus the 360 fake `.png`); the real format
    always comes from the signature.

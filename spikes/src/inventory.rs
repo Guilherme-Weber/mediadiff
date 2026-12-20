@@ -1,4 +1,4 @@
-//! Spike 0: read-only inventory of a library (D:\Photos).
+//! Spike 0: read-only inventory of a reference image library.
 //!
 //! Lists every file with `mediadiff::scan`, then opens each one **read-only** and reads its first
 //! 64 KiB and last 32 bytes (one more read for GIFs: the whole file, to count frames). From that:

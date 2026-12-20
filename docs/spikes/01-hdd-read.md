@@ -57,7 +57,7 @@ Date: 2026-12-14. Example: `examples/hdd_read.rs` (feature `spikes-native`). Raw
 5. **Decision for Stage 1:** read in listing order (folder by folder, which also keeps a
    folder's files together for the UI) with **8 readers** (configurable), one whole-file read
    per image, hashing (BLAKE3) and decoding from the same buffer (plan v2, step 2).
-6. **First-scan estimate for `D:\Photos`:** 1.17M images, about 203 GiB, at 230–300 files/s and
+6. **First-scan estimate for the reference library:** 1.17M images, about 203 GiB, at 230–300 files/s and
    40–50 MiB/s: **about 70–85 minutes** of reading. Decoding (300+ thumbnails/s on the CPU, far
    more for the tiny PNGs) and inference (about 600/s on the GPU) keep up, so the HDD sets the
    pace; the content cache makes later scans read only what changed.

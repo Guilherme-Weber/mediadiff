@@ -5,7 +5,7 @@ Date: 2026-12-14. Scripts: `scripts/corpus-sources.py` (pick and copy sources),
 pair signals, layered verification), `scripts/corpus-noop.py` (label check),
 `scripts/corpus-report.py` (thresholds and matrices). Raw output (out of git):
 `bench/corpus-report.md`, `bench/corpus-scored.csv`, `bench/corpus-*.log`. Corpus:
-`<work-dir>\corpus` (7 GB, copies only; `D:\Photos` was only read).
+`<work-dir>\corpus` (7 GB, copies only; the reference library was only read).
 
 ## Corpus
 

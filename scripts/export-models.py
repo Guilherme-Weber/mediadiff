@@ -10,7 +10,7 @@ Nothing from third-party ONNX conversions is used. Each export is checked agains
 random tensor and on real images (cosine similarity and max abs difference), and the reference
 outputs are written next to the models so the Rust spike can check its own execution providers.
 
-Usage (in the venv of <work-dir>):
+Usage (in a Python venv with torch + onnx + onnxruntime):
     python scripts/export-models.py <weights-dir> <out-dir> <models> <image>...
     <models>: comma-separated subset of sscd_disc_mixup,dinov2_vits14,dinov2_vitb14
 """

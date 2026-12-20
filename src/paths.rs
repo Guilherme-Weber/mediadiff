@@ -38,8 +38,8 @@ pub fn volume_prefix(p: &Path) -> String {
     }
 }
 
-/// Whether `child` is `parent` itself or lies inside it (component-wise, so `C:\fotos2` is not
-/// inside `C:\fotos`).
+/// Whether `child` is `parent` itself or lies inside it (component-wise, so `C:\photos2` is not
+/// inside `C:\photos`).
 #[must_use]
 pub fn is_within(child: &Path, parent: &Path) -> bool {
     let child = path_key(child);
@@ -82,7 +82,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn volume_prefixes() {
-        assert_eq!(volume_prefix(Path::new(r"D:\Photos\a.png")), "f:");
+        assert_eq!(volume_prefix(Path::new(r"D:\Photos\a.png")), "d:");
         assert_eq!(
             volume_prefix(Path::new(r"\\Server\Share\a.png")),
             r"\\server\share"
