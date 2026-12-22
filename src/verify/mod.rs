@@ -41,6 +41,7 @@ pub const DEFAULT_GREEN_CELL_ERR: f32 = 0.0206;
 
 /// Default worst-cell Oklab signed bias threshold for `Green` (`Reencoded`, Spike d unrounded
 /// train fit: strictly below the tightest train non-green `s0072/hue_20` at `0.002783`).
+/// `0.0035` and `0.005` each added a false green on held-out images (`docs/review-2026-12.md`).
 pub const DEFAULT_GREEN_CELL_BIAS: f32 = 0.00276;
 
 /// Shorter-side pixel threshold below which the native tiny-image branch applies.

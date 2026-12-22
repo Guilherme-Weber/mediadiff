@@ -1514,7 +1514,7 @@ impl ReviewWorkspace {
         Ok(())
     }
 
-    /// Counts live unreviewed borderline low-`geom` `Variant` alerts (`geom < 40`, no pixel
+    /// Counts live unreviewed borderline `Variant` alerts (no pixel
     /// alignment) eligible for one-click AI refinement alongside `Similar`.
     #[must_use]
     pub fn borderline_variant_count(&self) -> usize {
@@ -1530,9 +1530,10 @@ impl ReviewWorkspace {
 
     /// Collects unreviewed live Yellow alerts in `category` ready for off-thread local VLM review.
     ///
-    /// When `category == YellowCategory::Similar`, also includes borderline low-`geom` `Variant`
-    /// alerts (`geom_inliers < 40`, no pixel alignment, e.g. shared watermarks or static room
-    /// backgrounds) per `ADR 0003` Option 2A so one click cleans both queues.
+    /// When `category == YellowCategory::Similar`, also includes borderline `Variant`
+    /// alerts (no pixel alignment, e.g. shared frames, watermarks or static room backgrounds) so
+    /// one click cleans both queues. Strong geometric matches come last: they are the most likely
+    /// to be right already, so a run stopped early has done the more useful part.
     ///
     /// Returns `(alert_id, hash_a_hex, hash_b_hex, rep_a, rep_b, mode)` tuples, skipping alerts
     /// that already carry a persisted `ai_reason` so cancelled runs resume cleanly.
@@ -1542,7 +1543,11 @@ impl ReviewWorkspace {
         category: YellowCategory,
     ) -> Vec<(u64, String, String, PathBuf, PathBuf, crate::ai::AiPairMode)> {
         let mut out = Vec::new();
-        for al in &self.yellow_alerts {
+        let (last, first): (Vec<_>, Vec<_>) = self
+            .yellow_alerts
+            .iter()
+            .partition(|al| al.is_strong_geom_only_variant());
+        for al in first.into_iter().chain(last) {
             let matches_cat = al.category() == category
                 || (category == YellowCategory::Similar && al.is_borderline_geom_variant());
             if !matches_cat || al.ai_reason.is_some() {
@@ -3610,11 +3615,33 @@ mod tests {
                 r"F:\lib\v1.jpg",
                 r"F:\lib\v2.jpg",
                 Some(180),
-                Some(0.30),
+                Some(0.15),
                 Some(0.08),
             ),
+            // 9: Strong geometry without pixel alignment (e.g. two cards in the same frame):
+            // refinable, but never to `Unrelated`. Listed before 7 and 8 to check the order.
+            mk(
+                9,
+                "variant",
+                r"F:\lib\card1.jpg",
+                r"F:\lib\card2.jpg",
+                Some(180),
+                Some(0.55),
+                Some(0.20),
+            ),
+            // 10: As many matching points between different aspect ratios (`cell_err` not measured):
+            // a crop of the same artwork, locked.
+            mk(
+                10,
+                "variant",
+                r"F:\lib\crop1.jpg",
+                r"F:\lib\crop2.jpg",
+                Some(180),
+                None,
+                None,
+            ),
             // 7: Borderline low-geom Variant (e.g. shared watermark/desk, geom=24, no cell_err)
-            // — eligible for Option 2A AI refinement alongside Similar via `BorderlineVariant`.
+            // — eligible for AI refinement alongside Similar via `BorderlineVariant`.
             mk(
                 7,
                 "variant",
@@ -3643,9 +3670,15 @@ mod tests {
         ];
         ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
-        assert_eq!(ws.yellow_category_counts(), [1, 3, 4, 0]);
+        assert_eq!(ws.yellow_category_counts(), [1, 5, 4, 0]);
         let targets = ws.collect_ai_review_targets(YellowCategory::Similar);
-        assert_eq!(targets.len(), 6);
+        assert_eq!(targets.len(), 7);
+        assert!(!targets.iter().any(|t| t.0 == 6 || t.0 == 10));
+        let last = targets.last().unwrap();
+        assert_eq!(
+            (last.0, last.5),
+            (9, crate::ai::AiPairMode::BorderlineVariant)
+        );
         assert!(
             targets
                 .iter()
@@ -3710,7 +3743,7 @@ mod tests {
             )
             .unwrap()
         );
-        // 5 & 6: ADR 0003 authority invariant — AI NEVER downgrades NearIdentical or strong RANSAC Variant.
+        // 5 & 6: ADR 0003 authority invariant — AI NEVER downgrades NearIdentical or pixel-aligned Variant.
         assert!(
             !ws.apply_ai_verdict(
                 5,
@@ -3722,6 +3755,14 @@ mod tests {
             !ws.apply_ai_verdict(
                 6,
                 &verdict(crate::ai::AiClass::Unrelated, 0.99, "Hallucination")
+            )
+            .unwrap()
+        );
+        // 9: strong geometry only + Unrelated -> Similar, so it stays in the active review.
+        assert!(
+            ws.apply_ai_verdict(
+                9,
+                &verdict(crate::ai::AiClass::Unrelated, 0.99, "Two cards")
             )
             .unwrap()
         );
@@ -3750,18 +3791,18 @@ mod tests {
         );
 
         ws.rebuild_yellow_groups_preserving_decisions();
-        assert_eq!(ws.yellow_category_counts(), [1, 2, 4, 1]);
+        assert_eq!(ws.yellow_category_counts(), [1, 3, 5, 1]);
         // Pending Discard on NearIdentical survived the rebuild.
         assert_eq!(ws.pending_yellow_discard_counts().0, 1);
-        // `All` filter excludes `Unrelated` (1 + 2 + 4 = 7 active groups).
+        // `All` filter excludes `Unrelated` (1 + 2 + 5 = 8 active groups).
         ws.set_yellow_filter(None);
-        assert_eq!(ws.filtered_yellow_indices.len(), 7);
+        assert_eq!(ws.filtered_yellow_indices.len(), 9);
         // `Unrelated` filter shows the 1 demoted group with its `[AI 95%]` reason.
         ws.set_yellow_filter(Some(YellowCategory::Unrelated));
         assert_eq!(ws.filtered_yellow_indices.len(), 1);
         let unrel_group = ws.active_yellow_group().unwrap();
         assert!(unrel_group.members[1].reasons[0].starts_with("[AI 95%] Different characters"));
-        // All 5 originally eligible alerts now have `ai_reason` so re-collecting skips them.
+        // All originally eligible alerts now have `ai_reason` so re-collecting skips them.
         assert!(
             ws.collect_ai_review_targets(YellowCategory::Similar)
                 .is_empty()

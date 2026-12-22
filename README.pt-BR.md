@@ -59,7 +59,7 @@ As medições abaixo vêm de um corpus rotulado de 9.315 pares (8.719 imagens, 7
 1. Baixe `mediadiff-<versao>-x86_64-pc-windows-msvc.zip` em [GitHub Releases](https://github.com/Guilherme-Weber/mediadiff/releases) e extraia em uma pasta local.
 2. Dê duplo clique em `mediadiff.exe` para abrir a interface desktop, ou execute pelo PowerShell para varreduras via CLI.
 3. Modelo opcional de GPU: coloque `sscd_disc_mixup.onnx` na pasta `models\` ao lado do `mediadiff.exe` (ou em `%LOCALAPPDATA%\mediadiff\models\`). Sem o modelo, o `mediadiff` continua funcionando com bytes exatos, mesmos pixels nativos e candidatos `pHash`/`dHash` nas 8 orientações.
-4. Revisão opcional por VLM local (`ADR 0003`): abra **Opções → Revisão local por IA / VLM** e clique em **Baixar e instalar VLM** (configuração rápida em 1 clique do `ggml-org/llama.cpp` oficial CUDA/Vulkan + `openbmb/MiniCPM-V-4_5-gguf` com verificação SHA-256 e retomada de download), ou conecte a um servidor local compatível com OpenAI (`llama-server`, Ollama ou LM Studio).
+4. Revisão opcional por VLM local (`ADR 0003`): abra **Opções → Revisão local por IA / VLM** e clique em **Baixar e instalar VLM** (configuração rápida em 1 clique do `ggml-org/llama.cpp` oficial CUDA/Vulkan + `Qwen3.5-9B` com verificação SHA-256 e retomada de download), ou conecte a um servidor local compatível com OpenAI (`llama-server`, Ollama ou LM Studio).
 
 > [!NOTE]
 > O `mediadiff.exe` não possui assinatura Authenticode, então o SmartScreen do Windows pode exibir um aviso de editor desconhecido na primeira abertura. Confira o download antes de executar:

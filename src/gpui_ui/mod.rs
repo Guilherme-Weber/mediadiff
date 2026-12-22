@@ -236,7 +236,7 @@ impl WorkspaceView {
             ai_status: None,
             ai_cancel: None,
             managed_llama: Arc::new(Mutex::new(None)),
-            ai_setup_preset: crate::ai_setup::VlmPreset::MiniCpmQ6K,
+            ai_setup_preset: crate::ai_setup::VlmPreset::Qwen9B,
             ai_setup_backend: crate::ai_setup::LlamaBackend::detect_default(),
             ai_setup_busy: false,
             ai_setup_progress: 0.0,
@@ -1357,11 +1357,20 @@ impl WorkspaceView {
                 match res {
                     Ok(out) => {
                         view.ai_setup_progress = 1.0;
+                        // Several models may share the folder: remember the one just chosen.
+                        view.ai_config.llama_server_bin = Some(out.server_bin.clone());
+                        view.ai_config.model_path = Some(out.model_path.clone());
+                        view.ai_config.mmproj_path = Some(out.mmproj_path.clone());
+                        view.ai_config.model.clear();
+                        let _ = crate::ai::save_config(
+                            &crate::ai::default_config_path(),
+                            &view.ai_config,
+                        );
                         let model_name = out
                             .model_path
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("MiniCPM-V-4.5");
+                            .unwrap_or("VLM");
                         let msg = if view.ws.lang == Lang::PtBr {
                             format!(
                                 "VLM local pronto em {} ({model_name}). Clique em Iniciar VLM local ou Revisar com IA.",

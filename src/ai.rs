@@ -27,7 +27,7 @@ pub const AI_PROMPT_VERSION: u32 = 3;
 pub const DEFAULT_AI_ENDPOINT: &str = "http://127.0.0.1:18088";
 /// Minimum confidence required for AI to promote (`Similar -> Variant`) or demote (`Similar -> Unrelated`).
 pub const AI_RECLASSIFY_MIN_CONFIDENCE: f32 = 0.70;
-/// Longest-side preview resolution sent to the local VLM (`768 px` scored 31/33 = 93.9% with MiniCPM-V-4.5).
+/// Longest-side preview resolution sent to the local VLM (`768 px`, chosen on the 33 development pairs of ADR 0003).
 const AI_IMAGE_MAX_SIDE: u32 = 768;
 /// Cap response body bytes so a misbehaving server cannot exhaust RAM.
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -87,7 +87,7 @@ pub enum AiPairMode {
     /// character in another pose/style or matching series template vs. unrelated noise (or extreme
     /// crop missed by RANSAC) without falsely calling pose changes `same_artwork_variant`.
     SimilarSemantic,
-    /// Borderline `Variant` (`16 <= geom < 40` or `cell_err >= 0.35 && grad < 0.50` border-only):
+    /// Borderline `Variant` (geometric match without pixel alignment, or `cell_err >= 0.35 && grad < 0.50` border-only):
     /// distinguishes real outfit/expression/crop edits (`Variant`) from shared comic/card borders,
     /// watermarks, or static room backgrounds (`Similar`/`Unrelated`).
     BorderlineVariant,
@@ -984,6 +984,27 @@ pub fn save_config(path: &Path, cfg: &AiConfig) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn recommended_model_and_its_projector_win_when_two_models_share_the_folder() {
+        use crate::ai_setup::VlmPreset;
+        let dir = std::env::temp_dir().join(format!("mediadiff-gguf-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for preset in [VlmPreset::MiniCpmQ4KM, VlmPreset::Qwen9B] {
+            for (_, name, size, _) in [preset.main_model(), preset.mmproj()] {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(dir.join(name))
+                    .unwrap();
+                f.set_len(size / 1_000_000).unwrap();
+            }
+        }
+        let (model, mmproj) = find_gguf_pair(&dir).unwrap();
+        assert!(model.ends_with(VlmPreset::Qwen9B.main_model().1));
+        assert!(mmproj.ends_with(VlmPreset::Qwen9B.mmproj().1));
+    }
 
     #[test]
     fn privacy_guard_allows_localhost_and_rfc1918_and_blocks_public_hosts() {

@@ -59,7 +59,7 @@ Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB
 1. Download `mediadiff-<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/Guilherme-Weber/mediadiff/releases) and extract it to a local folder.
 2. Double-click `mediadiff.exe` to open the desktop review UI, or run it from PowerShell for CLI scans.
 3. Optional GPU embedding model: place `sscd_disc_mixup.onnx` inside `models\` next to `mediadiff.exe` (or in `%LOCALAPPDATA%\mediadiff\models\`). Without the model, `mediadiff` still finds exact bytes, same native pixels, and 8-orientation `pHash`/`dHash` candidates.
-4. Optional local VLM review (`ADR 0003`): open **Settings → Local AI / VLM review** and click **Download & install VLM** (1-click Quick Setup for official `ggml-org/llama.cpp` CUDA/Vulkan + `openbmb/MiniCPM-V-4_5-gguf` with SHA-256 verification and resumable downloads), or point it at an existing local OpenAI-compatible server (`llama-server`, Ollama, or LM Studio).
+4. Optional local VLM review (`ADR 0003`): open **Settings → Local AI / VLM review** and click **Download & install VLM** (1-click Quick Setup for official `ggml-org/llama.cpp` CUDA/Vulkan + `Qwen3.5-9B` with SHA-256 verification and resumable downloads), or point it at an existing local OpenAI-compatible server (`llama-server`, Ollama, or LM Studio).
 
 > [!NOTE]
 > `mediadiff.exe` is not Authenticode-signed, so Windows SmartScreen may show an unknown publisher warning on first launch. Verify the download before running:
