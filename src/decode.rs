@@ -900,6 +900,19 @@ fn png_bytes_to_rgba(
 
 // ---- GIF & WebP (still + animated) ---------------------------------------------------------
 
+/// A GIF decoder that refuses frames far larger than the canvas: a frame has its own size, so a
+/// 144-byte file with a small canvas could ask for a 17 GB buffer.
+fn gif_decoder(data: &[u8]) -> Result<image::codecs::gif::GifDecoder<Cursor<&[u8]>>, DecodeSkip> {
+    let mut dec = image::codecs::gif::GifDecoder::new(Cursor::new(data))
+        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    let mut limits = image_limits();
+    // Canvas, frame, and composited frame, 4 bytes a pixel each.
+    limits.max_alloc = Some(MAX_FULL_DECODE_PIXELS * 12);
+    image::ImageDecoder::set_limits(&mut dec, limits)
+        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    Ok(dec)
+}
+
 fn decode_gif(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
     if hdr.width == 0 || hdr.height == 0 {
         return Err(DecodeSkip::zero_dims());
@@ -911,8 +924,7 @@ fn decode_gif(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip
             MAX_FULL_DECODE_PIXELS,
         ));
     }
-    let dec = image::codecs::gif::GifDecoder::new(Cursor::new(data))
-        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    let dec = gif_decoder(data)?;
     decode_animation_frames(dec.into_frames(), hdr)
 }
 
@@ -955,8 +967,7 @@ fn decode_gif_preview(data: &[u8], hdr: &ParsedHeader) -> Result<RgbaImage, Deco
             MAX_FULL_DECODE_PIXELS,
         ));
     }
-    let dec = image::codecs::gif::GifDecoder::new(Cursor::new(data))
-        .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
+    let dec = gif_decoder(data)?;
     decode_first_animation_frame(dec.into_frames(), hdr)
 }
 
@@ -1441,6 +1452,19 @@ mod tests {
             .write_to(&mut buf, image::ImageFormat::Bmp)
             .unwrap();
         buf.into_inner()
+    }
+
+    #[test]
+    fn gif_frame_far_larger_than_the_canvas_is_refused_before_allocating() {
+        // 1x1 canvas, one 65535x65535 frame: 17 GB of RGBA (found by fuzzing `decode_image`).
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        gif.extend_from_slice(b",\0\0\0\0\xff\xff\xff\xff\0\x02\x02D\x01\0;");
+        for err in [
+            decode_image(Kind::Gif, &gif).unwrap_err(),
+            decode_preview(Kind::Gif, &gif).unwrap_err(),
+        ] {
+            assert!(err.reason.contains("limit"), "{}", err.reason);
+        }
     }
 
     #[test]
