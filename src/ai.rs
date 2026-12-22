@@ -986,6 +986,27 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn recommended_model_and_its_projector_win_when_two_models_share_the_folder() {
+        use crate::ai_setup::VlmPreset;
+        let dir = std::env::temp_dir().join(format!("mediadiff-gguf-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for preset in [VlmPreset::MiniCpmQ4KM, VlmPreset::Qwen9B] {
+            for (_, name, size, _) in [preset.main_model(), preset.mmproj()] {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(dir.join(name))
+                    .unwrap();
+                f.set_len(size / 1_000_000).unwrap();
+            }
+        }
+        let (model, mmproj) = find_gguf_pair(&dir).unwrap();
+        assert!(model.ends_with(VlmPreset::Qwen9B.main_model().1));
+        assert!(mmproj.ends_with(VlmPreset::Qwen9B.mmproj().1));
+    }
+
+    #[test]
     fn privacy_guard_allows_localhost_and_rfc1918_and_blocks_public_hosts() {
         assert!(parse_endpoint("http://127.0.0.1:18088", false).is_ok());
         assert!(parse_endpoint("http://localhost:11434", false).is_ok());

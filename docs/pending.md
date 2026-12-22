@@ -15,7 +15,7 @@ Updated: 2026-12-22 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 
 ## Open backlog
 
-- [ ] Decide on Qwen3.5-9B as the default VLM preset: `81.3%` against `64.7%` for MiniCPM-V 4.5 on 252 new pairs, with the same memory ([review](review-2026-12.md)).
-- [ ] With that model, let the VLM review Variant pairs matched only by geometry (`geom_inliers >= 40`, no pixel alignment): 12 of 37 sampled were not variants.
-- [ ] Have a second person check the labels of the new pairs.
+- [x] Qwen3.5-9B is the default VLM preset ([ADR 0004](adr/0004-default-vlm-model.md)).
+- [ ] Let the VLM review Variant pairs matched only by geometry (`geom_inliers >= 40`, no pixel alignment): 12 of 37 sampled were not variants.
+- [ ] Measure `MiniCPM-V 4.5 Q4_K_M` (the 8 GB preset) on the new pairs.
 - [ ] Run stages 2 to 4 on the full 1.17M-image library and record time and memory.

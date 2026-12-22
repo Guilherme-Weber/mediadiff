@@ -367,13 +367,13 @@ pub fn render_settings_page(
                                 .flex_wrap()
                                 .gap_1p5()
                                 .child(
-                                    Button::new("settings-ai-model-q6")
+                                    Button::new("settings-ai-model-qwen")
                                         .xsmall()
-                                        .label(VlmPreset::MiniCpmQ6K.label(lang))
-                                        .selected(view.ai_setup_preset == VlmPreset::MiniCpmQ6K)
+                                        .label(VlmPreset::Qwen9B.label(lang))
+                                        .selected(view.ai_setup_preset == VlmPreset::Qwen9B)
                                         .disabled(busy || view.ai_setup_busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_ai_setup_preset(VlmPreset::MiniCpmQ6K, cx);
+                                            this.set_ai_setup_preset(VlmPreset::Qwen9B, cx);
                                         })),
                                 )
                                 .child(

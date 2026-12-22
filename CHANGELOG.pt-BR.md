@@ -7,16 +7,18 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ### Alterado
 
+- **O Qwen3.5-9B passa a ser o VLM local recomendado ([ADR 0004](docs/adr/0004-default-vlm-model.md)).** Em pares nunca usados para escrever os prompts, ele põe `81,3%` na fila de revisão certa, contra `64,7%` do MiniCPM-V 4.5 Q6_K, com a mesma memória de GPU. Clique em **Baixar e instalar VLM** nas Opções para obtê-lo (~7,8 GiB). Um MiniCPM-V 4.5 já instalado continua funcionando; a versão Q4_K_M fica como opção para 8 GB.
 - **Varreduras usam cerca de metade do tempo de CPU com os mesmos resultados (`src/verify/`, `src/simd.rs`, `src/decode.rs`).** Em um corpus de 8.564 pares, a etapa de verificação caiu de `136 s` para `60 s` e a varredura completa de `157 s` para `81 s`, com os mesmos candidatos, grupos Verdes, alertas Amarelos e classes. Os laços mais pesados agora usam AVX2 + POPCNT quando a CPU tem suporte; os erros de célula exibidos podem mudar na 7ª casa decimal porque a raiz cúbica passou a ser arredondada corretamente.
 - **Busca de candidatos por pHash mais rápida (`src/knn.rs`).** O Multi-Index Hashing da `1.2.0`, que era mais lento que a varredura que substituiu, deu lugar a uma varredura em blocos: de `3,9 s` para `0,47 s` em 26.785 hashes e de `259 s` para `25 s` em 214.280, com pares idênticos. A busca de vizinhos também deixou de copiar cada embedding (2 KiB por imagem).
 
 ### Adicionado
 
 - **Verificação de precisão em imagens inéditas (`scripts/corpus-holdout.py`, `scripts/corpus-score.py`).** Monta um corpus rotulado com imagens nunca usadas no desenvolvimento e pontua o relatório da varredura com intervalos de confiança. Resultado: `0,10%` de falso verde (`5 / 5.053`) e `0 / 1.479` em pares diferentes ([docs/review-2026-12.md](docs/review-2026-12.md)).
-- **Benchmark do VLM local (`examples/pair_eval.rs`, `scripts/vlm-run.py`, `scripts/vlm-score.py`).** Roda os prompts do próprio app sobre pares rotulados. Em 252 pares inéditos, o modelo atual (MiniCPM-V 4.5) põe `64,7%` na fila certa e o Qwen3.5-9B, `81,3%`, com a mesma memória. O modelo padrão ainda não mudou.
+- **Benchmark do VLM local (`examples/pair_eval.rs`, `scripts/vlm-run.py`, `scripts/vlm-score.py`).** Roda os prompts do próprio app sobre pares rotulados. Em 252 pares inéditos, o modelo atual (MiniCPM-V 4.5) põe `64,7%` na fila certa e o Qwen3.5-9B, `81,3%`, com a mesma memória.
 
 ### Corrigido
 
+- **A configuração rápida ignorava o modelo escolhido quando havia dois instalados (`src/gpui_ui/mod.rs`).** O app sempre iniciava o maior arquivo de `vlm\models\`. Agora a escolha é salva.
 - **Um GIF malformado minúsculo podia esgotar a memória (`src/decode.rs`).** Um quadro muito maior que a tela fazia o decodificador alocar gigabytes (7 GB para um arquivo de 144 bytes). Esses arquivos agora são ignorados como corrompidos.
 - **Os workflows semanais de fuzz e Miri nunca rodaram.** Ambos fixavam o `Swatinem/rust-cache` em um SHA de commit truncado, e o GitHub os recusava antes do primeiro passo. A compilação do Miri e as opções de instrumentação MSVC do `scripts/fuzz.ps1` também foram corrigidas.
 - **Afirmações corrigidas na documentação:** uso de rede (atualizações, download do VLM e o servidor VLM configurado se conectam, só a pedido), o benchmark de VLM (não era cego: os prompts foram ajustados nos mesmos pares) e o uso de AVX2/FMA na busca por CPU.
