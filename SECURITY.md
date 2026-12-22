@@ -21,5 +21,5 @@ Receipt is confirmed within 7 days. Fixes ship in a new release version once val
   - Every group retains at least one surviving physical copy, verified by `BLAKE3` re-hash immediately before acting (TOCTOU guard).
   - Recycle Bin actions verify per-volume quota and `NukeOnDelete`, and use `FOFX_RECYCLEONDELETE` so Windows never falls back silently to permanent deletion.
   - `mediadiff undo` refuses relative paths, `..` traversal components, `dst` outside `dest_root`, and `src` outside `manifest.roots`, and never overwrites an existing destination file.
-- **Network:** `mediadiff` makes zero runtime network connections and sends no telemetry.
+- **Network:** `mediadiff` makes no network connection while scanning, reviewing, or acting on files, and sends no telemetry. It connects only on request: the update check and install (GitHub), the VLM Quick Setup download (GitHub and Hugging Face), and the VLM server you configure (local network only unless you allow remote hosts).
 - **Out of scope:** internal bugs inside Windows WIC codecs or ONNX Runtime GPU drivers beyond `mediadiff`'s bounds checks and `catch_unwind` isolation.

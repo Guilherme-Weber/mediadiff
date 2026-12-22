@@ -6,6 +6,7 @@
 //! global color or SSCD thresholds.
 
 use crate::decode::RgbaImage;
+use crate::simd;
 
 /// Maximum longer side used for multi-scale keypoint extraction.
 const KP_MAX_SIDE: u32 = 384;
@@ -57,6 +58,7 @@ impl GeomMatch {
 }
 
 /// Converts an RGBA thumbnail to bilinear-resized `[0.0, 1.0]` luma with max side `KP_MAX_SIDE`.
+#[inline(always)]
 fn rgba_to_luma(img: &RgbaImage) -> Option<(Vec<f32>, usize, usize)> {
     let w0 = img.width as usize;
     let h0 = img.height as usize;
@@ -111,6 +113,7 @@ fn rgba_to_luma(img: &RgbaImage) -> Option<(Vec<f32>, usize, usize)> {
     Some((out, w, h))
 }
 
+#[inline(always)]
 fn resize_luma(src: &[f32], w0: usize, h0: usize, w: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; w * h];
     let sx = w0 as f32 / w as f32;
@@ -139,6 +142,7 @@ fn resize_luma(src: &[f32], w0: usize, h0: usize, w: usize, h: usize) -> Vec<f32
     out
 }
 
+#[inline(always)]
 fn box_blur_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; w * h];
     for y in 0..h {
@@ -166,6 +170,11 @@ fn box_blur_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// Extracts up to ~485 multi-scale Harris corner keypoints with 64-D gradient-grid descriptors.
 #[must_use]
 pub fn extract_keypoints(img: &RgbaImage) -> KeypointSet {
+    simd::dispatch(|| extract_keypoints_impl(img))
+}
+
+#[inline(always)]
+fn extract_keypoints_impl(img: &RgbaImage) -> KeypointSet {
     let Some((base, w0, h0)) = rgba_to_luma(img) else {
         return KeypointSet::default();
     };
@@ -317,13 +326,66 @@ pub fn extract_keypoints(img: &RgbaImage) -> KeypointSet {
     KeypointSet { points }
 }
 
-#[inline]
-fn dot64(a: &[f32; 64], b: &[f32; 64]) -> f32 {
-    let mut s = 0.0f32;
-    for i in 0..64 {
-        s += a[i] * b[i];
+/// Descriptors compared at once by [`descriptor_scores`].
+const LANES: usize = 32;
+
+/// Dot products of one descriptor with a block of [`LANES`] others (`block[k][lane]`).
+///
+/// Each lane adds its 64 products in order, so every score has the exact bits of the plain scalar
+/// loop; only different scores run side by side.
+#[inline(always)]
+fn descriptor_scores(a: &[f32; 64], block: &[[f32; LANES]; 64]) -> [f32; LANES] {
+    let mut acc = [0.0f32; LANES];
+    for (&ak, row) in a.iter().zip(block) {
+        for (s, &bk) in acc.iter_mut().zip(row) {
+            *s += ak * bk;
+        }
     }
-    s
+    acc
+}
+
+/// `(index, score, second best score)` of the best partner of each point of A.
+type RowBest = Vec<(usize, f32, f32)>;
+/// `(index, score)` of the best partner of each point of B.
+type ColBest = Vec<(usize, f32)>;
+
+/// Best partners between two sets of points; ties keep the lowest index.
+#[inline(always)]
+fn nearest(a: &[Keypoint], b: &[Keypoint]) -> (RowBest, ColBest) {
+    let blocks: Vec<[[f32; LANES]; 64]> = b
+        .chunks(LANES)
+        .map(|c| {
+            let mut block = [[0.0f32; LANES]; 64];
+            for (lane, p) in c.iter().enumerate() {
+                for (row, &v) in block.iter_mut().zip(&p.desc) {
+                    row[lane] = v;
+                }
+            }
+            block
+        })
+        .collect();
+    let mut row_best = vec![(0usize, -2.0f32, -2.0f32); a.len()];
+    let mut col_best = vec![(0usize, -2.0f32); b.len()];
+    for (i, (pa, best)) in a.iter().zip(&mut row_best).enumerate() {
+        let (mut bj, mut s1, mut s2) = *best;
+        for (c, (block, cols)) in blocks.iter().zip(col_best.chunks_mut(LANES)).enumerate() {
+            let scores = descriptor_scores(&pa.desc, block);
+            for (lane, (col, &s)) in cols.iter_mut().zip(&scores).enumerate() {
+                if s > s1 {
+                    s2 = s1;
+                    s1 = s;
+                    bj = c * LANES + lane;
+                } else if s > s2 {
+                    s2 = s;
+                }
+                if s > col.1 {
+                    *col = (i, s);
+                }
+            }
+        }
+        *best = (bj, s1, s2);
+    }
+    (row_best, col_best)
 }
 
 /// Deterministic PRNG (splitmix64) for reproducible RANSAC sampling.
@@ -346,28 +408,7 @@ pub fn match_keypoints(a: &KeypointSet, b: &KeypointSet) -> Option<GeomMatch> {
         return None;
     }
 
-    let mut row_best: Vec<(usize, f32, f32)> = vec![(0, -2.0, -2.0); na];
-    let mut col_best: Vec<(usize, f32)> = vec![(0, -2.0); nb];
-
-    for (i, pa) in a.points.iter().enumerate() {
-        let mut bj = 0usize;
-        let mut s1 = -2.0f32;
-        let mut s2 = -2.0f32;
-        for (j, pb) in b.points.iter().enumerate() {
-            let s = dot64(&pa.desc, &pb.desc);
-            if s > s1 {
-                s2 = s1;
-                s1 = s;
-                bj = j;
-            } else if s > s2 {
-                s2 = s;
-            }
-            if s > col_best[j].1 {
-                col_best[j] = (i, s);
-            }
-        }
-        row_best[i] = (bj, s1, s2);
-    }
+    let (row_best, col_best) = simd::dispatch(|| nearest(&a.points, &b.points));
 
     let mut ma: Vec<(f32, f32)> = Vec::new();
     let mut mb: Vec<(f32, f32)> = Vec::new();
@@ -499,4 +540,51 @@ pub fn verify_geometry(a: &RgbaImage, b: &RgbaImage) -> Option<GeomMatch> {
     let ka = extract_keypoints(a);
     let kb = extract_keypoints(b);
     match_keypoints(&ka, &kb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_has_the_bits_of_the_scalar_loop() {
+        let mut state = 7u64;
+        let mut points = |n: usize| -> Vec<Keypoint> {
+            (0..n)
+                .map(|_| Keypoint {
+                    x: 0.0,
+                    y: 0.0,
+                    // Few distinct values, so that ties happen.
+                    desc: std::array::from_fn(|_| (next_u64(&mut state) % 3) as f32 * 0.1),
+                })
+                .collect()
+        };
+        for (na, nb) in [(1, 1), (9, 31), (40, 32), (33, 70), (110, 97)] {
+            let (mut a, b) = (points(na), points(nb));
+            a[na / 2] = b[nb / 3].clone();
+            let mut rows = vec![(0usize, -2.0f32, -2.0f32); na];
+            let mut cols = vec![(0usize, -2.0f32); nb];
+            for (i, pa) in a.iter().enumerate() {
+                for (j, pb) in b.iter().enumerate() {
+                    let mut s = 0.0f32;
+                    for k in 0..64 {
+                        s += pa.desc[k] * pb.desc[k];
+                    }
+                    if s > rows[i].1 {
+                        rows[i] = (j, s, rows[i].1);
+                    } else if s > rows[i].2 {
+                        rows[i].2 = s;
+                    }
+                    if s > cols[j].1 {
+                        cols[j] = (i, s);
+                    }
+                }
+            }
+            assert_eq!(
+                simd::dispatch(|| nearest(&a, &b)),
+                (rows, cols),
+                "{na}x{nb}"
+            );
+        }
+    }
 }

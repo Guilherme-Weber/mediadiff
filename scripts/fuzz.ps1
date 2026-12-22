@@ -31,6 +31,12 @@ if ($env:CXXFLAGS -notmatch '_DISABLE_STRING_ANNOTATION') {
     $env:CXXFLAGS = ("$env:CXXFLAGS /D_DISABLE_STRING_ANNOTATION /D_DISABLE_VECTOR_ANNOTATION").Trim()
 }
 
+# On MSVC two instrumentations end exception cleanup blocks in an illegal instruction (`ud2`), so
+# a libjpeg error that `catch_unwind` handles looked like a crash: the indirect-call hook of
+# coverage level 4 (cargo-fuzz's default; 3 keeps edge coverage) and ASan's stack frame marks
+# (heap and global checks stay on).
+$env:RUSTFLAGS = ("$env:RUSTFLAGS -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-asan-stack=0").Trim()
+
 # Add MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $asanDir = $null

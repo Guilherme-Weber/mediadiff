@@ -18,8 +18,9 @@ use crate::read::{self, Opener, ReadOptions};
 use crate::scan::FsView;
 
 use super::{
-    CropMode, FRAME_AR_LOG_TOL, KeypointSet, PairClass, PairInput, PairVerdict, VerifyOptions,
-    VerifyOutcome, VerifyRep, aspect_log_diff, choose_orientation, verify_pair, verify_pair_cached,
+    CropMode, FRAME_AR_LOG_TOL, KeypointSet, LabCache, PairClass, PairInput, PairVerdict,
+    VerifyOptions, VerifyOutcome, VerifyRep, aspect_log_diff, choose_orientation, verify_pair,
+    verify_pair_cached,
 };
 
 // ---- Batched disk-friendly verification driver ---------------------------------------------
@@ -328,46 +329,60 @@ pub fn verify_candidates<F: FsView + Opener>(
             thumbs_map.keys().map(|&h| (h, OnceLock::new())).collect();
 
         // Parallel verification of every pair in this batch.
-        let batch_verdicts: Vec<PairVerdict> = batch_pairs
+        let verify_one = |ci: usize, lab_a: &mut LabCache| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let cand = &candidates[ci];
+            let ra = reps.get(&cand.hash_a)?;
+            let rb = reps.get(&cand.hash_b)?;
+            let pa = ra
+                .features
+                .pixel_hash
+                .or_else(|| native_px_cache.get(&cand.hash_a).copied());
+            let pb = rb
+                .features
+                .pixel_hash
+                .or_else(|| native_px_cache.get(&cand.hash_b).copied());
+            let native_same_pixels = matches!((pa, pb), (Some(a), Some(b)) if a == b);
+            let v = verify_pair_cached(
+                &PairInput {
+                    hash_a: cand.hash_a,
+                    hash_b: cand.hash_b,
+                    rep_a: Arc::clone(&cand.rep_a),
+                    rep_b: Arc::clone(&cand.rep_b),
+                    feat_a: ra.features,
+                    feat_b: rb.features,
+                    thumbs_a: thumbs_map.get(&cand.hash_a).map(Vec::as_slice),
+                    thumbs_b: thumbs_map.get(&cand.hash_b).map(Vec::as_slice),
+                    sscd_cosine: cand.sscd_cosine,
+                    sscd_csls: cand.sscd_csls,
+                    native_same_pixels,
+                },
+                kp_cache.get(&cand.hash_a),
+                kp_cache.get(&cand.hash_b),
+                lab_a,
+                opts,
+            );
+            if let Some(p) = progress_counter {
+                p.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(v)
+        };
+        // Pairs are sorted by image A: a run of pairs with the same A converts it to Oklab once
+        // (long runs are split so that threads share them).
+        const MAX_RUN: usize = 16;
+        let runs: Vec<&[usize]> = batch_pairs
+            .chunk_by(|&x, &y| candidates[x].hash_a == candidates[y].hash_a)
+            .flat_map(|run| run.chunks(MAX_RUN))
+            .collect();
+        let batch_verdicts: Vec<PairVerdict> = runs
             .into_par_iter()
-            .filter_map(|ci| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let cand = &candidates[ci];
-                let ra = reps.get(&cand.hash_a)?;
-                let rb = reps.get(&cand.hash_b)?;
-                let pa = ra
-                    .features
-                    .pixel_hash
-                    .or_else(|| native_px_cache.get(&cand.hash_a).copied());
-                let pb = rb
-                    .features
-                    .pixel_hash
-                    .or_else(|| native_px_cache.get(&cand.hash_b).copied());
-                let native_same_pixels = matches!((pa, pb), (Some(a), Some(b)) if a == b);
-                let v = verify_pair_cached(
-                    &PairInput {
-                        hash_a: cand.hash_a,
-                        hash_b: cand.hash_b,
-                        rep_a: Arc::clone(&cand.rep_a),
-                        rep_b: Arc::clone(&cand.rep_b),
-                        feat_a: ra.features,
-                        feat_b: rb.features,
-                        thumbs_a: thumbs_map.get(&cand.hash_a).map(Vec::as_slice),
-                        thumbs_b: thumbs_map.get(&cand.hash_b).map(Vec::as_slice),
-                        sscd_cosine: cand.sscd_cosine,
-                        sscd_csls: cand.sscd_csls,
-                        native_same_pixels,
-                    },
-                    kp_cache.get(&cand.hash_a),
-                    kp_cache.get(&cand.hash_b),
-                    opts,
-                );
-                if let Some(p) = progress_counter {
-                    p.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(v)
+            .flat_map_iter(|run| {
+                let mut lab_a = None;
+                run.iter()
+                    .filter_map(|&ci| verify_one(ci, &mut lab_a))
+                    .collect::<Vec<_>>()
             })
             .collect();
 

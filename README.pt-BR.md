@@ -30,7 +30,7 @@ Localizadores baseados apenas em hash perceptual costumam juntar capturas de tel
 
 | Recurso | `mediadiff` | Ferramentas só por hash (ex.: Czkawka) |
 | --- | --- | --- |
-| Taxa de falso verde no corpus de 9.315 pares | `0,021%` (`1 / 4.740`; `0 / 599` em pares diferentes) | `24%` a `56%` |
+| Taxa de falso verde, corpora rotulados | `0,10%` em imagens inéditas (`5 / 5.053`), `0,021%` no corpus de desenvolvimento (`1 / 4.740`); `0 / 2.078` em pares diferentes | `24%` a `56%` |
 | Separa duplicatas confirmadas de alertas visuais | Sim (grupos `Verde` x alertas `Amarelo` isolados) | Lista única de similaridade |
 | Grupos sem encadeamento (zero deriva transitiva) | Sim (grupos em estrela ancorados na maior qualidade) | Agrupamento transitivo |
 | Bloqueio de atributos que impedem o verde | Sim (animação, alfa, >8 bits, HDR, perfil ICC/CICP não-sRGB) | Parcial ou ausente |
@@ -47,11 +47,12 @@ Localizadores baseados apenas em hash perceptual costumam juntar capturas de tel
 
 As medições abaixo vêm de um corpus rotulado de 9.315 pares (8.719 imagens, 7,12 GiB) e de uma biblioteca real de 1,17 milhão de imagens em HDD no Windows 11 x64 (Ryzen 7 5700X3D, RTX 5070 Ti, 32 GB RAM). As matrizes completas de confusão e medições estão em [docs/stage4-verify-groups.md](docs/stage4-verify-groups.md) e [docs/stage6-hardening.md](docs/stage6-hardening.md).
 
-- **Precisão em 9.315 pares rotulados:** `0,021%` de falso verde em todos os pares não-verdes (`1 / 4.740`), `0,045%` na divisão de teste (`1 / 2.231`) e `0,00%` em imagens diferentes (`0 / 599`). O recall verde é `48,45%` no total (`2.124 / 4.384`) e `46,96%` no teste (`1.060 / 2.257`), encontrando 537 grupos verdes (`1.925,4 MiB` recuperáveis) com 0 sobreposições de grupo e 0 alertas amarelos intra-grupo.
-- **Velocidade de varredura:** varredura fria das Etapas 1 a 3 em 8.719 imagens em `25,8 s` (embeddings DirectML + kNN CUDA `f16`); reexecução quente do cache SQLite em `1,2 s` com 0 leituras de disco. Verificação Oklab (Etapa 4) de 67.306 candidatos com teto de 512 MiB em `148,4 s` (`1,01x` decodificações por componente conexa). Em 1,32 milhão de arquivos (1,17 milhão de imagens) em HDDs, a Etapa 1 levou 118 min a frio e 126 s do cache.
+- **Precisão em imagens inéditas (8.564 pares de 372 origens nunca usadas no desenvolvimento):** `0,10%` de falso verde (`5 / 5.053`, IC 95% `0,04–0,23%`, sem contar edições sem efeito visível), `0 / 1.479` em pares diferentes, `57,13%` de recall verde e `98,29%` das duplicatas reais encontradas como Verde ou Amarelo. Veja [docs/review-2026-12.md](docs/review-2026-12.md).
+- **Precisão no corpus de desenvolvimento de 9.315 pares:** `0,021%` de falso verde em todos os pares não-verdes (`1 / 4.740`), `0,045%` na divisão de teste (`1 / 2.231`) e `0,00%` em imagens diferentes (`0 / 599`). O recall verde é `48,45%` no total (`2.124 / 4.384`) e `46,96%` no teste (`1.060 / 2.257`), encontrando 537 grupos verdes (`1.925,4 MiB` recuperáveis) com 0 sobreposições de grupo e 0 alertas amarelos intra-grupo.
+- **Velocidade de varredura:** varredura fria das Etapas 1 a 3 em 8.719 imagens em `25,8 s` (embeddings DirectML + kNN CUDA `f16`); reexecução quente do cache SQLite em `1,2 s` com 0 leituras de disco. No corpus inédito (60.583 candidatos), a varredura fria completa leva `81 s`, dos quais `60 s` na verificação Oklab (Etapa 4). Em 1,32 milhão de arquivos (1,17 milhão de imagens) em HDDs, a Etapa 1 levou 118 min a frio e 126 s do cache.
 - **Sem remoção permanente:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create` e `fs::write` são bloqueados pelo compilador via [clippy.toml](clippy.toml). Arquivos só saem das pastas varridas pela Lixeira do Windows (`IFileOperation` com `FOFX_RECYCLEONDELETE`, após checar cota por volume e `NukeOnDelete`) ou por movimentação sem sobrescrita (`MoveFileW` no mesmo volume; cópia `create_new` + `sync_all` + verificação `BLAKE3` entre volumes).
 - **Ao menos uma cópia física sempre sobrevive:** `actions::plan_actions` recusa qualquer lote que deixe zero cópias físicas sobreviventes em um grupo, e `execute_plan` refaz o hash `BLAKE3` tanto de um sobrevivente quanto do alvo imediatamente antes de agir (proteção TOCTOU). Cada lote grava um manifesto JSON durável validado no `mediadiff undo`.
-- **Compilações verificadas:** 161 testes unitários, de integração em disco real, de UI GPUI headless, de VLM local simulado, de Multi-Index Hashing exato, de auto-update com SHA-256, de Quick Setup do VLM e `proptest` (além de 2 testes opt-in ao vivo no GitHub), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
+- **Compilações verificadas:** 165 testes unitários, de integração em disco real, de UI GPUI headless, de VLM local simulado, de auto-update com SHA-256, de Quick Setup do VLM e `proptest` (além de 2 testes opt-in ao vivo no GitHub), 6 alvos `cargo-fuzz` em `fuzz/`, Clippy com `-D warnings` e `cargo audit` estrito (principal + `fuzz/Cargo.lock`) a cada push e diariamente.
 
 ## Instalação
 
@@ -131,7 +132,7 @@ Atalhos do comparador: `Seta para cima`/`Seta para baixo` navegam entre grupos o
 
 ## Dados e rede
 
-O cache de varredura (`cache.sqlite`) e a sessão padrão (`session.sqlite`) ficam em `%LOCALAPPDATA%\mediadiff`. Os manifestos de ação ficam em `manifests\` ao lado do arquivo de sessão. O `mediadiff` não faz nenhuma conexão de rede em execução e não envia telemetria. Veja [SECURITY.md](SECURITY.md) para detalhes do modelo de confiança.
+O cache de varredura (`cache.sqlite`) e a sessão padrão (`session.sqlite`) ficam em `%LOCALAPPDATA%\mediadiff`. Os manifestos de ação ficam em `manifests\` ao lado do arquivo de sessão. O `mediadiff` não faz nenhuma conexão de rede ao varrer, revisar ou agir sobre arquivos e não envia telemetria. Só se conecta a pedido: verificação e instalação de atualizações (GitHub), download do Quick Setup do VLM (GitHub e Hugging Face) e o servidor VLM que você configurar (só rede local, a menos que você permita hosts remotos). Veja [SECURITY.md](SECURITY.md) para detalhes do modelo de confiança.
 
 ## Compilando a partir do código-fonte
 

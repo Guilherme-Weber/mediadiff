@@ -47,8 +47,12 @@ default = ["ui"]
 ui = ["dep:gpui-kit", "dep:rfd"]
 
 [dev-dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# `gpui-pre`: without an engine, tests do not compile under `--no-default-features`.
+# Not under Miri: cargo-miri cannot build `gpui` (its rustc command line needs an argfile).
+[target.'cfg(not(miri))'.dev-dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "test-support"] }
 
 # Lint policy (cargo clippy --all-targets --locked -- -D warnings).
 [lints.rust]
