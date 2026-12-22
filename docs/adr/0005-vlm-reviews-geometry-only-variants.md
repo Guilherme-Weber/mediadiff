@@ -45,5 +45,6 @@ With the same ratio, a match whose pixels do not line up is often a shared templ
 - **Unlock every geometry-only pair.** Loses 4 variants in the maintainer's 16 pairs and costs five
   times as many VLM calls.
 - **A higher inlier cut.** Errors go up to 159 points and correct crops start at 42.
-- **Send 16 to 39 points straight to Similar, without the VLM.** Right on all 7 such pairs of one
-  sample, but it loses 6 of 11 in the maintainer's two other labeled sets.
+- **Send 16 to 39 points straight to Similar, without the VLM.** Right on 6 of 7 such pairs of one
+  sample, but 6 of 11 are variants in the maintainer's two other labeled sets.
+- **A new prompt.** See the [review](../review-2026-12.md): no wording gave a net gain on these pairs.
