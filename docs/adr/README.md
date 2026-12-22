@@ -6,5 +6,6 @@ Each record captures a measured technical choice, rejected alternatives, and the
 | --- | --- | --- | --- |
 | [0001](0001-scan-cache-sqlite.md) | The scan cache is SQLite in WAL mode | Accepted | 2026-12-14 |
 | [0002](0002-ui-gpui.md) | Migrate the desktop UI from Slint to GPUI Kit | Accepted | 2026-12-16 |
-| [0003](0003-local-vlm-review.md) | Optional local VLM review for Yellow alerts via OpenAI-compatible HTTP | Accepted; model choice superseded by 0004 | 2026-12-18 |
+| [0003](0003-local-vlm-review.md) | Optional local VLM review for Yellow alerts via OpenAI-compatible HTTP | Accepted; model choice superseded by 0004, 40-inlier lock by 0005 | 2026-12-18 |
 | [0004](0004-default-vlm-model.md) | Qwen3.5-9B is the default local VLM | Accepted | 2026-12-22 |
+| [0005](0005-vlm-reviews-geometry-only-variants.md) | The VLM may review every Variant matched only by geometry | Accepted | 2026-12-22 |

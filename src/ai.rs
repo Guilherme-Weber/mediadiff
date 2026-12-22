@@ -87,7 +87,7 @@ pub enum AiPairMode {
     /// character in another pose/style or matching series template vs. unrelated noise (or extreme
     /// crop missed by RANSAC) without falsely calling pose changes `same_artwork_variant`.
     SimilarSemantic,
-    /// Borderline `Variant` (`16 <= geom < 40` or `cell_err >= 0.35 && grad < 0.50` border-only):
+    /// Borderline `Variant` (geometric match without pixel alignment, or `cell_err >= 0.35 && grad < 0.50` border-only):
     /// distinguishes real outfit/expression/crop edits (`Variant`) from shared comic/card borders,
     /// watermarks, or static room backgrounds (`Similar`/`Unrelated`).
     BorderlineVariant,

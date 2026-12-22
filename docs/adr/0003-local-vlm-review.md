@@ -1,6 +1,6 @@
 # ADR 0003: Optional local VLM review for Yellow alerts via OpenAI-compatible HTTP
 
-- **Status:** Accepted; the model recommendation is superseded by [ADR 0004](0004-default-vlm-model.md)
+- **Status:** Accepted; the model recommendation is superseded by [ADR 0004](0004-default-vlm-model.md) and the 40-inlier lock by [ADR 0005](0005-vlm-reviews-geometry-only-variants.md)
 - **Date:** 2026-12-18
 - **Supersedes:** none
 
