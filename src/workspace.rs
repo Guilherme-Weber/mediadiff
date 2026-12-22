@@ -3629,6 +3629,17 @@ mod tests {
                 Some(0.55),
                 Some(0.20),
             ),
+            // 10: As many matching points between different aspect ratios (`cell_err` not measured):
+            // a crop of the same artwork, locked.
+            mk(
+                10,
+                "variant",
+                r"F:\lib\crop1.jpg",
+                r"F:\lib\crop2.jpg",
+                Some(180),
+                None,
+                None,
+            ),
             // 7: Borderline low-geom Variant (e.g. shared watermark/desk, geom=24, no cell_err)
             // — eligible for AI refinement alongside Similar via `BorderlineVariant`.
             mk(
@@ -3659,10 +3670,10 @@ mod tests {
         ];
         ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
-        assert_eq!(ws.yellow_category_counts(), [1, 4, 4, 0]);
+        assert_eq!(ws.yellow_category_counts(), [1, 5, 4, 0]);
         let targets = ws.collect_ai_review_targets(YellowCategory::Similar);
         assert_eq!(targets.len(), 7);
-        assert!(!targets.iter().any(|t| t.0 == 6));
+        assert!(!targets.iter().any(|t| t.0 == 6 || t.0 == 10));
         let last = targets.last().unwrap();
         assert_eq!(
             (last.0, last.5),
@@ -3780,12 +3791,12 @@ mod tests {
         );
 
         ws.rebuild_yellow_groups_preserving_decisions();
-        assert_eq!(ws.yellow_category_counts(), [1, 2, 5, 1]);
+        assert_eq!(ws.yellow_category_counts(), [1, 3, 5, 1]);
         // Pending Discard on NearIdentical survived the rebuild.
         assert_eq!(ws.pending_yellow_discard_counts().0, 1);
         // `All` filter excludes `Unrelated` (1 + 2 + 5 = 8 active groups).
         ws.set_yellow_filter(None);
-        assert_eq!(ws.filtered_yellow_indices.len(), 8);
+        assert_eq!(ws.filtered_yellow_indices.len(), 9);
         // `Unrelated` filter shows the 1 demoted group with its `[AI 95%]` reason.
         ws.set_yellow_filter(Some(YellowCategory::Unrelated));
         assert_eq!(ws.filtered_yellow_indices.len(), 1);

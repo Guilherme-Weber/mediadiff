@@ -244,7 +244,8 @@ pub struct StoredYellowAlert {
     pub reviewed: bool,
 }
 
-/// Inliers from which a geometric match alone rules out `Unrelated`.
+/// Inliers from which a geometric match alone rules out `Unrelated`, and proves a crop when the two
+/// images have different aspect ratios.
 const STRONG_GEOM_INLIERS: u32 = 40;
 
 impl StoredYellowAlert {
@@ -257,15 +258,16 @@ impl StoredYellowAlert {
     /// Re-evaluates persisted records so previously saved SQLite sessions benefit immediately
     /// without re-scanning.
     /// True when this alert is classified as `Variant` ONLY via a borderline signal:
-    /// 1. Geometric RANSAC at any inlier count (a shared frame, logo, watermark or static room
-    ///    furniture can give well over 100) without strong pixel alignment (`cell_err <= 0.20` / `grad >= 0.50`), OR
+    /// 1. Geometric RANSAC (a shared frame, logo, watermark or static room furniture can give well
+    ///    over 100 inliers) without strong pixel alignment (`cell_err <= 0.20` / `grad >= 0.50`), OR
     /// 2. High-error, low-gradient border-only overlap (`geom_inliers.is_none()`, `cell_err >= 0.35`,
     ///    `0.35 <= grad < 0.50`, e.g. comic-panel borders vs full-body outfit swaps).
     ///
     /// Eligible for local-VLM refinement (`ADR 0005`, `AiPairMode::BorderlineVariant`):
     /// genuine crops and outfit swaps stay `Variant`, while shared-border/same-room pairs refine
     /// cleanly to `Similar` or `Unrelated`. Pixel-aligned edits (4 px glasses/mouth), `grad >= 0.50`,
-    /// and confirmed crops (`crop_ncc`) stay strictly locked.
+    /// confirmed crops (`crop_ncc`) and strong matches between different aspect ratios (`cell_err`
+    /// not measured: crops and zooms of one artwork) stay strictly locked.
     #[must_use]
     pub fn is_borderline_geom_variant(&self) -> bool {
         if self.base_category() != YellowCategory::Variant || self.crop_ncc.is_some() {
@@ -277,7 +279,9 @@ impl StoredYellowAlert {
         if geom_confirmed {
             let pixel_aligned = self.cell_err.is_some_and(|ce| ce <= 0.20)
                 || self.frame_grad_cos.is_some_and(|gc| gc >= 0.50);
-            return !pixel_aligned;
+            let crop_like = self.cell_err.is_none()
+                && self.geom_inliers.is_some_and(|n| n >= STRONG_GEOM_INLIERS);
+            return !pixel_aligned && !crop_like;
         }
         self.geom_inliers.is_none()
             && self.cell_err.is_some_and(|ce| ce >= 0.35)
