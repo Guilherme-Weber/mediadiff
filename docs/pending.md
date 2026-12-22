@@ -1,6 +1,6 @@
 # Pending items
 
-Updated: 2026-12-20 (`v1.2.0` prepared on `feat/auto-update`).
+Updated: 2026-12-22 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
 
 ## Shipped through `v1.2.0`
 
@@ -11,8 +11,9 @@ Updated: 2026-12-20 (`v1.2.0` prepared on `feat/auto-update`).
 - [x] **CLI regression script (`scripts/regression.ps1`, `v1.2.0`).** Side-by-side baseline vs candidate scan comparison with `-FailOnGreenDiff`.
 - [x] **Dependency bumps (`v1.2.0`).** Updated `rusqlite` `0.43.0` -> `0.44.0` and `serde` `1.0.228` -> `1.0.230` across workspace and `fuzz/`.
 - [x] **GPU-native zoom/pan (`v1.2.0`).** Replaced per-frame CPU `slice_viewport` texture re-upload in `src/gpui_ui/comparer.rs` with GPU quad scale/translate transforms (`ZoomState::gpu_quad_transform`).
-- [x] **Exact Multi-Index Hashing (`v1.2.0`).** Replaced `O(N^2)` 256-bit scan in `src/knn.rs` for large collections (`>= 2,048` unique hashes, `max_dist <= 49`) with exact 25-slice CSR MIH verified bit-for-bit against linear scan.
+- [x] **Exact Multi-Index Hashing (`v1.2.0`).** Replaced `O(N^2)` 256-bit scan in `src/knn.rs` for large collections (`>= 2,048` unique hashes, `max_dist <= 49`) with exact 25-slice CSR MIH verified bit-for-bit against linear scan. **Reverted after `v1.3.1`:** it was slower than the scan it replaced.
 
 ## Open backlog
 
-- None currently scheduled.
+- [ ] Test Qwen3-VL-8B against MiniCPM-V 4.5 on a new blind pair set committed with its harness; the `31 / 33` figure came from the set the prompts were tuned on.
+- [ ] Run stages 2 to 4 on the full 1.17M-image library and record time and memory.

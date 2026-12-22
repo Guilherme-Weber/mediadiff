@@ -44,10 +44,10 @@ Date: 2026-12-15. Implemented across `src/embed.rs`, `src/knn.rs`, and integrate
   - **Backend priority**: `--knn-ep auto` runs exact CPU `f32` below 512 vectors; above that, tries
     **CUDA** (primary on RTX 5070 Ti), falls back to **DirectML**, then exact Rayon **CPU**.
   - **Exact CPU `f32` re-scoring + CSLS**: every GPU top-k neighbor is re-scored with a 4-way
-    unrolled exact `f32` dot product on CPU (auto-vectorized AVX2/FMA on Zen 3), excluding self,
+    unrolled exact `f32` dot product on CPU (SSE2 by default: release builds target baseline x86-64), excluding self,
     and computing `CSLS = 2 * cos(a, b) - r_10(a) - r_10(b)` to de-hub generic screenshots.
   - **Candidate union**: deterministic union of `SSCD cosine >= 0.5` (top-32 per image) OR
-    `best_hamming8(pHash) <= 48` (parallel upper-triangle scan across all 8 dihedral orientations),
+    `best_hamming8(pHash) <= 48` (parallel tiled scan across all 8 dihedral orientations),
     excluding pairs already grouped by Stage 2 `same_pixels`.
 - **Pipeline & CLI integration (`src/engine.rs`, `src/report.rs`, `src/main.rs`)**:
   - Single dedicated inference thread consumes preprocessed letterbox tensors from the Stage 2

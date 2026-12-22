@@ -5,6 +5,20 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- **Scans use about half the CPU time with the same results (`src/verify/`, `src/simd.rs`, `src/decode.rs`).** On an 8,564-pair corpus the verification stage went from `136 s` to `60 s` and the whole scan from `157 s` to `81 s`, with the same candidates, Green groups, Yellow alerts, and classes. Hot loops now run on AVX2 + POPCNT where the CPU has them; reported cell errors may differ in the 7th decimal place because the cube root is now correctly rounded.
+- **Faster pHash candidate search (`src/knn.rs`).** Replaced the Multi-Index Hashing of `1.2.0`, which was slower than the scan it had replaced, with a tiled scan: `3.9 s` to `0.47 s` on 26,785 hashes and `259 s` to `25 s` on 214,280, with identical pairs. The neighbor search also stops copying every embedding (2 KiB per image).
+
+### Added
+
+- **Held-out accuracy check (`scripts/corpus-holdout.py`, `scripts/corpus-score.py`).** Builds a labeled corpus from images never used in development and scores a scan report with confidence intervals. Result: `0.10%` false green (`5 / 5,053`) and `0 / 1,479` on unrelated pairs ([docs/review-2026-12.md](docs/review-2026-12.md)).
+
+### Fixed
+
+- **Weekly fuzz and Miri workflows never ran.** Both pinned `Swatinem/rust-cache` to a truncated commit SHA, so GitHub rejected them before the first step.
+- **Corrected documentation claims:** network use (updates, VLM download, and the configured VLM server do connect, only on request), the VLM benchmark (not blind: prompts were tuned on the same pairs), and AVX2/FMA use in the CPU search.
+
 ## [1.3.1] - 2026-12-20
 
 ### Fixed

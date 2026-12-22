@@ -30,7 +30,7 @@ Hash-only duplicate finders collapse screenshots with different text, cropped im
 
 | Capability | `mediadiff` | Hash-only finders (e.g. Czkawka) |
 | --- | --- | --- |
-| False green rate on 9,315-pair corpus | `0.021%` (`1 / 4,740`; `0 / 599` on unrelated pairs) | `24%` to `56%` |
+| False green rate, labeled corpora | `0.10%` on held-out images (`5 / 5,053`), `0.021%` on the development corpus (`1 / 4,740`); `0 / 2,078` on unrelated pairs | `24%` to `56%` |
 | Separates confirmed duplicates from visual alerts | Yes (`Green` groups vs isolated `Yellow` alerts) | Single similarity list |
 | Non-chaining groups (no transitive drift) | Yes (star groups anchored on highest quality) | Transitive clusters |
 | Green-blocking attribute checks | Yes (animation, alpha, >8-bit, HDR, non-sRGB ICC/CICP) | Partial or none |
@@ -47,11 +47,12 @@ Hash-only duplicate finders collapse screenshots with different text, cropped im
 
 Measurements below come from a 9,315-pair labeled corpus (8,719 images, 7.12 GiB) and a 1.17M-image local HDD library on Windows 11 x64 (Ryzen 7 5700X3D, RTX 5070 Ti, 32 GB RAM). Full confusion matrices, spike measurements, and reproduction commands live in [docs/stage4-verify-groups.md](docs/stage4-verify-groups.md) and [docs/stage6-hardening.md](docs/stage6-hardening.md).
 
-- **Accuracy on 9,315 labeled pairs:** `0.021%` false green across all non-green pairs (`1 / 4,740`), `0.045%` on the held-out test split (`1 / 2,231`), and `0.00%` on unrelated `different` pairs (`0 / 599`). Green recall is `48.45%` overall (`2,124 / 4,384`) and `46.96%` on the test split (`1,060 / 2,257`), finding 537 green groups (`1,925.4 MiB` reclaimable) with 0 duplicate memberships and 0 intra-group yellow alerts.
-- **Scan speed:** cold Stage 1 to 3 scan of 8,719 images finishes in `25.8 s` (DirectML embeddings + CUDA `f16` kNN); warm rerun from the SQLite cache finishes in `1.2 s` with 0 disk reads. Stage 4 Oklab verification of 67,306 candidates under a 512 MiB thumbnail budget finishes in `148.4 s` (`1.01x` unique decodes via connected-component batching). On 1.32M files (1.17M images) on seek-bound HDDs, Stage 1 completed in 118 min cold and 126 s warm.
+- **Accuracy on held-out images (8,564 pairs from 372 sources never used in development):** `0.10%` false green (`5 / 5,053`, 95% CI `0.04–0.23%`, edits with no visible effect left out), `0 / 1,479` on unrelated pairs, `57.13%` green recall, and `98.29%` of true duplicates found as Green or Yellow. See [docs/review-2026-12.md](docs/review-2026-12.md).
+- **Accuracy on the 9,315-pair development corpus:** `0.021%` false green across all non-green pairs (`1 / 4,740`), `0.045%` on the held-out test split (`1 / 2,231`), and `0.00%` on unrelated `different` pairs (`0 / 599`). Green recall is `48.45%` overall (`2,124 / 4,384`) and `46.96%` on the test split (`1,060 / 2,257`), finding 537 green groups (`1,925.4 MiB` reclaimable) with 0 duplicate memberships and 0 intra-group yellow alerts.
+- **Scan speed:** cold Stage 1 to 3 scan of 8,719 images finishes in `25.8 s` (DirectML embeddings + CUDA `f16` kNN); warm rerun from the SQLite cache finishes in `1.2 s` with 0 disk reads. On the held-out corpus (60,583 candidates), a full cold scan finishes in `81 s`, `60 s` of it in Stage 4 Oklab verification. On 1.32M files (1.17M images) on seek-bound HDDs, Stage 1 completed in 118 min cold and 126 s warm.
 - **No permanent deletion:** `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `File::create`, and `fs::write` are disallowed across the crate by [clippy.toml](clippy.toml). Files leave scanned folders only through the Windows Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE` after checking per-volume quota and `NukeOnDelete`) or a non-overwriting move (`MoveFileW` on the same volume; `create_new` copy + `sync_all` + `BLAKE3` verify across volumes).
 - **One physical copy always survives:** `actions::plan_actions` rejects any batch that leaves zero surviving physical copies in any group, and `execute_plan` re-hashes both a surviving copy and the target file with `BLAKE3` right before acting (TOCTOU guard). Every batch writes a durable JSON manifest validated on `mediadiff undo`.
-- **Verified builds:** 161 unit, real-disk integration, headless GPUI UI, mock local VLM, exact Multi-Index Hashing, SHA-256 self-update, VLM Quick Setup, and `proptest` tests (plus 2 opt-in live GitHub tests), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
+- **Verified builds:** 164 unit, real-disk integration, headless GPUI UI, mock local VLM, SHA-256 self-update, VLM Quick Setup, and `proptest` tests (plus 2 opt-in live GitHub tests), 6 standalone `cargo-fuzz` targets under `fuzz/`, Clippy with `-D warnings`, and strict `cargo audit` (main + `fuzz/Cargo.lock`) on every push and daily schedule.
 
 ## Installation
 
@@ -124,6 +125,7 @@ Comparer shortcuts: `Up`/`Down` step through groups or alerts (with auto-scroll)
 | [docs/adr/](docs/adr/README.md) | Architecture Decision Records documenting measured trade-offs and reopen triggers |
 | [docs/spikes/](docs/spikes/) | Stage 0 feasibility spikes (HDD reads, decoding, GPU kNN, 9,315-pair corpus) |
 | [docs/gpui-migration-plan.md](docs/gpui-migration-plan.md) | Completed migration from Slint to GPUI Kit over `ReviewWorkspace` (`ADR 0002`) |
+| [docs/review-2026-12.md](docs/review-2026-12.md) | Review of v1.3.1: held-out accuracy, decisions revisited, and CPU time before and after |
 | [GLOSSARY.md](GLOSSARY.md) | Domain terms used in the code and docs, with their Rust identifiers |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, pre-commit checks, architecture rules, and pull request workflow |
 | [SECURITY.md](SECURITY.md) | Supported versions, trust boundaries, safety invariants, and private reporting |
@@ -131,7 +133,7 @@ Comparer shortcuts: `Up`/`Down` step through groups or alerts (with auto-scroll)
 
 ## Data and network
 
-Scan caches (`cache.sqlite`) and default review sessions (`session.sqlite`) live in `%LOCALAPPDATA%\mediadiff`. Action manifests live in `manifests\` next to the session file. `mediadiff` makes zero network connections at runtime and sends no telemetry. See [SECURITY.md](SECURITY.md) for the full trust model.
+Scan caches (`cache.sqlite`) and default review sessions (`session.sqlite`) live in `%LOCALAPPDATA%\mediadiff`. Action manifests live in `manifests\` next to the session file. `mediadiff` makes no network connection while scanning, reviewing, or acting on files, and sends no telemetry. It connects only on request: the update check and install (GitHub), the VLM Quick Setup download (GitHub and Hugging Face), and the VLM server you configure (local network only unless you allow remote hosts). See [SECURITY.md](SECURITY.md) for the full trust model.
 
 ## Building from source
 

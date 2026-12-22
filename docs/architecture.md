@@ -1,6 +1,6 @@
 # Architecture
 
-`mediadiff` separates read-only scanning, visual verification, review state management, reversible file actions, and desktop rendering into distinct layers. Every module except the three isolated Win32 FFI adapters (`src/win.rs`, `src/wic.rs`, `src/recycle.rs`) compiles under `#![deny(unsafe_code)]`.
+`mediadiff` separates read-only scanning, visual verification, review state management, reversible file actions, and desktop rendering into distinct layers. Every module except the three isolated Win32 FFI adapters (`src/win.rs`, `src/wic.rs`, `src/recycle.rs`) and the CPU-feature dispatcher (`src/simd.rs`) compiles under `#![deny(unsafe_code)]`.
 
 ## Pipeline overview
 
@@ -51,7 +51,7 @@ Both stores check `PRAGMA application_id` and `sqlite_master` read-only before w
 
 Rules in [clippy.toml](../clippy.toml) and [Cargo.toml](../Cargo.toml) reject violations at compile time:
 
-- `#![deny(unsafe_code)]` crate-wide; `unsafe` is permitted only in `src/win.rs`, `src/wic.rs`, and `src/recycle.rs` with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` proofs per block.
+- `#![deny(unsafe_code)]` crate-wide; `unsafe` is permitted only in `src/win.rs`, `src/wic.rs`, `src/recycle.rs`, and `src/simd.rs` with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` proofs per block.
 - `std::fs::remove_file`, `remove_dir`, `remove_dir_all`, and `rename` are disallowed; only `src/actions.rs` carries audited `#[expect]` sites (post-verification source removal on cross-volume move and empty-folder tidy-up during undo).
 - `std::fs::File::create` and `std::fs::write` are disallowed to prevent accidental truncation; outputs use `OpenOptions::new().write(true).create_new(true)`.
 - `Path::exists` and `std::process::exit` are disallowed; code uses `Path::try_exists` and returns `ExitCode`.
