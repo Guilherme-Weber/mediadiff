@@ -16,7 +16,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ### Corrigido
 
-- **Os workflows semanais de fuzz e Miri nunca rodaram.** Ambos fixavam o `Swatinem/rust-cache` em um SHA de commit truncado, e o GitHub os recusava antes do primeiro passo.
+- **Um GIF malformado minúsculo podia esgotar a memória (`src/decode.rs`).** Um quadro muito maior que a tela fazia o decodificador alocar gigabytes (7 GB para um arquivo de 144 bytes). Esses arquivos agora são ignorados como corrompidos.
+- **Os workflows semanais de fuzz e Miri nunca rodaram.** Ambos fixavam o `Swatinem/rust-cache` em um SHA de commit truncado, e o GitHub os recusava antes do primeiro passo. A compilação do Miri e as opções de instrumentação MSVC do `scripts/fuzz.ps1` também foram corrigidas.
 - **Afirmações corrigidas na documentação:** uso de rede (atualizações, download do VLM e o servidor VLM configurado se conectam, só a pedido), o benchmark de VLM (não era cego: os prompts foram ajustados nos mesmos pares) e o uso de AVX2/FMA na busca por CPU.
 
 ## [1.3.1] - 2026-12-20

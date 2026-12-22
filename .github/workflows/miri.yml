@@ -13,6 +13,10 @@ permissions:
 
 env:
   MIRI_TOOLCHAIN: nightly-2026-12-10
+  # `proptest` reads the current directory, which Miri isolation refuses.
+  MIRIFLAGS: -Zmiri-disable-isolation
+  # Miri is slow: fewer random cases (the regular suite runs them all).
+  PROPTEST_CASES: '32'
 
 jobs:
   miri:

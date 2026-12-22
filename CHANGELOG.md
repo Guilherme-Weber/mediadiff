@@ -16,7 +16,8 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ### Fixed
 
-- **Weekly fuzz and Miri workflows never ran.** Both pinned `Swatinem/rust-cache` to a truncated commit SHA, so GitHub rejected them before the first step.
+- **A tiny malformed GIF could exhaust memory (`src/decode.rs`).** A frame much larger than the canvas made the decoder allocate gigabytes (7 GB for a 144-byte file). Such files are now skipped as corrupt.
+- **Weekly fuzz and Miri workflows never ran.** Both pinned `Swatinem/rust-cache` to a truncated commit SHA, so GitHub rejected them before the first step. The Miri build and the MSVC instrumentation flags of `scripts/fuzz.ps1` are fixed too.
 - **Corrected documentation claims:** network use (updates, VLM download, and the configured VLM server do connect, only on request), the VLM benchmark (not blind: prompts were tuned on the same pairs), and AVX2/FMA use in the CPU search.
 
 ## [1.3.1] - 2026-12-20
