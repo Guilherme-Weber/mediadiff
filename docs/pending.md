@@ -15,5 +15,7 @@ Updated: 2026-12-22 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 
 ## Open backlog
 
-- [ ] Test Qwen3-VL-8B against MiniCPM-V 4.5 on a new blind pair set committed with its harness; the `31 / 33` figure came from the set the prompts were tuned on.
+- [ ] Decide on Qwen3.5-9B as the default VLM preset: `81.3%` against `64.7%` for MiniCPM-V 4.5 on 252 new pairs, with the same memory ([review](review-2026-12.md)).
+- [ ] With that model, let the VLM review Variant pairs matched only by geometry (`geom_inliers >= 40`, no pixel alignment): 12 of 37 sampled were not variants.
+- [ ] Have a second person check the labels of the new pairs.
 - [ ] Run stages 2 to 4 on the full 1.17M-image library and record time and memory.

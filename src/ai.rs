@@ -27,7 +27,7 @@ pub const AI_PROMPT_VERSION: u32 = 3;
 pub const DEFAULT_AI_ENDPOINT: &str = "http://127.0.0.1:18088";
 /// Minimum confidence required for AI to promote (`Similar -> Variant`) or demote (`Similar -> Unrelated`).
 pub const AI_RECLASSIFY_MIN_CONFIDENCE: f32 = 0.70;
-/// Longest-side preview resolution sent to the local VLM (`768 px` scored 31/33 = 93.9% with MiniCPM-V-4.5).
+/// Longest-side preview resolution sent to the local VLM (`768 px`, chosen on the 33 development pairs of ADR 0003).
 const AI_IMAGE_MAX_SIDE: u32 = 768;
 /// Cap response body bytes so a misbehaving server cannot exhaust RAM.
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;

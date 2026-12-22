@@ -13,6 +13,7 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 ### Added
 
 - **Held-out accuracy check (`scripts/corpus-holdout.py`, `scripts/corpus-score.py`).** Builds a labeled corpus from images never used in development and scores a scan report with confidence intervals. Result: `0.10%` false green (`5 / 5,053`) and `0 / 1,479` on unrelated pairs ([docs/review-2026-12.md](docs/review-2026-12.md)).
+- **Local VLM benchmark (`examples/pair_eval.rs`, `scripts/vlm-run.py`, `scripts/vlm-score.py`).** Runs the app's own prompts over labeled pairs. On 252 new pairs the current preset (MiniCPM-V 4.5) puts `64.7%` in the right queue and Qwen3.5-9B `81.3%` with the same memory. The preset has not changed yet.
 
 ### Fixed
 

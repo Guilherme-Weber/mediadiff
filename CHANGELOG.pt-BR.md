@@ -13,6 +13,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 ### Adicionado
 
 - **Verificação de precisão em imagens inéditas (`scripts/corpus-holdout.py`, `scripts/corpus-score.py`).** Monta um corpus rotulado com imagens nunca usadas no desenvolvimento e pontua o relatório da varredura com intervalos de confiança. Resultado: `0,10%` de falso verde (`5 / 5.053`) e `0 / 1.479` em pares diferentes ([docs/review-2026-12.md](docs/review-2026-12.md)).
+- **Benchmark do VLM local (`examples/pair_eval.rs`, `scripts/vlm-run.py`, `scripts/vlm-score.py`).** Roda os prompts do próprio app sobre pares rotulados. Em 252 pares inéditos, o modelo atual (MiniCPM-V 4.5) põe `64,7%` na fila certa e o Qwen3.5-9B, `81,3%`, com a mesma memória. O modelo padrão ainda não mudou.
 
 ### Corrigido
 
