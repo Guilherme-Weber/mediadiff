@@ -30,6 +30,7 @@ pub mod recycle;
 pub mod report;
 pub mod scan;
 pub mod session;
+pub mod simd;
 pub mod update;
 pub mod verify;
 #[cfg(windows)]

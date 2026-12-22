@@ -118,7 +118,10 @@ pub fn decode_image(kind: Kind, data: &[u8]) -> Result<DecodedImage, DecodeSkip>
     if hdr.width > 0 && hdr.height > 0 && hdr.pixels() > MAX_PIXELS {
         return Err(DecodeSkip::too_large(hdr.width, hdr.height, MAX_PIXELS));
     }
-    catch_unwind(AssertUnwindSafe(|| decode_inner(kind, data, hdr))).unwrap_or_else(|p| {
+    catch_unwind(AssertUnwindSafe(|| {
+        decode_inner(kind, data, hdr, true, true)
+    }))
+    .unwrap_or_else(|p| {
         let msg = p
             .downcast_ref::<&str>()
             .map(|s| (*s).to_owned())
@@ -156,7 +159,7 @@ pub fn decode_for_verify(
             }
             Ok((d.thumbs, ph))
         } else {
-            let d = decode_inner(kind, data, hdr)?;
+            let d = decode_inner(kind, data, hdr, false, want_native_hash)?;
             let ph = if want_native_hash {
                 d.features.pixel_hash
             } else {
@@ -195,7 +198,7 @@ pub fn decode_preview(kind: Kind, data: &[u8]) -> Result<RgbaImage, DecodeSkip> 
             .into_iter()
             .next()
             .ok_or_else(|| DecodeSkip::corrupt("empty jpeg preview")),
-        Kind::Png => decode_png_with_opts(data, hdr, true)?
+        Kind::Png => decode_png_with_opts(data, hdr, true, false, false)?
             .thumbs
             .into_iter()
             .next()
@@ -256,7 +259,7 @@ pub fn native_pixel_hash(kind: Kind, data: &[u8]) -> Result<[u8; 32], DecodeSkip
     }
     catch_unwind(AssertUnwindSafe(|| match kind {
         Kind::Jpeg => native_jpeg_pixel_hash(data, &hdr),
-        _ => decode_inner(kind, data, hdr)?
+        _ => decode_inner(kind, data, hdr, false, true)?
             .features
             .pixel_hash
             .ok_or_else(|| {
@@ -266,16 +269,25 @@ pub fn native_pixel_hash(kind: Kind, data: &[u8]) -> Result<[u8; 32], DecodeSkip
     .unwrap_or_else(|_| Err(DecodeSkip::corrupt("decoder panicked")))
 }
 
-fn decode_inner(kind: Kind, data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+/// Decodes any supported kind. `hashes` (pHash/dHash) and `pixel_hash` skip work the caller would
+/// throw away; animations and streamed PNGs compute both anyway.
+fn decode_inner(
+    kind: Kind,
+    data: &[u8],
+    hdr: ParsedHeader,
+    hashes: bool,
+    pixel_hash: bool,
+) -> Result<DecodedImage, DecodeSkip> {
+    let simple = |fmt, hdr| decode_simple_image_with_opts(data, fmt, hdr, hashes, pixel_hash);
     match kind {
         Kind::Jpeg => decode_jpeg(data, hdr),
-        Kind::Png => decode_png(data, hdr),
+        Kind::Png => decode_png_with_opts(data, hdr, false, hashes, pixel_hash),
         Kind::Gif => decode_gif(data, hdr),
-        Kind::WebP => decode_webp(data, hdr),
-        Kind::Bmp => decode_simple_image(data, image::ImageFormat::Bmp, hdr),
-        Kind::Tiff => decode_simple_image(data, image::ImageFormat::Tiff, hdr),
-        Kind::Ico => decode_simple_image(data, image::ImageFormat::Ico, hdr),
-        Kind::Heif | Kind::Avif => decode_wic(data, hdr),
+        Kind::WebP => decode_webp(data, hdr, hashes, pixel_hash),
+        Kind::Bmp => simple(image::ImageFormat::Bmp, hdr),
+        Kind::Tiff => simple(image::ImageFormat::Tiff, hdr),
+        Kind::Ico => simple(image::ImageFormat::Ico, hdr),
+        Kind::Heif | Kind::Avif => decode_wic_with_opts(data, hdr, hashes, pixel_hash),
         _ => Err(DecodeSkip::unsupported(format!(
             "{} is not supported in v1",
             kind.label()
@@ -552,14 +564,12 @@ fn cmyk_jpeg_to_rgb(cmyk: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
 
 // ---- PNG (full <= 64 MP, streaming row-by-row 64..=300 MP, animated APNG) ------------------
 
-fn decode_png(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
-    decode_png_with_opts(data, hdr, false)
-}
-
 fn decode_png_with_opts(
     data: &[u8],
     mut hdr: ParsedHeader,
     preview_only: bool,
+    compute_hashes: bool,
+    want_pixel_hash: bool,
 ) -> Result<DecodedImage, DecodeSkip> {
     let limits = png::Limits {
         bytes: (MAX_FULL_DECODE_PIXELS as usize)
@@ -651,8 +661,8 @@ fn decode_png_with_opts(
         native_h,
         &hdr,
         alpha_used,
-        !preview_only,
-        !preview_only && hdr.frames <= 1,
+        compute_hashes,
+        want_pixel_hash && hdr.frames <= 1,
     )
 }
 
@@ -906,7 +916,12 @@ fn decode_gif(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip
     decode_animation_frames(dec.into_frames(), hdr)
 }
 
-fn decode_webp(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
+fn decode_webp(
+    data: &[u8],
+    hdr: ParsedHeader,
+    hashes: bool,
+    pixel_hash: bool,
+) -> Result<DecodedImage, DecodeSkip> {
     if hdr.width > 0 && hdr.height > 0 && hdr.pixels() > MAX_FULL_DECODE_PIXELS {
         return Err(DecodeSkip::too_large(
             hdr.width,
@@ -926,7 +941,7 @@ fn decode_webp(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSki
     if dec.has_animation() {
         return decode_animation_frames(dec.into_frames(), hdr);
     }
-    decode_simple_image(data, image::ImageFormat::WebP, hdr)
+    decode_simple_image_with_opts(data, image::ImageFormat::WebP, hdr, hashes, pixel_hash)
 }
 
 fn decode_gif_preview(data: &[u8], hdr: &ParsedHeader) -> Result<RgbaImage, DecodeSkip> {
@@ -1160,14 +1175,6 @@ fn image_limits() -> image::Limits {
     limits
 }
 
-fn decode_simple_image(
-    data: &[u8],
-    fmt: image::ImageFormat,
-    hdr: ParsedHeader,
-) -> Result<DecodedImage, DecodeSkip> {
-    decode_simple_image_with_opts(data, fmt, hdr, true, true)
-}
-
 fn decode_simple_image_with_opts(
     data: &[u8],
     fmt: image::ImageFormat,
@@ -1229,11 +1236,6 @@ fn decode_simple_image_with_opts(
 // ---- HEIF / AVIF via WIC (Windows) ---------------------------------------------------------
 
 #[cfg(windows)]
-fn decode_wic(data: &[u8], hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
-    decode_wic_with_opts(data, hdr, true, true)
-}
-
-#[cfg(windows)]
 fn decode_wic_with_opts(
     data: &[u8],
     mut hdr: ParsedHeader,
@@ -1273,13 +1275,6 @@ fn decode_wic_with_opts(
         compute_hashes,
         want_pixel_hash && !wic.scaled && hdr.frames == 1,
     )
-}
-
-#[cfg(not(windows))]
-fn decode_wic(_data: &[u8], _hdr: ParsedHeader) -> Result<DecodedImage, DecodeSkip> {
-    Err(DecodeSkip::unsupported(
-        "HEIF/AVIF decoding requires Windows WIC",
-    ))
 }
 
 #[cfg(not(windows))]

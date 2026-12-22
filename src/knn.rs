@@ -29,6 +29,7 @@ use crate::embed::{EMBED_DIM, Embedding, ort_env};
 use crate::features::ImageFeatures;
 use crate::paths::path_key;
 use crate::phash::{self, Hash8};
+use crate::simd;
 
 /// Default number of nearest neighbors retrieved per image in the embedding search.
 pub const DEFAULT_TOP_K: usize = 32;
@@ -231,7 +232,7 @@ impl<R> From<ort::Error<R>> for KnnError {
 /// Exact `f32` dot product of two 512-d unit vectors (cosine similarity).
 #[must_use]
 pub fn dot_f32(a: &Embedding, b: &Embedding) -> f32 {
-    // 4-way unrolled accumulation lets LLVM emit AVX2 FMA on Zen 3 without unsafe intrinsics.
+    // Four running sums let LLVM use one SSE register; rounding is fixed by this order.
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
@@ -284,13 +285,13 @@ pub fn find_candidates(
     // 1. Collect embedded items and build index mapping between canonical `ordered` and `vectors`.
     let mut emb_to_item: Vec<usize> = Vec::new();
     let mut item_to_emb: Vec<Option<usize>> = vec![None; ordered.len()];
-    let mut vectors: Vec<Embedding> = Vec::new();
+    let mut vectors: Vec<&Embedding> = Vec::new();
     for (idx, item) in ordered.iter().enumerate() {
         if let Some(emb) = item.embedding {
             let eidx = vectors.len();
             item_to_emb[idx] = Some(eidx);
             emb_to_item.push(idx);
-            vectors.push(*emb);
+            vectors.push(emb);
         }
     }
     outcome.stats.embedded_items = vectors.len() as u64;
@@ -321,7 +322,7 @@ pub fn find_candidates(
                 if ej == ei || ej >= vectors.len() {
                     continue;
                 }
-                let cos = dot_f32(&vectors[ei], &vectors[ej]);
+                let cos = dot_f32(vectors[ei], vectors[ej]);
                 if cos.is_finite() {
                     exact.push((cos, ej));
                 }
@@ -419,7 +420,7 @@ pub fn find_candidates(
                 let cos = sscd_pairs
                     .get(&(ia, ib))
                     .copied()
-                    .unwrap_or_else(|| dot_f32(&vectors[ea], &vectors[eb]));
+                    .unwrap_or_else(|| dot_f32(vectors[ea], vectors[eb]));
                 let csls = 2.0 * cos - csls_means[ea] - csls_means[eb];
                 (Some(cos), Some(csls))
             }
@@ -466,7 +467,7 @@ pub struct TopKResult {
 /// # Errors
 /// Returns [`KnnError`] if an explicit GPU backend fails.
 pub fn search_topk_vectors(
-    vectors: &[Embedding],
+    vectors: &[&Embedding],
     k: usize,
     opts: &KnnOptions,
     cancel: &AtomicBool,
@@ -533,7 +534,7 @@ pub fn search_topk_vectors(
 
 /// Exact f32 brute-force top-k search on the CPU (Rayon parallel).
 #[must_use]
-pub fn topk_cpu(vectors: &[Embedding], k: usize, cancel: &AtomicBool) -> Vec<Vec<usize>> {
+pub fn topk_cpu(vectors: &[&Embedding], k: usize, cancel: &AtomicBool) -> Vec<Vec<usize>> {
     let n = vectors.len();
     let k = k.min(n);
     if n == 0 || k == 0 {
@@ -545,7 +546,7 @@ pub fn topk_cpu(vectors: &[Embedding], k: usize, cancel: &AtomicBool) -> Vec<Vec
             if cancel.load(Ordering::Relaxed) {
                 return Vec::new();
             }
-            let qi = &vectors[i];
+            let qi = vectors[i];
             let mut best: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
             for (j, vj) in vectors.iter().enumerate() {
                 let s = dot_f32(qi, vj);
@@ -565,7 +566,7 @@ pub fn topk_cpu(vectors: &[Embedding], k: usize, cancel: &AtomicBool) -> Vec<Vec
 
 /// Exact f16 chunked top-k search on GPU via ONNX Runtime (CUDA or DirectML).
 fn topk_gpu(
-    vectors: &[Embedding],
+    vectors: &[&Embedding],
     k: usize,
     backend: KnnBackend,
     opts: &KnnOptions,
@@ -612,7 +613,7 @@ fn topk_gpu(
             let b = (q_start + batch_size).min(n) - q_start;
             let mut q_buf: Vec<f32> = Vec::with_capacity(b * EMBED_DIM);
             for v in &vectors[q_start..q_start + b] {
-                q_buf.extend_from_slice(v);
+                q_buf.extend_from_slice(&v[..]);
             }
             let q_tensor = Tensor::from_array(([b, EMBED_DIM], q_buf.into_boxed_slice()))?;
             let outputs = session.run(ort::inputs![q_tensor])?;
@@ -650,7 +651,7 @@ fn topk_gpu(
                     let global_idx = chunk_start + local_us;
                     // Re-score immediately in exact f32 so multi-chunk merges never break f16 ties
                     // in favor of earlier chunks.
-                    let score = dot_f32(&vectors[q_idx], &vectors[global_idx]);
+                    let score = dot_f32(vectors[q_idx], vectors[global_idx]);
                     if score.is_finite() {
                         row.push((score, global_idx));
                     }
@@ -693,55 +694,6 @@ fn build_knn_session(
     Ok(builder.commit_from_memory(proto)?)
 }
 
-/// 25 disjoint bit-slices covering all 256 bits of a [`Hash256`] (`[u64; 4]`):
-/// `(word_idx, bit_shift, width_bits)`.
-///
-/// By the pigeonhole principle, any two 256-bit hashes with Hamming distance `<= max_dist` must
-/// share at least one of these 25 slices within Hamming distance `floor(max_dist / 25)`:
-/// - `max_dist <= 24`: exact slice match (`sub_r = 0`, 25 bucket probes per query);
-/// - `25 <= max_dist <= 49` (includes default `48`): `<= 1` bit flip (`sub_r = 1`).
-const MIH_SLICES: [(usize, u32, u32); 25] = [
-    // Word 0 (64 bits = 4x11 + 2x10)
-    (0, 0, 11),
-    (0, 11, 11),
-    (0, 22, 11),
-    (0, 33, 11),
-    (0, 44, 10),
-    (0, 54, 10),
-    // Word 1 (64 bits = 4x11 + 2x10)
-    (1, 0, 11),
-    (1, 11, 11),
-    (1, 22, 11),
-    (1, 33, 11),
-    (1, 44, 10),
-    (1, 54, 10),
-    // Word 2 (64 bits = 4x11 + 2x10)
-    (2, 0, 11),
-    (2, 11, 11),
-    (2, 22, 11),
-    (2, 33, 11),
-    (2, 44, 10),
-    (2, 54, 10),
-    // Word 3 (64 bits = 1x10 + 6x9)
-    (3, 0, 10),
-    (3, 10, 9),
-    (3, 19, 9),
-    (3, 28, 9),
-    (3, 37, 9),
-    (3, 46, 9),
-    (3, 55, 9),
-];
-
-/// Minimum unique hash count above which exact Multi-Index Hashing beats linear `XOR+popcnt` scan.
-const MIH_MIN_ITEMS: usize = 2_048;
-
-#[inline]
-fn mih_key(h: &phash::Hash256, slice_idx: usize) -> usize {
-    let (word, shift, width) = MIH_SLICES[slice_idx];
-    let mask = (1u64 << width) - 1;
-    ((h[word] >> shift) & mask) as usize
-}
-
 #[inline]
 fn insert_row_best(row_best: &mut Vec<(u32, usize, u8)>, cap: usize, d: u32, j: usize, o: u8) {
     if row_best.len() < cap {
@@ -757,176 +709,14 @@ fn insert_row_best(row_best: &mut Vec<(u32, usize, u8)>, cap: usize, d: u32, j: 
     }
 }
 
-/// Parallel exact Multi-Index Hashing over 25 disjoint substrings of `Hash256` (exact for
-/// `max_dist <= 49`, matching [`phash_candidates_linear`] bit-for-bit).
-fn phash_candidates_mih(
-    hashes: &[Hash8],
-    max_dist: u32,
-    per_item_cap: usize,
-    cancel: &AtomicBool,
-) -> Vec<(usize, usize, u32, u8)> {
-    let n = hashes.len();
-    let sub_r = max_dist / (MIH_SLICES.len() as u32);
-    debug_assert!(sub_r <= 1);
-
-    // Build 25 compact CSR bucket tables in parallel across all 8 orientations per row.
-    // `offsets[k]..offsets[k+1]` holds row indices `j` whose `hashes[j][o]` hashes to bucket `k`.
-    let tables: Vec<(Vec<u32>, Vec<u32>)> = (0..MIH_SLICES.len())
-        .into_par_iter()
-        .map(|s| {
-            let width = MIH_SLICES[s].2;
-            let buckets = 1usize << width;
-            let mut counts = vec![0u32; buckets + 1];
-            for h8 in hashes {
-                for h in h8 {
-                    counts[mih_key(h, s) + 1] += 1;
-                }
-            }
-            for b in 1..=buckets {
-                counts[b] += counts[b - 1];
-            }
-            let total = counts[buckets] as usize;
-            let mut write_pos = counts[..buckets].to_vec();
-            let mut entries = vec![0u32; total];
-            for (j, h8) in hashes.iter().enumerate() {
-                let ju = j as u32;
-                for h in h8 {
-                    let k = mih_key(h, s);
-                    let p = write_pos[k] as usize;
-                    entries[p] = ju;
-                    write_pos[k] += 1;
-                }
-            }
-            (counts, entries)
-        })
-        .collect();
-
-    const ROW_BLOCK: usize = 64;
-    let blocks: Vec<usize> = (0..n).step_by(ROW_BLOCK).collect();
-    let mut pairs: Vec<(usize, usize, u32, u8)> = blocks
-        .into_par_iter()
-        .flat_map_iter(|start| {
-            let mut local = Vec::new();
-            if cancel.load(Ordering::Relaxed) {
-                return local;
-            }
-            let end = (start + ROW_BLOCK).min(n);
-            let mut row_best: Vec<(u32, usize, u8)> = Vec::with_capacity(per_item_cap.min(256) + 1);
-            let mut seen = vec![0u32; n];
-            let mut epoch = 0u32;
-            for i in start..end {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                epoch = epoch.wrapping_add(1);
-                if epoch == 0 {
-                    seen.fill(0);
-                    epoch = 1;
-                }
-                seen[i] = epoch;
-                row_best.clear();
-                let hi = &hashes[i];
-                let q = &hi[0];
-
-                for (s, (offsets, entries)) in tables.iter().enumerate() {
-                    let base_key = mih_key(q, s);
-                    let width = MIH_SLICES[s].2;
-                    // Probe exact bucket (`flip == width`) and optionally 1-bit neighbors.
-                    let flip_end = if sub_r == 0 { 0 } else { width };
-                    for step in 0..=flip_end {
-                        let key = if step == 0 {
-                            base_key
-                        } else {
-                            base_key ^ (1usize << (step - 1))
-                        };
-                        let lo = offsets[key] as usize;
-                        let hi_idx = offsets[key + 1] as usize;
-                        for &ju in &entries[lo..hi_idx] {
-                            let j = ju as usize;
-                            if seen[j] == epoch {
-                                continue;
-                            }
-                            seen[j] = epoch;
-                            let (d, o) = phash::best_hamming8_with_orient(hi, &hashes[j]);
-                            if d <= max_dist {
-                                insert_row_best(&mut row_best, per_item_cap, d, j, o);
-                            }
-                        }
-                    }
-                }
-                for &(d, j, o) in &row_best {
-                    if i < j {
-                        local.push((i, j, d, o));
-                    } else {
-                        let (cd, co) = phash::best_hamming8_with_orient(&hashes[j], hi);
-                        local.push((j, i, cd, co));
-                    }
-                }
-            }
-            local
-        })
-        .collect();
-    pairs.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
-    pairs.dedup_by_key(|p| (p.0, p.1));
-    pairs
-}
-
-fn phash_candidates_linear(
-    hashes: &[Hash8],
-    max_dist: u32,
-    per_item_cap: usize,
-    cancel: &AtomicBool,
-) -> Vec<(usize, usize, u32, u8)> {
-    let n = hashes.len();
-    const ROW_BLOCK: usize = 64;
-    let blocks: Vec<usize> = (0..n).step_by(ROW_BLOCK).collect();
-    let mut pairs: Vec<(usize, usize, u32, u8)> = blocks
-        .into_par_iter()
-        .flat_map_iter(|start| {
-            let mut local = Vec::new();
-            if cancel.load(Ordering::Relaxed) {
-                return local;
-            }
-            let end = (start + ROW_BLOCK).min(n);
-            let mut row_best: Vec<(u32, usize, u8)> = Vec::with_capacity(per_item_cap.min(256) + 1);
-            for i in start..end {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                row_best.clear();
-                let hi = &hashes[i];
-                for (j, hj) in hashes.iter().enumerate() {
-                    if j == i {
-                        continue;
-                    }
-                    let (d, o) = phash::best_hamming8_with_orient(hi, hj);
-                    if d <= max_dist {
-                        insert_row_best(&mut row_best, per_item_cap, d, j, o);
-                    }
-                }
-                for &(d, j, o) in &row_best {
-                    if i < j {
-                        local.push((i, j, d, o));
-                    } else {
-                        let (cd, co) = phash::best_hamming8_with_orient(&hashes[j], hi);
-                        local.push((j, i, cd, co));
-                    }
-                }
-            }
-            local
-        })
-        .collect();
-    pairs.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
-    pairs.dedup_by_key(|p| (p.0, p.1));
-    pairs
-}
-
 /// Parallel symmetric search for pairs with `best_hamming8(phash8[i], phash8[j]) <= max_dist`,
 /// retaining up to `per_item_cap` closest matches per query `i` to bound memory on dense clusters
 /// without starving later rows behind dense hubs, then deduplicating to canonical `ia < ib`.
 ///
-/// Uses exact Multi-Index Hashing (`MIH`, 25 disjoint slices) for large collections with
-/// `max_dist <= 49` and falls back to linear scan for small inputs or looser radii.
+/// A plain scan on purpose: at the default radius an index has to visit most items anyway (exact
+/// multi-index hashing with 25 slices still checked 88% of them, in random order, and was
+/// slower than even the plain loop: docs/review-2026-12.md). What pays is `POPCNT`, tiles that stay in the L2 cache,
+/// and dropping a pair on its first 128 bits.
 ///
 /// Expects `items` already sorted in canonical `(path_key, hash)` order.
 fn phash_candidates(
@@ -940,11 +730,86 @@ fn phash_candidates(
         return Vec::new();
     }
     let hashes: Vec<Hash8> = items.iter().map(|it| it.features.phash8).collect();
-    if n >= MIH_MIN_ITEMS && max_dist <= 49 {
-        phash_candidates_mih(&hashes, max_dist, per_item_cap, cancel)
-    } else {
-        phash_candidates_linear(&hashes, max_dist, per_item_cap, cancel)
+    // First 128 bits of each orientation, one array per word: all that most pairs need.
+    let heads: Vec<PhashHead> = hashes
+        .iter()
+        .map(|h8| [0, 1].map(|w| h8.map(|h| h[w])))
+        .collect();
+    let blocks: Vec<usize> = (0..n).step_by(PHASH_ROWS).collect();
+    let mut pairs: Vec<(usize, usize, u32, u8)> = blocks
+        .into_par_iter()
+        .flat_map_iter(|start| {
+            simd::dispatch(|| phash_block(&hashes, &heads, start, max_dist, per_item_cap, cancel))
+        })
+        .collect();
+    pairs.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
+    pairs.dedup_by_key(|p| (p.0, p.1));
+    pairs
+}
+
+/// Query rows scanned together, and the candidates each pass over them covers (128 KiB).
+const PHASH_ROWS: usize = 64;
+const PHASH_TILE: usize = 1024;
+
+type PhashHead = [[u64; 8]; 2];
+
+/// Pairs of the rows `start..start + PHASH_ROWS` with every other item.
+#[inline(always)]
+fn phash_block(
+    hashes: &[Hash8],
+    heads: &[PhashHead],
+    start: usize,
+    max_dist: u32,
+    per_item_cap: usize,
+    cancel: &AtomicBool,
+) -> Vec<(usize, usize, u32, u8)> {
+    let rows = &hashes[start..(start + PHASH_ROWS).min(hashes.len())];
+    let mut best: Vec<Vec<(u32, usize, u8)>> = vec![Vec::new(); rows.len()];
+    for (t, tile) in heads.chunks(PHASH_TILE).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        for (r, (hi, row_best)) in rows.iter().zip(&mut best).enumerate() {
+            // A full row only takes pairs at least as close as its worst one.
+            let mut limit = max_dist;
+            if row_best.len() == per_item_cap {
+                limit = limit.min(row_best[per_item_cap - 1].0);
+            }
+            let q = &hi[0];
+            for (c, head) in tile.iter().enumerate() {
+                let mut half = u64::MAX;
+                for (&h0, &h1) in head[0].iter().zip(&head[1]) {
+                    let d =
+                        u64::from((q[0] ^ h0).count_ones()) + u64::from((q[1] ^ h1).count_ones());
+                    half = half.min(d);
+                }
+                if half > u64::from(limit) {
+                    continue;
+                }
+                let j = t * PHASH_TILE + c;
+                let (d, o) = phash::best_hamming8_with_orient(hi, &hashes[j]);
+                if d <= limit && j != start + r {
+                    insert_row_best(row_best, per_item_cap, d, j, o);
+                    if row_best.len() == per_item_cap {
+                        limit = limit.min(row_best[per_item_cap - 1].0);
+                    }
+                }
+            }
+        }
     }
+    let mut out = Vec::new();
+    for (r, row_best) in best.iter().enumerate() {
+        let i = start + r;
+        for &(d, j, o) in row_best {
+            if i < j {
+                out.push((i, j, d, o));
+            } else {
+                let (cd, co) = phash::best_hamming8_with_orient(&hashes[j], &hashes[i]);
+                out.push((j, i, cd, co));
+            }
+        }
+    }
+    out
 }
 
 // ---- Pure-Rust ONNX protobuf builder (opset 17, IR 9) --------------------------------------
@@ -957,7 +822,7 @@ const ATTR_INT: i32 = 2;
 /// Builds an in-memory ONNX `ModelProto` (IR 9, opset 17) performing:
 /// `query [batch, 512] f32 -> Cast f16 -> MatMul(q16, base_t) -> Cast f32 -> TopK(k, axis=1)`.
 #[must_use]
-pub fn build_topk_onnx(base_rows: &[Embedding], k: usize) -> Vec<u8> {
+pub fn build_topk_onnx(base_rows: &[&Embedding], k: usize) -> Vec<u8> {
     let n = base_rows.len().max(1);
     let k = k.clamp(1, n);
     let k_bytes = (k as i64).to_le_bytes();
@@ -1043,7 +908,7 @@ pub fn build_topk_onnx(base_rows: &[Embedding], k: usize) -> Vec<u8> {
 /// 3. Add per-block column offsets -> `Reshape -> [batch, blocks * k_block]`
 /// 4. Final `TopK(k, axis=1)` + `GatherElements` to map positions back to global indices.
 #[must_use]
-pub fn build_blocked_topk_onnx(base_rows: &[Embedding], k: usize, block_size: usize) -> Vec<u8> {
+pub fn build_blocked_topk_onnx(base_rows: &[&Embedding], k: usize, block_size: usize) -> Vec<u8> {
     let n = base_rows.len().max(1);
     let k = k.clamp(1, n);
     let block_size = block_size.max(k).max(1);
@@ -1236,7 +1101,7 @@ fn pb_f16_transposed_tensor_field(
     dst: &mut Vec<u8>,
     field: u32,
     name: &str,
-    base_rows: &[Embedding],
+    base_rows: &[&Embedding],
     cols: usize,
 ) {
     let raw_len = EMBED_DIM * cols * 2;
@@ -1415,6 +1280,7 @@ mod tests {
         vecs[27] = near_vec(&vecs[10], 888, 0.08);
 
         let cancel = AtomicBool::new(false);
+        let vecs: Vec<&Embedding> = vecs.iter().collect();
         let cpu = topk_cpu(&vecs, k, &cancel);
 
         // Run both synthesized ONNX graphs through ONNX Runtime CPU EP.
@@ -1441,10 +1307,10 @@ mod tests {
                     assert_eq!(got[1], 27, "{label}: expected near-copy 27 for query 10");
                 }
                 // Check exact score parity at rank k-1 (allowing tiny f16 tie tolerance).
-                let kth_cpu = dot_f32(&vecs[i], &vecs[cpu[i][k - 1]]);
+                let kth_cpu = dot_f32(vecs[i], vecs[cpu[i][k - 1]]);
                 for &g in &got {
                     assert!(
-                        dot_f32(&vecs[i], &vecs[g]) >= kth_cpu - 5e-3,
+                        dot_f32(vecs[i], vecs[g]) >= kth_cpu - 5e-3,
                         "{label}: query {i} returned weak neighbor {g}"
                     );
                 }
@@ -1615,7 +1481,7 @@ mod tests {
         };
         let res = find_candidates(&items, &opts, &AtomicBool::new(false)).unwrap();
         // Symmetric per-item cap bounds pairs on dense clusters (`<= n * phash_top_k`).
-        assert!(res.stats.phash_pairs > 0 && res.stats.phash_pairs <= 16 * 3);
+        assert_eq!(res.stats.phash_pairs, 42);
         assert!(
             res.candidates
                 .iter()
@@ -1675,23 +1541,14 @@ mod tests {
         let mut nan_vec = [0.0f32; EMBED_DIM];
         nan_vec[0] = f32::NAN;
         let ok_vec = make_vec(7);
-        let neighbors = topk_cpu(&[ok_vec, nan_vec], 2, &AtomicBool::new(false));
+        let neighbors = topk_cpu(&[&ok_vec, &nan_vec], 2, &AtomicBool::new(false));
         assert_eq!(neighbors[0], vec![0]);
         assert!(neighbors[1].is_empty());
     }
 
     #[test]
-    fn mih_matches_linear_scan_bit_for_bit_across_radii_and_orientations() {
-        // Verify our 25 MIH bit-slices partition all 256 bits cleanly with zero overlap/gaps.
-        let mut covered = [0u64; 4];
-        for &(word, shift, width) in &MIH_SLICES {
-            let mask = ((1u64 << width) - 1) << shift;
-            assert_eq!(covered[word] & mask, 0, "overlapping MIH slice");
-            covered[word] |= mask;
-        }
-        assert_eq!(covered, [u64::MAX; 4], "MIH slices must cover all 256 bits");
-
-        // Build 96 deterministic 8-orientation hashes containing exact copies, rotated twins,
+    fn tiled_phash_scan_matches_the_plain_definition() {
+        // Build deterministic 8-orientation hashes (more than one tile) containing exact copies, rotated twins,
         // boundary pairs at distance 24, 25, 48, 49, and random distractors.
         let mut state = 0x5eed_cafe_1234_5678u64;
         let mut next_u64 = || {
@@ -1700,8 +1557,8 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let mut hashes: Vec<Hash8> = Vec::with_capacity(96);
-        for _ in 0..48 {
+        let mut hashes: Vec<Hash8> = Vec::new();
+        for _ in 0..PHASH_TILE {
             let mut h8 = [[0u64; 4]; 8];
             for o in &mut h8 {
                 *o = [next_u64(), next_u64(), next_u64(), next_u64()];
@@ -1731,14 +1588,62 @@ mod tests {
             }
         }
 
-        let cancel = AtomicBool::new(false);
-        for max_dist in [0u32, 12, 24, 25, 48, 49] {
-            let lin = phash_candidates_linear(&hashes, max_dist, 8, &cancel);
-            let mih = phash_candidates_mih(&hashes, max_dist, 8, &cancel);
-            assert_eq!(
-                mih, lin,
-                "MIH diverged from exact linear scan at max_dist={max_dist}"
-            );
+        let feats: Vec<ImageFeatures> = hashes
+            .iter()
+            .map(|&phash8| ImageFeatures {
+                width: 64,
+                height: 64,
+                attrs: GreenAttrs::default(),
+                pixel_hash: None,
+                phash8,
+                dhash8: [[0; 4]; 8],
+            })
+            .collect();
+        let items: Vec<SearchItem<'_>> = feats
+            .iter()
+            .map(|features| SearchItem {
+                hash: [0; 32],
+                representative: Path::new("x"),
+                features,
+                embedding: None,
+            })
+            .collect();
+        let refs: Vec<&SearchItem<'_>> = items.iter().collect();
+
+        for (max_dist, cap) in [
+            (0u32, 8),
+            (12, 8),
+            (25, 8),
+            (48, 8),
+            (49, 8),
+            (100, 3),
+            (256, 5),
+        ] {
+            // The definition: every row keeps its `cap` closest partners by (distance, index).
+            let mut want = std::collections::BTreeMap::new();
+            for (i, hi) in hashes.iter().enumerate() {
+                let mut row: Vec<(u32, usize)> = hashes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(j, hj)| (phash::best_hamming8(hi, hj), j))
+                    .filter(|&(d, _)| d <= max_dist)
+                    .collect();
+                row.sort_unstable();
+                for &(_, j) in row.iter().take(cap) {
+                    let (a, b) = (i.min(j), i.max(j));
+                    want.insert(
+                        (a, b),
+                        phash::best_hamming8_with_orient(&hashes[a], &hashes[b]),
+                    );
+                }
+            }
+            let got = phash_candidates(&refs, max_dist, cap, &AtomicBool::new(false));
+            let want: Vec<_> = want
+                .into_iter()
+                .map(|((a, b), (d, o))| (a, b, d, o))
+                .collect();
+            assert_eq!(got, want, "max_dist={max_dist} cap={cap}");
         }
     }
 }

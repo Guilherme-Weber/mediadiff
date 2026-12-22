@@ -23,6 +23,7 @@ pub type Hash8 = [Hash256; 8];
 
 /// Hamming distance between two 256-bit hashes (`0..=256`).
 #[must_use]
+#[inline(always)]
 pub const fn hamming(a: &Hash256, b: &Hash256) -> u32 {
     (a[0] ^ b[0]).count_ones()
         + (a[1] ^ b[1]).count_ones()
@@ -32,12 +33,14 @@ pub const fn hamming(a: &Hash256, b: &Hash256) -> u32 {
 
 /// Minimum Hamming distance between `a[0]` and `b[o]` across all 8 orientations.
 #[must_use]
+#[inline(always)]
 pub fn best_hamming8(a: &Hash8, b: &Hash8) -> u32 {
     best_hamming8_with_orient(a, b).0
 }
 
 /// Minimum Hamming distance and matching orientation index (`0..8`) between `a[0]` and `b[o]`.
 #[must_use]
+#[inline(always)]
 pub fn best_hamming8_with_orient(a: &Hash8, b: &Hash8) -> (u32, u8) {
     let mut best = u32::MAX;
     let mut best_o = 0u8;

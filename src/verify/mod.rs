@@ -21,6 +21,7 @@ mod crop;
 mod driver;
 pub mod geom;
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -29,6 +30,7 @@ use crate::decode::RgbaImage;
 use crate::features::{GreenBlock, ImageFeatures};
 use crate::format::Kind;
 use crate::phash;
+use crate::simd;
 
 pub use crop::register_crop;
 pub use driver::{VerifyContext, verify_candidates};
@@ -381,11 +383,16 @@ pub fn choose_orientation(a: &ImageFeatures, b: &ImageFeatures) -> (u8, u32, u32
 /// `scripts/corpus-eval.py::orientations` (`0..4` = 0/90/180/270° CCW; `4..8` = fliplr then CCW).
 #[must_use]
 pub fn orient_rgba(img: &RgbaImage, orient: u8) -> RgbaImage {
+    oriented(img, orient).into_owned()
+}
+
+/// [`orient_rgba`] that borrows the image when there is nothing to turn.
+fn oriented(img: &RgbaImage, orient: u8) -> Cow<'_, RgbaImage> {
     let o = orient & 7;
     let (w, h) = (img.width as usize, img.height as usize);
     let expected = w.saturating_mul(h).saturating_mul(4);
     if o == 0 || w == 0 || h == 0 || img.rgba.len() < expected {
-        return img.clone();
+        return Cow::Borrowed(img);
     }
     let (ow, oh) = if o % 2 == 1 { (h, w) } else { (w, h) };
     let mut out = vec![0u8; ow * oh * 4];
@@ -405,11 +412,11 @@ pub fn orient_rgba(img: &RgbaImage, orient: u8) -> RgbaImage {
             out[d..d + 4].copy_from_slice(&img.rgba[s..s + 4]);
         }
     }
-    RgbaImage {
+    Cow::Owned(RgbaImage {
         width: ow as u32,
         height: oh as u32,
         rgba: out,
-    }
+    })
 }
 
 /// Human-readable short description of dihedral orientation `1..8`.
@@ -480,13 +487,19 @@ fn box_weights(src_len: usize, dst_len: usize) -> Vec<BoxTap> {
 /// premultiplication when `alpha` is true so transparent RGB values never bleed).
 #[must_use]
 pub fn box_resize_rgba(img: &RgbaImage, dst_w: u32, dst_h: u32, alpha: bool) -> RgbaImage {
+    simd::dispatch(|| resized(img, dst_w, dst_h, alpha)).into_owned()
+}
+
+/// [`box_resize_rgba`] that borrows the image when it already has the wanted size.
+#[inline(always)]
+fn resized(img: &RgbaImage, dst_w: u32, dst_h: u32, alpha: bool) -> Cow<'_, RgbaImage> {
     let sw = img.width as usize;
     let sh = img.height as usize;
     let dw = dst_w.max(1) as usize;
     let dh = dst_h.max(1) as usize;
     let expected = sw.saturating_mul(sh).saturating_mul(4);
     if sw == 0 || sh == 0 || (sw == dw && sh == dh) || img.rgba.len() < expected {
-        return img.clone();
+        return Cow::Borrowed(img);
     }
     let horiz = box_weights(sw, dw);
     let vert = box_weights(sh, dh);
@@ -528,17 +541,20 @@ pub fn box_resize_rgba(img: &RgbaImage, dst_w: u32, dst_h: u32, alpha: bool) -> 
     }
 
     let mut out = vec![0u8; dw * dh * 4];
+    let mut acc_row = vec![[0.0f32; 4]; dw];
     for (dy, tap) in vert.iter().enumerate() {
         let out_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
-        for dx in 0..dw {
-            let mut acc = [0.0f32; 4];
-            for (k, &wt) in tap.weights.iter().enumerate() {
-                let p = tmp[(tap.start + k) * dw + dx];
-                acc[0] += p[0] * wt;
-                acc[1] += p[1] * wt;
-                acc[2] += p[2] * wt;
-                acc[3] += p[3] * wt;
+        // Row by row, not column by column: same additions per pixel, sequential memory.
+        acc_row.fill([0.0; 4]);
+        for (k, &wt) in tap.weights.iter().enumerate() {
+            let src = &tmp[(tap.start + k) * dw..(tap.start + k + 1) * dw];
+            for (acc, p) in acc_row.iter_mut().zip(src) {
+                for (s, &v) in acc.iter_mut().zip(p) {
+                    *s += v * wt;
+                }
             }
+        }
+        for (dx, acc) in acc_row.iter().enumerate() {
             let off = dx * 4;
             if alpha {
                 let a = acc[3].clamp(0.0, 255.0);
@@ -559,11 +575,11 @@ pub fn box_resize_rgba(img: &RgbaImage, dst_w: u32, dst_h: u32, alpha: bool) -> 
             }
         }
     }
-    RgbaImage {
+    Cow::Owned(RgbaImage {
         width: dw as u32,
         height: dh as u32,
         rgba: out,
-    }
+    })
 }
 
 fn srgb_lut() -> &'static [f32; 256] {
@@ -583,7 +599,7 @@ fn srgb_lut() -> &'static [f32; 256] {
     })
 }
 
-#[inline]
+#[inline(always)]
 fn srgb_to_linear_f32(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -592,11 +608,26 @@ fn srgb_to_linear_f32(c: f32) -> f32 {
     }
 }
 
-#[inline]
+/// Cube root of a finite `x >= 0`, correctly rounded for every normal `f32` up to 1.5 (checked one
+/// by one). The C runtime's `cbrtf` is off by an ulp in 30% of them, may differ between Windows
+/// versions, and is a call per value; this one runs on whole vectors.
+#[inline(always)]
+fn cbrt(x: f32) -> f32 {
+    // Exponent / 3 gives about 5 bits; each Halley step triples them.
+    let mut t = f64::from(f32::from_bits(x.to_bits() / 3 + 709_958_130));
+    let x64 = f64::from(x);
+    for _ in 0..2 {
+        let r = t * t * t;
+        t = t * (x64 + x64 + r) / (x64 + r + r);
+    }
+    if x == 0.0 { 0.0 } else { t as f32 }
+}
+
+#[inline(always)]
 fn linear_rgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
-    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
-    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
-    let s = (0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b).cbrt();
+    let l = cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b);
+    let m = cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b);
+    let s = cbrt(0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b);
     [
         0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
         1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
@@ -604,62 +635,103 @@ fn linear_rgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
     ]
 }
 
+/// Pixels converted to Oklab per step.
+const LAB_CHUNK: usize = 64;
+
+/// One Oklab layer in planes (`L`, `a`, `b`), so the per-pixel loops run on whole vectors.
+pub(crate) struct LabLayer([Vec<f32>; 3]);
+
+impl LabLayer {
+    /// Converts `n` pixels; `linear(i)` gives the linear RGB of pixel `i`.
+    #[inline(always)]
+    fn from_linear(n: usize, linear: impl Fn(usize) -> [f32; 3]) -> Self {
+        let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; n]);
+        let [pl, pa, pb] = &mut planes;
+        let out = pl
+            .chunks_mut(LAB_CHUNK)
+            .zip(pa.chunks_mut(LAB_CHUNK))
+            .zip(pb.chunks_mut(LAB_CHUNK));
+        for (c, ((ol, oa), ob)) in out.enumerate() {
+            let mut rgb = [[0.0f32; LAB_CHUNK]; 3];
+            for x in 0..ol.len() {
+                let px = linear(c * LAB_CHUNK + x);
+                for (plane, v) in rgb.iter_mut().zip(px) {
+                    plane[x] = v;
+                }
+            }
+            let mut lab = [[0.0f32; LAB_CHUNK]; 3];
+            for x in 0..LAB_CHUNK {
+                let v = linear_rgb_to_oklab(rgb[0][x], rgb[1][x], rgb[2][x]);
+                lab[0][x] = v[0];
+                lab[1][x] = v[1];
+                lab[2][x] = v[2];
+            }
+            ol.copy_from_slice(&lab[0][..ol.len()]);
+            oa.copy_from_slice(&lab[1][..oa.len()]);
+            ob.copy_from_slice(&lab[2][..ob.len()]);
+        }
+        Self(planes)
+    }
+
+    /// `n` pixels of every plane from `at` on.
+    #[inline(always)]
+    fn row(&self, at: usize, n: usize) -> [&[f32]; 3] {
+        std::array::from_fn(|c| &self.0[c][at..at + n])
+    }
+}
+
 /// Converts an RGBA8 image into Oklab layer(s): 1 layer when `alpha` is false, or 2 layers
 /// (composited over black and over white) when `alpha` is true.
-fn lab_layers(img: &RgbaImage, alpha: bool) -> Vec<Vec<[f32; 3]>> {
-    let n = (img.width as usize).saturating_mul(img.height as usize);
+#[inline(always)]
+fn lab_layers(img: &RgbaImage, alpha: bool) -> Vec<LabLayer> {
     let lut = srgb_lut();
+    let px = img.rgba.as_chunks::<4>().0;
+    let n = px
+        .len()
+        .min((img.width as usize).saturating_mul(img.height as usize));
+    let opaque = |p: &[u8; 4]| [p[0], p[1], p[2]].map(|c| lut[c as usize]);
     if !alpha {
-        let mut layer = vec![[0.0f32; 3]; n];
-        for (dst, px) in layer.iter_mut().zip(img.rgba.as_chunks::<4>().0) {
-            *dst = linear_rgb_to_oklab(
-                lut[px[0] as usize],
-                lut[px[1] as usize],
-                lut[px[2] as usize],
-            );
-        }
-        return vec![layer];
+        return vec![LabLayer::from_linear(n, |i| opaque(&px[i]))];
     }
-    let mut on_black = vec![[0.0f32; 3]; n];
-    let mut on_white = vec![[1.0f32, 0.0, 0.0]; n];
-    for ((dst_b, dst_w), px) in on_black
-        .iter_mut()
-        .zip(&mut on_white)
-        .zip(img.rgba.as_chunks::<4>().0)
-    {
-        if px[3] == 255 {
-            let lab = linear_rgb_to_oklab(
-                lut[px[0] as usize],
-                lut[px[1] as usize],
-                lut[px[2] as usize],
-            );
-            *dst_b = lab;
-            *dst_w = lab;
-        } else if px[3] == 0 {
-            *dst_b = [0.0, 0.0, 0.0];
-            *dst_w = [1.0, 0.0, 0.0];
-        } else {
-            let a = f32::from(px[3]) / 255.0;
-            let inv_255 = 1.0 / 255.0;
-            let r = f32::from(px[0]) * inv_255;
-            let g = f32::from(px[1]) * inv_255;
-            let b = f32::from(px[2]) * inv_255;
-            let rb = srgb_to_linear_f32(r * a);
-            let gb = srgb_to_linear_f32(g * a);
-            let bb = srgb_to_linear_f32(b * a);
-            *dst_b = linear_rgb_to_oklab(rb, gb, bb);
-
-            let bg = 1.0 - a;
-            let rw = srgb_to_linear_f32(r * a + bg);
-            let gw = srgb_to_linear_f32(g * a + bg);
-            let bw = srgb_to_linear_f32(b * a + bg);
-            *dst_w = linear_rgb_to_oklab(rw, gw, bw);
-        }
+    let over = |bg: f32| {
+        LabLayer::from_linear(n, |i| {
+            let p = &px[i];
+            match p[3] {
+                255 => opaque(p),
+                0 => [bg; 3],
+                a => {
+                    let a = f32::from(a) / 255.0;
+                    let rest = bg * (1.0 - a);
+                    [p[0], p[1], p[2]]
+                        .map(|c| srgb_to_linear_f32(f32::from(c) * (1.0 / 255.0) * a + rest))
+                }
+            }
+        })
+    };
+    let (on_black, mut on_white) = (over(0.0), over(1.0));
+    // Exact white where nothing covers the background (rounding would give 0.99999994).
+    let [l, a, b] = &mut on_white.0;
+    for (i, _) in px.iter().take(n).enumerate().filter(|(_, p)| p[3] == 0) {
+        (l[i], a[i], b[i]) = (1.0, 0.0, 0.0);
     }
     vec![on_black, on_white]
 }
 
-// ---- Integral-image worst-cell statistics & same-frame Oklab comparison --------------------
+/// Oklab distance of each pixel of two rows (`out[x] = |b[x] - a[x]|`).
+#[inline(always)]
+fn row_distance(a: [&[f32]; 3], b: [&[f32]; 3], out: &mut [f32]) {
+    let n = out.len();
+    let [a0, a1, a2] = a.map(|p| &p[..n]);
+    let [b0, b1, b2] = b.map(|p| &p[..n]);
+    for x in 0..n {
+        let d0 = b0[x] - a0[x];
+        let d1 = b1[x] - a1[x];
+        let d2 = b2[x] - a2[x];
+        out[x] = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+    }
+}
+
+// ---- Worst-cell statistics & same-frame Oklab comparison --------------------
 
 /// Cell start coordinates covering `0..n` with the final cell flush against the edge so border
 /// edits are never dropped (Spike d finding 3).
@@ -674,123 +746,155 @@ fn cell_starts(n: usize, cell: usize) -> Vec<usize> {
     starts
 }
 
-/// Computes `(worst_cell_err, worst_cell_bias, global_bias)` over a `(bh x bw)` diff/error grid
-/// using `f64` 2D prefix sums (integral images).
+/// Integral image of `N` values per pixel, kept only at the corners of the cell grid.
+struct CellSums<const N: usize> {
+    /// Corner coordinates in ascending order (both include 0 and the far edge).
+    ys: Vec<usize>,
+    xs: Vec<usize>,
+    /// `sums[yi * xs.len() + xi]` = sum over `[0, ys[yi]) x [0, xs[xi])`.
+    sums: Vec<[f64; N]>,
+}
+
+fn cell_corners(n: usize, cell: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = cell_starts(n, cell)
+        .into_iter()
+        .flat_map(|s| [s, s + cell])
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+impl<const N: usize> CellSums<N> {
+    /// `value(y, x)` gives the values of a pixel of a `(bh x bw)` grid; cells are `ch x cw`.
+    /// Adds in the order of a full integral image (along the row, then down), so every corner has
+    /// the same bits without storing `bw * bh` sums.
+    #[inline(always)]
+    fn new(
+        bw: usize,
+        bh: usize,
+        cw: usize,
+        ch: usize,
+        value: impl Fn(usize, usize) -> [f64; N],
+    ) -> Self {
+        let ys = cell_corners(bh, ch);
+        let xs = cell_corners(bw, cw);
+        let mut sums = Vec::with_capacity(ys.len() * xs.len());
+        let mut above = vec![[0.0f64; N]; xs.len()];
+        let mut next = 0;
+        for y in 0..=bh {
+            if ys.get(next) == Some(&y) {
+                sums.extend_from_slice(&above);
+                next += 1;
+            }
+            if y == bh {
+                break;
+            }
+            let mut run = [0.0f64; N];
+            let mut x = 0;
+            for (&corner, col) in xs.iter().zip(&mut above) {
+                while x < corner {
+                    for (r, v) in run.iter_mut().zip(value(y, x)) {
+                        *r += v;
+                    }
+                    x += 1;
+                }
+                for (c, r) in col.iter_mut().zip(run) {
+                    *c += r;
+                }
+            }
+        }
+        Self { ys, xs, sums }
+    }
+
+    fn total(&self) -> [f64; N] {
+        self.sums.last().copied().unwrap_or([0.0; N])
+    }
+
+    /// Calls `f` with the sums of every `ch x cw` cell.
+    fn for_each_cell(
+        &self,
+        bw: usize,
+        bh: usize,
+        cw: usize,
+        ch: usize,
+        mut f: impl FnMut([f64; N]),
+    ) {
+        let at = |v: &[usize], x: usize| v.binary_search(&x).unwrap_or(0);
+        let cols: Vec<(usize, usize)> = cell_starts(bw, cw)
+            .into_iter()
+            .map(|x| (at(&self.xs, x), at(&self.xs, x + cw)))
+            .collect();
+        for y in cell_starts(bh, ch) {
+            let r0 = at(&self.ys, y) * self.xs.len();
+            let r1 = at(&self.ys, y + ch) * self.xs.len();
+            for &(x0, x1) in &cols {
+                f(std::array::from_fn(|c| {
+                    self.sums[r1 + x1][c] - self.sums[r0 + x1][c] - self.sums[r1 + x0][c]
+                        + self.sums[r0 + x0][c]
+                }));
+            }
+        }
+    }
+}
+
+/// Computes `(worst_cell_err, worst_cell_bias, global_bias)` over a `(bh x bw)` grid;
+/// `value(y, x)` = `[error, dL, da, db]` of a pixel.
+#[inline(always)]
 fn cell_stats(
-    diff: &[[f32; 3]],
-    err: &[f32],
     bw: usize,
     bh: usize,
     cell: usize,
+    value: impl Fn(usize, usize) -> [f64; 4],
 ) -> (f32, f32, f32) {
     if bw == 0 || bh == 0 {
         return (0.0, 0.0, 0.0);
     }
     let cw = cell.min(bw).max(1);
     let ch = cell.min(bh).max(1);
-    let stride = bw + 1;
-    let total = (bh + 1) * stride;
-    let mut se = vec![0.0f64; total];
-    let mut sd0 = vec![0.0f64; total];
-    let mut sd1 = vec![0.0f64; total];
-    let mut sd2 = vec![0.0f64; total];
-
-    for y in 0..bh {
-        let row_src = y * bw;
-        let row_prev = y * stride;
-        let row_cur = (y + 1) * stride;
-        let mut re = 0.0f64;
-        let mut r0 = 0.0f64;
-        let mut r1 = 0.0f64;
-        let mut r2 = 0.0f64;
-        for x in 0..bw {
-            let i = row_src + x;
-            re += f64::from(err[i]);
-            r0 += f64::from(diff[i][0]);
-            r1 += f64::from(diff[i][1]);
-            r2 += f64::from(diff[i][2]);
-            let dst = row_cur + x + 1;
-            let above = row_prev + x + 1;
-            se[dst] = se[above] + re;
-            sd0[dst] = sd0[above] + r0;
-            sd1[dst] = sd1[above] + r1;
-            sd2[dst] = sd2[above] + r2;
-        }
-    }
-
+    let grid = CellSums::new(bw, bh, cw, ch, value);
     let n_all = (bw * bh) as f64;
-    let last = bh * stride + bw;
-    let g0 = sd0[last] / n_all;
-    let g1 = sd1[last] / n_all;
-    let g2 = sd2[last] / n_all;
+    let [_, g0, g1, g2] = grid.total().map(|v| v / n_all);
     let glob_bias = (g0 * g0 + g1 * g1 + g2 * g2).sqrt() as f32;
 
-    let ys = cell_starts(bh, ch);
-    let xs = cell_starts(bw, cw);
     let inv_area = 1.0 / (cw * ch) as f64;
     let mut max_err = 0.0f64;
     let mut max_bias_sq = 0.0f64;
-    for &y0 in &ys {
-        let r0 = y0 * stride;
-        let r1 = (y0 + ch) * stride;
-        for &x0 in &xs {
-            let x1 = x0 + cw;
-            let e = (se[r1 + x1] - se[r0 + x1] - se[r1 + x0] + se[r0 + x0]) * inv_area;
-            if e > max_err {
-                max_err = e;
-            }
-            let d0 = (sd0[r1 + x1] - sd0[r0 + x1] - sd0[r1 + x0] + sd0[r0 + x0]) * inv_area;
-            let d1 = (sd1[r1 + x1] - sd1[r0 + x1] - sd1[r1 + x0] + sd1[r0 + x0]) * inv_area;
-            let d2 = (sd2[r1 + x1] - sd2[r0 + x1] - sd2[r1 + x0] + sd2[r0 + x0]) * inv_area;
-            let bsq = d0 * d0 + d1 * d1 + d2 * d2;
-            if bsq > max_bias_sq {
-                max_bias_sq = bsq;
-            }
+    grid.for_each_cell(bw, bh, cw, ch, |sums| {
+        let [e, d0, d1, d2] = sums.map(|v| v * inv_area);
+        if e > max_err {
+            max_err = e;
         }
-    }
+        let bsq = d0 * d0 + d1 * d1 + d2 * d2;
+        if bsq > max_bias_sq {
+            max_bias_sq = bsq;
+        }
+    });
     (max_err as f32, max_bias_sq.sqrt() as f32, glob_bias)
 }
 
-/// Worst-cell mean error over the same sliding cell grid used by [`cell_stats`].
+/// Worst-cell mean error over the same cell grid used by [`cell_stats`].
+#[inline(always)]
 fn worst_cell_mean(err: &[f32], bw: usize, bh: usize, cell: usize) -> f32 {
     let cw = cell.min(bw).max(1);
     let ch = cell.min(bh).max(1);
-    let stride = bw + 1;
-    let mut se = vec![0.0f64; (bh + 1) * stride];
-    for y in 0..bh {
-        let row_src = y * bw;
-        let row_prev = y * stride;
-        let row_cur = (y + 1) * stride;
-        let mut re = 0.0f64;
-        for x in 0..bw {
-            re += f64::from(err[row_src + x]);
-            se[row_cur + x + 1] = se[row_prev + x + 1] + re;
-        }
-    }
-    let ys = cell_starts(bh, ch);
-    let xs = cell_starts(bw, cw);
+    let grid = CellSums::new(bw, bh, cw, ch, |y, x| [f64::from(err[y * bw + x])]);
     let inv_area = 1.0 / (cw * ch) as f64;
     let mut max_err = 0.0f64;
-    for &y0 in &ys {
-        let r0 = y0 * stride;
-        let r1 = (y0 + ch) * stride;
-        for &x0 in &xs {
-            let x1 = x0 + cw;
-            let e = (se[r1 + x1] - se[r0 + x1] - se[r1 + x0] + se[r0 + x0]) * inv_area;
-            if e > max_err {
-                max_err = e;
-            }
+    grid.for_each_cell(bw, bh, cw, ch, |[sum]| {
+        let e = sum * inv_area;
+        if e > max_err {
+            max_err = e;
         }
-    }
+    });
     max_err as f32
 }
 
-/// Linear-interpolated percentile (matches `numpy.percentile(..., q)`).
-fn percentile(vals: &[f32], q: f64) -> f32 {
-    if vals.is_empty() {
+/// Linear-interpolated percentile (matches `numpy.percentile(..., q)`). Reorders `buf`.
+fn percentile(buf: &mut [f32], q: f64) -> f32 {
+    if buf.is_empty() {
         return 0.0;
     }
-    let mut buf = vals.to_vec();
     let idx_f = (q / 100.0) * (buf.len() - 1) as f64;
     let lo = idx_f.floor() as usize;
     let hi = (lo + 1).min(buf.len() - 1);
@@ -809,6 +913,30 @@ fn percentile(vals: &[f32], q: f64) -> f32 {
 /// `scripts/corpus-eval.py::compare_frame`).
 #[must_use]
 pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> FrameMetrics {
+    compare_frame_cached(a, b, alpha, tiny, &mut None)
+}
+
+fn compare_frame_cached(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    alpha: bool,
+    tiny: bool,
+    lab_a: &mut LabCache,
+) -> FrameMetrics {
+    simd::dispatch(|| compare_frame_impl(a, b, alpha, tiny, lab_a))
+}
+
+/// Oklab layers of image A at the last size it was compared at, reused by the next pairs of A.
+pub(crate) type LabCache = Option<((u32, u32, bool), Vec<LabLayer>)>;
+
+#[inline(always)]
+fn compare_frame_impl(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    alpha: bool,
+    tiny: bool,
+    lab_a: &mut LabCache,
+) -> FrameMetrics {
     let valid = |img: &RgbaImage| -> bool {
         img.width > 0
             && img.height > 0
@@ -843,10 +971,11 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
         w /= 2;
         h /= 2;
     }
-    let ra = box_resize_rgba(a, w, h, alpha);
-    let rb = box_resize_rgba(b, w, h, alpha);
-    let la = lab_layers(&ra, alpha);
-    let lb = lab_layers(&rb, alpha);
+    if lab_a.as_ref().is_none_or(|(k, _)| *k != (w, h, alpha)) {
+        *lab_a = Some(((w, h, alpha), lab_layers(&resized(a, w, h, alpha), alpha)));
+    }
+    let la: &[LabLayer] = lab_a.as_ref().map_or(&[], |(_, l)| l);
+    let lb = lab_layers(&resized(b, w, h, alpha), alpha);
 
     let wu = w as usize;
     let hu = h as usize;
@@ -872,36 +1001,52 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
         ]
     };
 
-    // Pass 1: find the micro-alignment shift minimizing combined mean Oklab error.
-    let mut best_mean = f64::INFINITY;
-    let mut best_shift = (0isize, 0isize);
-    for &(dx, dy) in shifts {
-        let mut sum_err = 0.0f64;
-        for y in 0..bh {
-            let ay = m + y;
-            let by = (ay as isize + dy) as usize;
-            let a_row = ay * wu + m;
-            let b_row = by * wu + (m as isize + dx) as usize;
-            for x in 0..bw {
-                let mut e_max = 0.0f32;
-                for (xa, yb) in la.iter().zip(&lb) {
-                    let pa = xa[a_row + x];
-                    let pb = yb[b_row + x];
-                    let d0 = pb[0] - pa[0];
-                    let d1 = pb[1] - pa[1];
-                    let d2 = pb[2] - pa[2];
-                    let e = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
-                    if e > e_max {
-                        e_max = e;
+    // Pass 1: find the micro-alignment shift minimizing combined mean Oklab error. All shifts go
+    // through a row together: each keeps its own running sum in pixel order (the bits of one full
+    // pass per shift) while the CPU works on the independent sums side by side.
+    let mut sums = [0.0f64; 9];
+    let mut rows = vec![0.0f32; shifts.len() * bw];
+    let mut layer_row = vec![0.0f32; bw];
+    for y in 0..bh {
+        let ay = m + y;
+        for (&(dx, dy), row) in shifts.iter().zip(rows.chunks_exact_mut(bw)) {
+            let a_at = ay * wu + m;
+            let b_at = (ay as isize + dy) as usize * wu + (m as isize + dx) as usize;
+            for (li, (xa, yb)) in la.iter().zip(&lb).enumerate() {
+                let (pa, pb) = (xa.row(a_at, bw), yb.row(b_at, bw));
+                if li == 0 {
+                    row_distance(pa, pb, row);
+                } else {
+                    row_distance(pa, pb, &mut layer_row);
+                    for (e, &l) in row.iter_mut().zip(&layer_row) {
+                        *e = if l > *e { l } else { *e };
                     }
                 }
-                sum_err += f64::from(e_max);
             }
         }
-        let mean = sum_err / (bw * bh) as f64;
+        if let [r0, r1, r2, r3, r4, r5, r6, r7, r8] = rows.chunks_exact(bw).collect::<Vec<_>>()[..]
+        {
+            for x in 0..bw {
+                let e = [
+                    r0[x], r1[x], r2[x], r3[x], r4[x], r5[x], r6[x], r7[x], r8[x],
+                ];
+                for (s, v) in sums.iter_mut().zip(e) {
+                    *s += f64::from(v);
+                }
+            }
+        } else {
+            for &v in &rows {
+                sums[0] += f64::from(v);
+            }
+        }
+    }
+    let mut best_mean = f64::INFINITY;
+    let mut best_shift = (0isize, 0isize);
+    for (&shift, sum) in shifts.iter().zip(sums) {
+        let mean = sum / (bw * bh) as f64;
         if mean < best_mean {
             best_mean = mean;
-            best_shift = (dx, dy);
+            best_shift = shift;
         }
     }
 
@@ -912,7 +1057,6 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
     let n_f = n as f64;
     let mut combined_err = vec![0.0f32; n];
     let mut tone_combined_err = if tiny { Vec::new() } else { vec![0.0f32; n] };
-    let mut layer_diff = vec![[0.0f32; 3]; n];
     let mut layer_err = vec![0.0f32; n];
     let mut worst_cell_err = 0.0f32;
     let mut worst_cell_bias = 0.0f32;
@@ -920,34 +1064,33 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
     let mut worst_tone_cell_err = 0.0f32;
     let mut min_grad_cos = f32::INFINITY;
 
+    // Offsets of row `y` of the compared area in A and in B.
+    let row_at = |y: usize| {
+        let ay = m + y;
+        (
+            ay * wu + m,
+            (ay as isize + dy) as usize * wu + (m as isize + dx) as usize,
+        )
+    };
+
     for (xa, yb) in la.iter().zip(&lb) {
         let mut sum_a = [0.0f64; 3];
         let mut sum_b = [0.0f64; 3];
         let mut sum_aa = [0.0f64; 3];
         let mut sum_ab = [0.0f64; 3];
         for y in 0..bh {
-            let ay = m + y;
-            let by = (ay as isize + dy) as usize;
-            let a_row = ay * wu + m;
-            let b_row = by * wu + (m as isize + dx) as usize;
-            let dst_row = y * bw;
-            for x in 0..bw {
-                let pa = xa[a_row + x];
-                let pb = yb[b_row + x];
-                let d0 = pb[0] - pa[0];
-                let d1 = pb[1] - pa[1];
-                let d2 = pb[2] - pa[2];
-                let e = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
-                let di = dst_row + x;
-                layer_diff[di] = [d0, d1, d2];
-                layer_err[di] = e;
-                if e > combined_err[di] {
-                    combined_err[di] = e;
-                }
-                if !tiny {
+            let (a_at, b_at) = row_at(y);
+            let (pa, pb) = (xa.row(a_at, bw), yb.row(b_at, bw));
+            let err_row = &mut layer_err[y * bw..(y + 1) * bw];
+            row_distance(pa, pb, err_row);
+            for (c, &e) in combined_err[y * bw..].iter_mut().zip(err_row.iter()) {
+                *c = if e > *c { e } else { *c };
+            }
+            if !tiny {
+                for x in 0..bw {
                     for c in 0..3 {
-                        let ac = f64::from(pa[c]);
-                        let bc = f64::from(pb[c]);
+                        let ac = f64::from(pa[c][x]);
+                        let bc = f64::from(pb[c][x]);
                         sum_a[c] += ac;
                         sum_b[c] += bc;
                         sum_aa[c] += ac * ac;
@@ -956,13 +1099,23 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
                 }
             }
         }
-        let (ce, cb, gb) = cell_stats(&layer_diff, &layer_err, bw, bh, cell);
+        let (ce, cb, gb) = cell_stats(bw, bh, cell, |y, x| {
+            let (a_at, b_at) = row_at(y);
+            let (pa, pb) = (a_at + x, b_at + x);
+            [
+                f64::from(layer_err[y * bw + x]),
+                f64::from(yb.0[0][pb] - xa.0[0][pa]),
+                f64::from(yb.0[1][pb] - xa.0[1][pa]),
+                f64::from(yb.0[2][pb] - xa.0[2][pa]),
+            ]
+        });
         worst_cell_err = worst_cell_err.max(ce);
         worst_cell_bias = worst_cell_bias.max(cb);
         worst_glob_bias = worst_glob_bias.max(gb);
 
         // Aligned Oklab lightness gradient cosine (invariant to flat/dark backgrounds).
         let layer_gcos = if bw >= 3 && bh >= 3 {
+            let (la0, lb0) = (&xa.0[0], &yb.0[0]);
             let mut g_dot = 0.0f64;
             let mut g_na = 0.0f64;
             let mut g_nb = 0.0f64;
@@ -978,10 +1131,10 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
                 let br_up = (by - 1) * wu + bx0;
                 let br_dn = (by + 1) * wu + bx0;
                 for x in 1..(bw - 1) {
-                    let gax = f64::from(xa[ar + x + 1][0] - xa[ar + x - 1][0]);
-                    let gay = f64::from(xa[ar_dn + x][0] - xa[ar_up + x][0]);
-                    let gbx = f64::from(yb[br + x + 1][0] - yb[br + x - 1][0]);
-                    let gby = f64::from(yb[br_dn + x][0] - yb[br_up + x][0]);
+                    let gax = f64::from(la0[ar + x + 1] - la0[ar + x - 1]);
+                    let gay = f64::from(la0[ar_dn + x] - la0[ar_up + x]);
+                    let gbx = f64::from(lb0[br + x + 1] - lb0[br + x - 1]);
+                    let gby = f64::from(lb0[br_dn + x] - lb0[br_up + x]);
                     g_dot += gax * gbx + gay * gby;
                     g_na += gax * gax + gay * gay;
                     g_nb += gbx * gbx + gby * gby;
@@ -1016,23 +1169,18 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
                 beta_fit[c] = b_c as f32;
             }
             for y in 0..bh {
-                let ay = m + y;
-                let by = (ay as isize + dy) as usize;
-                let a_row = ay * wu + m;
-                let b_row = by * wu + (m as isize + dx) as usize;
-                let dst_row = y * bw;
+                let (a_at, b_at) = row_at(y);
+                let [a0, a1, a2] = xa.row(a_at, bw);
+                let [b0, b1, b2] = yb.row(b_at, bw);
+                let err_row = &mut layer_err[y * bw..(y + 1) * bw];
                 for x in 0..bw {
-                    let pa = xa[a_row + x];
-                    let pb = yb[b_row + x];
-                    let d0 = pb[0] - (alpha_fit[0] * pa[0] + beta_fit[0]);
-                    let d1 = pb[1] - (alpha_fit[1] * pa[1] + beta_fit[1]);
-                    let d2 = pb[2] - (alpha_fit[2] * pa[2] + beta_fit[2]);
-                    let e_t = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
-                    let di = dst_row + x;
-                    layer_err[di] = e_t;
-                    if e_t > tone_combined_err[di] {
-                        tone_combined_err[di] = e_t;
-                    }
+                    let d0 = b0[x] - (alpha_fit[0] * a0[x] + beta_fit[0]);
+                    let d1 = b1[x] - (alpha_fit[1] * a1[x] + beta_fit[1]);
+                    let d2 = b2[x] - (alpha_fit[2] * a2[x] + beta_fit[2]);
+                    err_row[x] = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+                }
+                for (c, &e) in tone_combined_err[y * bw..].iter_mut().zip(err_row.iter()) {
+                    *c = if e > *c { e } else { *c };
                 }
             }
             let t_ce = worst_cell_mean(&layer_err, bw, bh, cell);
@@ -1041,13 +1189,13 @@ pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> F
     }
 
     let max_err = combined_err.iter().copied().fold(0.0f32, f32::max);
-    let p99 = percentile(&combined_err, 99.0);
+    let p99 = percentile(&mut combined_err, 99.0);
     let (tone_mean, tone_p99, tone_max, tone_cell_err) = if tiny {
         (best_mean as f32, p99, max_err, worst_cell_err)
     } else {
         let t_sum: f64 = tone_combined_err.iter().map(|&e| f64::from(e)).sum();
         let t_max = tone_combined_err.iter().copied().fold(0.0f32, f32::max);
-        let t_p99 = percentile(&tone_combined_err, 99.0);
+        let t_p99 = percentile(&mut tone_combined_err, 99.0);
         ((t_sum / n_f) as f32, t_p99, t_max, worst_tone_cell_err)
     };
     FrameMetrics {
@@ -1169,16 +1317,18 @@ pub struct PairInput<'a> {
 /// Evaluates one pair through the full layered verification stack.
 #[must_use]
 pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
-    verify_pair_cached(input, None, None, opts)
+    verify_pair_cached(input, None, None, &mut None, opts)
 }
 
 /// Internal entry point used by [`verify_candidates`] to share lazily extracted [`KeypointSet`]s
-/// across pairs inside a thumbnail batch.
+/// across pairs inside a thumbnail batch, and the Oklab layers of image A (`lab_a`: `None` before
+/// the first pair of that image) across its consecutive pairs.
 #[must_use]
 pub(crate) fn verify_pair_cached(
     input: &PairInput<'_>,
     kp_a: Option<&OnceLock<KeypointSet>>,
     kp_b: Option<&OnceLock<KeypointSet>>,
+    lab_a: &mut LabCache,
     opts: &VerifyOptions,
 ) -> PairVerdict {
     let fa = input.feat_a;
@@ -1254,15 +1404,15 @@ pub(crate) fn verify_pair_cached(
         && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
         && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
     {
-        let tb0_rot = orient_rgba(tb0, orient);
-        let mut m = compare_frame(ta0, &tb0_rot, alpha, tiny);
+        let tb0_rot = oriented(tb0, orient);
+        let mut m = compare_frame_cached(ta0, &tb0_rot, alpha, tiny, lab_a);
         if fa.attrs.frames > 1
             && fb.attrs.frames > 1
             && ta_list.len() == tb_list.len()
             && ta_list.len() > 1
         {
             for (xa, xb) in ta_list.iter().skip(1).zip(tb_list.iter().skip(1)) {
-                let xb_rot = orient_rgba(xb, orient);
+                let xb_rot = oriented(xb, orient);
                 let m2 = compare_frame(xa, &xb_rot, alpha, tiny);
                 m = max_frame_metrics(m, m2);
             }
@@ -1282,7 +1432,7 @@ pub(crate) fn verify_pair_cached(
             && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
             && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
         {
-            let mut m = compare_frame(ta0, tb0, alpha, tiny);
+            let mut m = compare_frame_cached(ta0, tb0, alpha, tiny, lab_a);
             if fa.attrs.frames > 1
                 && fb.attrs.frames > 1
                 && ta_list.len() == tb_list.len()
@@ -1368,7 +1518,7 @@ pub(crate) fn verify_pair_cached(
         && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
         && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
     {
-        let tb0_rot = orient_rgba(tb0, orient);
+        let tb0_rot = oriented(tb0, orient);
         let a_is_larger = u64::from(fa.width) * u64::from(fa.height)
             >= u64::from(fb.width) * u64::from(fb.height);
         register_crop(ta0, &tb0_rot, alpha, a_is_larger)
@@ -1487,7 +1637,7 @@ pub(crate) fn verify_pair_cached(
             {
                 cell.get_or_init(|| geom::extract_keypoints(tb0))
             } else {
-                let tb0_rot = orient_rgba(tb0, orient);
+                let tb0_rot = oriented(tb0, orient);
                 owned_b = geom::extract_keypoints(&tb0_rot);
                 &owned_b
             };
@@ -1610,6 +1760,56 @@ mod tests {
             pixel_hash: None,
             phash8,
             dhash8,
+        }
+    }
+
+    #[test]
+    fn cbrt_is_correctly_rounded() {
+        assert_eq!(cbrt(0.0), 0.0);
+        // Every 997th normal f32 up to 1.5.
+        for bits in (f32::MIN_POSITIVE.to_bits()..=1.5f32.to_bits()).step_by(997) {
+            let x = f32::from_bits(bits);
+            assert_eq!(cbrt(x), f64::from(x).cbrt() as f32, "cbrt({x:e})");
+        }
+    }
+
+    #[test]
+    fn cell_sums_have_the_bits_of_a_full_integral_image() {
+        for (bw, bh, cell) in [
+            (1, 1, 4),
+            (5, 3, 4),
+            (37, 23, 4),
+            (64, 64, 8),
+            (101, 67, 31),
+        ] {
+            let mut state = 0x9e37_79b9_u32;
+            let err: Vec<f32> = (0..bw * bh)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 8) as f32 * 1e-7
+                })
+                .collect();
+            let (cw, ch) = (cell.min(bw), cell.min(bh));
+            let mut full = vec![vec![0.0f64; bw + 1]; bh + 1];
+            for y in 0..bh {
+                let mut run = 0.0f64;
+                for x in 0..bw {
+                    run += f64::from(err[y * bw + x]);
+                    full[y + 1][x + 1] = full[y][x + 1] + run;
+                }
+            }
+            let mut want = Vec::new();
+            for y in cell_starts(bh, ch) {
+                for x in cell_starts(bw, cw) {
+                    let (y1, x1) = (y + ch, x + cw);
+                    want.push((full[y1][x1] - full[y][x1] - full[y1][x] + full[y][x]).to_bits());
+                }
+            }
+            let grid = CellSums::new(bw, bh, cw, ch, |y, x| [f64::from(err[y * bw + x])]);
+            let mut got = Vec::new();
+            grid.for_each_cell(bw, bh, cw, ch, |[s]| got.push(s.to_bits()));
+            assert_eq!(got, want, "{bw}x{bh} cell {cell}");
+            assert_eq!(grid.total()[0].to_bits(), full[bh][bw].to_bits());
         }
     }
 
