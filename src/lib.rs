@@ -31,6 +31,8 @@ pub mod report;
 pub mod scan;
 pub mod session;
 pub mod simd;
+#[cfg(test)]
+mod testdir;
 pub mod update;
 pub mod verify;
 #[cfg(windows)]

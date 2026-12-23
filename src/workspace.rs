@@ -2963,9 +2963,7 @@ mod tests {
 
     #[test]
     fn workspace_clear_cache_vacuums_sqlite_and_resets_memory_caches() {
-        let dir =
-            std::env::temp_dir().join(format!("mediadiff-ws-clear-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("ws-clear-cache");
         let cache_path = dir.join("cache.sqlite");
         {
             let mut c = Cache::open(&cache_path).unwrap();
@@ -3000,12 +2998,6 @@ mod tests {
         assert!(after.exists);
         assert_eq!(after.file_rows, 0);
         assert_eq!(after.feature_rows, 0);
-
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test cleanup of its own temporary folder"
-        )]
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

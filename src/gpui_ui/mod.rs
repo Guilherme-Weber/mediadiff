@@ -3148,11 +3148,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn headless_gpui_workspace_navigation_survivor_downgrade_and_settings(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!(
-            "mediadiff-gpui-headless-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("gpui-headless");
         let sess_path = dir.join("session.sqlite");
         drop(ReviewSession::open(&sess_path).unwrap());
 
@@ -3485,12 +3481,9 @@ mod tests {
             assert!(this.ws.folder_downgrade_confirmed);
             let _ = this.ws.recompute_folder_preview();
             assert!(!this.ws.folder_downgrade_confirmed);
-        });
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test cleanup of its own temporary folder"
-        )]
-        let _ = std::fs::remove_dir_all(&dir);
+            // The view outlives `dir`: close the database so that the folder can be removed.
+            this.ws.session = None;
+        });
     }
 }
