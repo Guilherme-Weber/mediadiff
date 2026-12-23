@@ -212,76 +212,24 @@ pub fn render_green_list(
         .child(body)
 }
 
-/// Virtualized left list of isolated Yellow visual alert groups with category filters (tab 1).
+/// Virtualized left list of the open Yellow queue (tab 1).
 pub fn render_yellow_list(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
     let count = view.ws.filtered_yellow_indices.len();
-    let cat_counts = view.ws.yellow_category_counts();
-    let active_total = cat_counts[0] + cat_counts[1] + cat_counts[2];
-    let active_filter = view.ws.yellow_filter;
     let labels = i18n::labels(view.ws.lang);
+    let note = if view.ws.yellow_filter == Some(YellowCategory::Unrelated) {
+        labels.ignored_note
+    } else {
+        labels.yellow_isolation_note
+    };
     let theme = cx.theme();
     let card_bg = theme.group_box;
     let border = theme.border;
     let warn = theme.warning;
     let muted_bg = theme.muted;
     let muted_fg = theme.muted_foreground;
-
-    let mut filter_bar = h_flex()
-        .flex_wrap()
-        .gap_1()
-        .child(
-            Button::new("yellow-filter-all")
-                .xsmall()
-                .label(format!("{} ({active_total})", labels.filter_all))
-                .selected(active_filter.is_none())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_yellow_filter(None, cx);
-                })),
-        )
-        .child(
-            Button::new("yellow-filter-near")
-                .xsmall()
-                .label(format!(
-                    "{} ({})",
-                    labels.badge_near_identical, cat_counts[0]
-                ))
-                .selected(active_filter == Some(YellowCategory::NearIdentical))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_yellow_filter(Some(YellowCategory::NearIdentical), cx);
-                })),
-        )
-        .child(
-            Button::new("yellow-filter-variant")
-                .xsmall()
-                .label(format!("{} ({})", labels.badge_variant, cat_counts[1]))
-                .selected(active_filter == Some(YellowCategory::Variant))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_yellow_filter(Some(YellowCategory::Variant), cx);
-                })),
-        )
-        .child(
-            Button::new("yellow-filter-similar")
-                .xsmall()
-                .label(format!("{} ({})", labels.badge_similar, cat_counts[2]))
-                .selected(active_filter == Some(YellowCategory::Similar))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_yellow_filter(Some(YellowCategory::Similar), cx);
-                })),
-        );
-    if cat_counts[3] > 0 || active_filter == Some(YellowCategory::Unrelated) {
-        filter_bar = filter_bar.child(
-            Button::new("yellow-filter-unrelated")
-                .xsmall()
-                .label(format!("{} ({})", labels.badge_unrelated, cat_counts[3]))
-                .selected(active_filter == Some(YellowCategory::Unrelated))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_yellow_filter(Some(YellowCategory::Unrelated), cx);
-                })),
-        );
-    }
 
     let body = if count == 0 {
         div()
@@ -466,9 +414,8 @@ pub fn render_yellow_list(
                 .border_color(warn)
                 .text_xs()
                 .text_color(warn)
-                .child(labels.yellow_isolation_note),
+                .child(note),
         )
-        .child(filter_bar)
         .child(div().flex_1().min_h_0().child(body))
 }
 
@@ -696,7 +643,7 @@ fn build_folder_preview_strings(view: &WorkspaceView, lang: Lang) -> (String, St
     };
     let text = if lang == Lang::PtBr {
         format!(
-            "Manter: {}\nDescartar: {}\n\nGrupos verdes afetados: {}\nArquivos a descartar: {} ({})",
+            "Manter: {}\nDescartar: {}\n\nGrupos afetados: {}\nArquivos a descartar: {} ({})",
             keep.display(),
             disc.display(),
             prev.items.len(),
@@ -705,7 +652,7 @@ fn build_folder_preview_strings(view: &WorkspaceView, lang: Lang) -> (String, St
         )
     } else {
         format!(
-            "Keep: {}\nDiscard: {}\n\nAffected green groups: {}\nFiles to discard: {} ({})",
+            "Keep: {}\nDiscard: {}\n\nAffected groups: {}\nFiles to discard: {} ({})",
             keep.display(),
             disc.display(),
             prev.items.len(),

@@ -3,14 +3,16 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
-## [1.4.0] - 2026-12-22
+## [1.4.0] - 2026-12-23
 
 ### Changed
 
-- **Qwen3.5-9B is the recommended local VLM ([ADR 0004](docs/adr/0004-default-vlm-model.md)).** On pairs never used to write the prompts it puts `81.3%` in the right review queue, against `64.7%` for MiniCPM-V 4.5 Q6_K, with the same GPU memory. Run **Download & install VLM** in Settings to get it (~7.8 GiB). An installed MiniCPM-V 4.5 keeps working; its Q4_K_M version stays as the 8 GB option.
+- **Qwen3.5-9B is the recommended local VLM ([ADR 0004](docs/adr/0004-default-vlm-model.md)).** On pairs never used to write the prompts it puts `81.3%` in the right review queue, against `64.7%` for MiniCPM-V 4.5 Q6_K, with the same GPU memory. Run **Download & install VLM** in Settings to get it (~7.8 GiB). It is now the only model offered there: MiniCPM-V 4.5 is gone from Quick Setup, but an installed copy or any other GGUF in `vlm\models\` keeps working.
+- **One sidebar tab per review queue (`src/gpui_ui/`).** The Green and Yellow tabs, with filters inside, are now **Identical**, **Near-identical**, **Variant**, **Similar**, and **Ignored by AI**, each with its count. The last one shows up once an AI review puts something there. **Send to Recycle Bin**, **Move to folder**, and the pending count now cover only the open queue; before, they also took files marked in other Yellow categories.
 - **AI review also covers part of the Variant pairs matched only by geometry ([ADR 0005](docs/adr/0005-vlm-reviews-geometry-only-variants.md)).** A shared frame or logo could lock two different images in Variant. When both images have the same aspect ratio, the VLM can now move such a pair to Similar, never to Unrelated. With different ratios the pair stays locked, because it is nearly always a crop. In 53 labeled pairs, correct ones went from 41 to 46. A full review covers 12% more pairs in a real scan; these come last.
 - **Scans use about half the CPU time with the same results (`src/verify/`, `src/simd.rs`, `src/decode.rs`).** On an 8,564-pair corpus the verification stage went from `136 s` to `60 s` and the whole scan from `157 s` to `81 s`, with the same candidates, Green groups, Yellow alerts, and classes. Hot loops now run on AVX2 + POPCNT where the CPU has them; reported cell errors may differ in the 7th decimal place because the cube root is now correctly rounded.
 - **Faster pHash candidate search (`src/knn.rs`).** Replaced the Multi-Index Hashing of `1.2.0`, which was slower than the scan it had replaced, with a tiled scan: `3.9 s` to `0.47 s` on 26,785 hashes and `259 s` to `25 s` on 214,280, with identical pairs. The neighbor search also stops copying every embedding (2 KiB per image).
+- **Keep and Discard sit at the end of every copy row (`src/gpui_ui/comparer.rs`).** They line up in the same place in all rows, and are larger.
 
 ### Added
 
@@ -20,7 +22,9 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 ### Fixed
 
 - **A copy with no visible difference could land in Variant (`src/verify/mod.rs`).** When two images are equal almost everywhere, a tiny difference in one spot looked like a local edit. Such pairs are now Near-identical, also in saved sessions. It moves 28 of 39,502 Yellow alerts in a real scan.
-- **Quick Setup ignored the chosen model when two were installed (`src/gpui_ui/mod.rs`).** The app always started the largest file in `vlm\models\`. The choice is now saved.
+- **The last copy of a Yellow group could be disposed of in a rare sequence (`src/workspace.rs`).** Moving a file that was in two groups and undoing it left a hidden Discard mark in the second group. After the other copy in the first group was disposed of, an action could take the restored file too. Marks are now cleared in every group, and an action is refused when it would take the last live copy of any group.
+- **The comparer toolbar could cut off the Reviewed button (`src/gpui_ui/comparer.rs`).** It now wraps to a second line when the window is narrow.
+- **Quick Setup ignored the model it had just installed when another was in the folder (`src/gpui_ui/mod.rs`).** The app always started the largest file in `vlm\models\`. The installed model is now saved.
 - **A tiny malformed GIF could exhaust memory (`src/decode.rs`).** A frame much larger than the canvas made the decoder allocate gigabytes (7 GB for a 144-byte file). Such files are now skipped as corrupt.
 - **Weekly fuzz and Miri workflows never ran.** Both pinned `Swatinem/rust-cache` to a truncated commit SHA, so GitHub rejected them before the first step. The Miri build and the MSVC instrumentation flags of `scripts/fuzz.ps1` are fixed too.
 - **Corrected documentation claims:** network use (updates, VLM download, and the configured VLM server do connect, only on request), the VLM benchmark (not blind: prompts were tuned on the same pairs), and AVX2/FMA use in the CPU search.

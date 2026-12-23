@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName as QueueIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress as UiProgress;
 use gpui_kit::component::sidebar::{
@@ -133,7 +134,6 @@ pub(crate) struct WorkspaceView {
     pub(crate) ai_status: Option<crate::ai::AiServerStatus>,
     pub(crate) ai_cancel: Option<Arc<AtomicBool>>,
     pub(crate) managed_llama: Arc<Mutex<Option<crate::ai::ManagedLlamaServer>>>,
-    pub(crate) ai_setup_preset: crate::ai_setup::VlmPreset,
     pub(crate) ai_setup_backend: crate::ai_setup::LlamaBackend,
     pub(crate) ai_setup_busy: bool,
     pub(crate) ai_setup_progress: f32,
@@ -236,7 +236,6 @@ impl WorkspaceView {
             ai_status: None,
             ai_cancel: None,
             managed_llama: Arc::new(Mutex::new(None)),
-            ai_setup_preset: crate::ai_setup::VlmPreset::Qwen9B,
             ai_setup_backend: crate::ai_setup::LlamaBackend::detect_default(),
             ai_setup_busy: false,
             ai_setup_progress: 0.0,
@@ -296,20 +295,12 @@ impl WorkspaceView {
         if self.ws.green_groups.is_empty() && self.ws.yellow_groups.is_empty() {
             return String::new();
         }
+        let extra = i18n::format_bytes(self.cached_extra_bytes);
+        let to_review: usize = self.ws.yellow_category_counts()[..3].iter().sum();
         if self.ws.lang == Lang::PtBr {
-            format!(
-                "{} verdes ({})  •  {} amarelos",
-                self.ws.green_groups.len(),
-                i18n::format_bytes(self.cached_extra_bytes),
-                self.ws.yellow_groups.len()
-            )
+            format!("{extra} em cópias iguais  •  {to_review} para revisar")
         } else {
-            format!(
-                "{} green ({})  •  {} yellow",
-                self.ws.green_groups.len(),
-                i18n::format_bytes(self.cached_extra_bytes),
-                self.ws.yellow_groups.len()
-            )
+            format!("{extra} in identical copies  •  {to_review} to review")
         }
     }
 
@@ -404,9 +395,18 @@ impl WorkspaceView {
         self.ws.set_yellow_filter(filter);
         self.yellow_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.member_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh_cached_counts();
         self.refresh_active_flat();
         self.schedule_comparer_refresh(cx);
         cx.notify();
+    }
+
+    /// Opens one Yellow queue from the sidebar. Going back to the open queue keeps its selection.
+    pub(crate) fn open_yellow_queue(&mut self, queue: YellowCategory, cx: &mut Context<Self>) {
+        if self.ws.yellow_filter != Some(queue) {
+            self.set_yellow_filter(Some(queue), cx);
+        }
+        self.select_tab(NavTab::Yellow, cx);
     }
 
     pub(crate) fn select_yellow_alert(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -843,11 +843,11 @@ impl WorkspaceView {
                 self.refresh_cached_counts();
                 self.status_text = if lang == Lang::PtBr {
                     format!(
-                        "Regra por pasta aplicada: {applied} arquivo(s) marcado(s) para descarte na aba Verde."
+                        "Regra por pasta aplicada: {applied} arquivo(s) marcado(s) para descarte na aba Iguais."
                     )
                 } else {
                     format!(
-                        "Folder rule applied: {applied} file(s) marked for disposal in the Green tab."
+                        "Folder rule applied: {applied} file(s) marked for disposal in the Identical tab."
                     )
                 };
             }
@@ -1210,18 +1210,6 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn set_ai_setup_preset(
-        &mut self,
-        preset: crate::ai_setup::VlmPreset,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ai_setup_busy {
-            return;
-        }
-        self.ai_setup_preset = preset;
-        cx.notify();
-    }
-
     pub(crate) fn set_ai_setup_backend(
         &mut self,
         backend: crate::ai_setup::LlamaBackend,
@@ -1287,7 +1275,6 @@ impl WorkspaceView {
         let lang = self.ws.lang;
         let opts = crate::ai_setup::QuickSetupOptions {
             vlm_dir,
-            preset: self.ai_setup_preset,
             backend: self.ai_setup_backend,
             lang,
         };
@@ -1357,7 +1344,7 @@ impl WorkspaceView {
                 match res {
                     Ok(out) => {
                         view.ai_setup_progress = 1.0;
-                        // Several models may share the folder: remember the one just chosen.
+                        // Several models may share the folder: remember the one just installed.
                         view.ai_config.llama_server_bin = Some(out.server_bin.clone());
                         view.ai_config.model_path = Some(out.model_path.clone());
                         view.ai_config.mmproj_path = Some(out.mmproj_path.clone());
@@ -1918,6 +1905,8 @@ impl WorkspaceView {
                     }
                     if any_cat_change {
                         view.ws.rebuild_yellow_groups_preserving_decisions();
+                        // A pair may change queue, and the pending count is per queue.
+                        view.refresh_cached_counts();
                         view.refresh_active_flat();
                     }
                     if tot_n > 0 && done_n > 0 {
@@ -1952,6 +1941,8 @@ impl WorkspaceView {
                         let _ = view.ws.apply_ai_verdict(aid, &verdict);
                     }
                     view.ws.rebuild_yellow_groups_preserving_decisions();
+                    // A pair may change queue, and the pending count is per queue.
+                    view.refresh_cached_counts();
                     view.refresh_active_flat();
                     cx.notify();
                 });
@@ -2555,34 +2546,79 @@ impl WorkspaceView {
         let tab = self.active_tab;
         let collapsed = self.sidebar_collapsed;
 
-        let main_menu = SidebarMenu::new()
-            .child(
-                SidebarMenuItem::new(labels.tab_green)
-                    .id("nav-green")
-                    .icon(IconName::Copy)
-                    .active(tab == NavTab::Green)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(NavTab::Green, cx);
-                    })),
-            )
-            .child(
-                SidebarMenuItem::new(labels.tab_yellow)
-                    .id("nav-yellow")
-                    .icon(IconName::TriangleAlert)
-                    .active(tab == NavTab::Yellow)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(NavTab::Yellow, cx);
-                    })),
-            )
-            .child(
-                SidebarMenuItem::new(labels.tab_folders)
-                    .id("nav-folders")
-                    .icon(IconName::Folder)
-                    .active(tab == NavTab::Folders)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(NavTab::Folders, cx);
+        let muted_fg = cx.theme().muted_foreground;
+        let count = move |n: usize| {
+            move |_: &mut Window, _: &mut App| {
+                div().text_xs().text_color(muted_fg).child(n.to_string())
+            }
+        };
+        let mut main_menu = SidebarMenu::new().child(
+            SidebarMenuItem::new(labels.tab_green)
+                .id("nav-green")
+                .icon(QueueIcon::Equal)
+                .active(tab == NavTab::Green)
+                .suffix(count(self.ws.green_groups.len()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_tab(NavTab::Green, cx);
+                })),
+        );
+        let counts = self.ws.yellow_category_counts();
+        let open_queue = self.ws.yellow_filter.filter(|_| tab == NavTab::Yellow);
+        for (id, label, icon, queue, n) in [
+            (
+                "nav-near",
+                labels.badge_near_identical,
+                QueueIcon::EqualApproximately,
+                YellowCategory::NearIdentical,
+                counts[0],
+            ),
+            (
+                "nav-variant",
+                labels.badge_variant,
+                QueueIcon::Layers2,
+                YellowCategory::Variant,
+                counts[1],
+            ),
+            (
+                "nav-similar",
+                labels.badge_similar,
+                QueueIcon::Images,
+                YellowCategory::Similar,
+                counts[2],
+            ),
+            (
+                "nav-ignored",
+                labels.badge_unrelated,
+                QueueIcon::BotOff,
+                YellowCategory::Unrelated,
+                counts[3],
+            ),
+        ] {
+            let active = open_queue == Some(queue);
+            // Only the AI review fills this queue.
+            if queue == YellowCategory::Unrelated && n == 0 && !active {
+                continue;
+            }
+            main_menu = main_menu.child(
+                SidebarMenuItem::new(label)
+                    .id(id)
+                    .icon(icon)
+                    .active(active)
+                    .suffix(count(n))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_yellow_queue(queue, cx);
                     })),
             );
+        }
+        let main_menu = main_menu.child(
+            SidebarMenuItem::new(labels.tab_folders)
+                .id("nav-folders")
+                .icon(IconName::Folder)
+                .active(tab == NavTab::Folders)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_tab(NavTab::Folders, cx);
+                })),
+        );
 
         let footer_menu = SidebarMenu::new()
             .child(
@@ -2710,47 +2746,40 @@ impl WorkspaceView {
                     .yellow_filter
                     .unwrap_or(YellowCategory::NearIdentical);
                 let cat_counts = self.ws.yellow_category_counts();
-                let (cat_lbl, cat_count) = match target_cat {
-                    YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
-                    YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
-                    YellowCategory::Similar => (labels.badge_similar, cat_counts[2]),
-                    YellowCategory::Unrelated => (labels.badge_unrelated, cat_counts[3]),
+                let cat_count = match target_cat {
+                    YellowCategory::NearIdentical => cat_counts[0],
+                    YellowCategory::Variant => cat_counts[1],
+                    YellowCategory::Similar => cat_counts[2],
+                    YellowCategory::Unrelated => cat_counts[3],
                 };
-                let ai_cat = match self.ws.yellow_filter {
-                    Some(YellowCategory::Unrelated) | None => YellowCategory::Similar,
-                    Some(c) => c,
+                let ai_count = if target_cat == YellowCategory::Similar {
+                    cat_count + self.ws.borderline_variant_count()
+                } else {
+                    cat_count
                 };
-                let (ai_lbl, ai_count) = match ai_cat {
-                    YellowCategory::NearIdentical => (labels.badge_near_identical, cat_counts[0]),
-                    YellowCategory::Variant => (labels.badge_variant, cat_counts[1]),
-                    YellowCategory::Similar => (
-                        labels.badge_similar,
-                        cat_counts[2] + self.ws.borderline_variant_count(),
-                    ),
-                    YellowCategory::Unrelated => (labels.badge_unrelated, cat_counts[3]),
-                };
-                left = left
-                    .child(
-                        Button::new("cmd-ai-review")
-                            .small()
-                            .primary()
-                            .label(format!("{} ({ai_lbl})", labels.btn_ai_review))
-                            .disabled(busy || ai_count == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_ai_review_yellow(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("cmd-auto-yellow-best")
-                            .small()
-                            .label(format!("{} ({cat_lbl})", labels.btn_auto_best))
-                            .disabled(
-                                busy || cat_count == 0 || target_cat == YellowCategory::Unrelated,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.auto_select_yellow_best(cx);
-                            })),
-                    );
+                // The ignored queue has no bulk command: it is only there to be checked.
+                if target_cat != YellowCategory::Unrelated {
+                    left = left
+                        .child(
+                            Button::new("cmd-ai-review")
+                                .small()
+                                .primary()
+                                .label(labels.btn_ai_review)
+                                .disabled(busy || ai_count == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_ai_review_yellow(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("cmd-auto-yellow-best")
+                                .small()
+                                .label(labels.btn_auto_best)
+                                .disabled(busy || cat_count == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.auto_select_yellow_best(cx);
+                                })),
+                        );
+                }
             }
             if pending_files > 0 {
                 left = left.child(
@@ -3025,7 +3054,7 @@ pub fn run_ui(opts: &UiOptions) -> Result<(), Box<dyn std::error::Error>> {
     let init_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let init_err_cb = Arc::clone(&init_err);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::apply_dark_theme(cx);
@@ -3313,7 +3342,8 @@ mod tests {
 
             // 4. Yellow alerts tab: category filters, multi-image grouping, member decisions,
             // survivor guard, and strict isolation from Green decisions.
-            this.select_tab(NavTab::Yellow, cx);
+            this.open_yellow_queue(YellowCategory::NearIdentical, cx);
+            assert_eq!(this.active_tab, NavTab::Yellow);
             assert_eq!(this.ws.yellow_groups.len(), 2);
             assert_eq!(this.ws.yellow_category_counts(), [1, 1, 0, 0]);
             this.set_yellow_filter(Some(YellowCategory::Unrelated), cx);
@@ -3339,7 +3369,22 @@ mod tests {
             assert_eq!(this.ws.pending_yellow_discard_counts().0, 2);
             // Green pending count remains untouched by Yellow decisions.
             assert_eq!(this.ws.pending_discard_counts().0, 1);
-            this.set_yellow_filter(None, cx);
+            // Marks stay with their queue: another queue neither counts nor disposes of them.
+            this.open_yellow_queue(YellowCategory::NearIdentical, cx);
+            assert_eq!(this.cached_yellow_pending.0, 0);
+            assert!(
+                this.ws
+                    .prepare_yellow_action_plan(ActionKind::RecycleBin)
+                    .is_err()
+            );
+            this.open_yellow_queue(YellowCategory::Variant, cx);
+            assert_eq!(this.cached_yellow_pending.0, 2);
+            assert!(
+                this.ws
+                    .prepare_yellow_action_plan(ActionKind::RecycleBin)
+                    .is_ok()
+            );
+            this.open_yellow_queue(YellowCategory::NearIdentical, cx);
             this.select_yellow_alert(0, cx);
             this.toggle_reviewed(cx);
             assert!(this.ws.yellow_alerts[0].reviewed);
@@ -3370,9 +3415,7 @@ mod tests {
             assert_eq!(this.ws.lang, Lang::PtBr);
             this.set_language(Lang::En, cx);
             assert_eq!(this.ws.lang, Lang::En);
-            this.set_ai_setup_preset(crate::ai_setup::VlmPreset::MiniCpmQ4KM, cx);
             this.set_ai_setup_backend(crate::ai_setup::LlamaBackend::Vulkan, cx);
-            assert_eq!(this.ai_setup_preset, crate::ai_setup::VlmPreset::MiniCpmQ4KM);
             assert_eq!(this.ai_setup_backend, crate::ai_setup::LlamaBackend::Vulkan);
             this.clear_cache(cx);
             this.apply_update_check_result(

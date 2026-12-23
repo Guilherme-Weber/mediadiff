@@ -84,6 +84,8 @@ pub fn render_comparer_pane(
     let is_yellow = view.active_tab == NavTab::Yellow;
 
     let mut left_tools = h_flex()
+        .flex_wrap()
+        .min_w_0()
         .gap_1()
         .child(
             Button::new("mode-sbs")
@@ -130,6 +132,7 @@ pub fn render_comparer_pane(
         "Left: B · Right: A"
     };
     let toolbar = h_flex()
+        .flex_wrap()
         .justify_between()
         .items_center()
         .gap_2()
@@ -431,17 +434,13 @@ pub fn render_comparer_pane(
                                     Decision::Undecided => transparent,
                                 }
                             };
+                            // The filled button already shows this copy's own decision.
                             let status_pill: Option<(&'static str, _)> = if disposed {
                                 Some((l.pill_disposed, muted))
+                            } else if dec == Decision::Undecided && other_tab_discard {
+                                Some((l.pill_discard, warn_c))
                             } else {
-                                match dec {
-                                    Decision::Keep => Some((l.pill_keep, success)),
-                                    Decision::Discard => Some((l.pill_discard, danger)),
-                                    Decision::Undecided if other_tab_discard => {
-                                        Some((l.pill_discard, warn_c))
-                                    }
-                                    Decision::Undecided => None,
-                                }
+                                None
                             };
                             let slot_tag: Option<(&'static str, _)> = if is_left {
                                 Some(("A", accent))
@@ -462,7 +461,8 @@ pub fn render_comparer_pane(
                             };
 
                             let mut keep_btn = Button::new(keep_id)
-                                .xsmall()
+                                .small()
+                                .min_w(px(88.0))
                                 .label(l.btn_keep)
                                 .disabled(disposed)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -473,7 +473,8 @@ pub fn render_comparer_pane(
                             }
 
                             let mut disc_btn = Button::new(disc_id)
-                                .xsmall()
+                                .small()
+                                .min_w(px(88.0))
                                 .label(l.btn_discard)
                                 .disabled(disposed)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -488,6 +489,7 @@ pub fn render_comparer_pane(
                                 .flex_1()
                                 .h_full()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .items_center()
                                 .gap_2()
                                 .child(div().w(px(3.0)).h(px(24.0)).rounded_xs().bg(stripe_color))
@@ -519,7 +521,7 @@ pub fn render_comparer_pane(
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w_0()
+                                        .min_w(px(80.0))
                                         .text_xs()
                                         .text_color(if disposed || dec == Decision::Discard {
                                             muted
@@ -527,9 +529,18 @@ pub fn render_comparer_pane(
                                             fg
                                         })
                                         .truncate()
+                                        // The end of a path is the file name.
+                                        .text_ellipsis_middle()
                                         .child(slot.path.display().to_string()),
                                 )
-                                .child(div().text_xs().text_color(muted).child(slot.meta.clone()))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(slot.meta.clone()),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select_member_compare(midx, cx);
                                 }))
@@ -542,10 +553,12 @@ pub fn render_comparer_pane(
 
                             rows.push(
                                 h_flex()
+                                    .w_full()
                                     .h(px(40.0))
-                                    .justify_between()
                                     .items_center()
-                                    .px_2()
+                                    .pl_2()
+                                    // Keeps the buttons clear of the scrollbar.
+                                    .pr_4()
                                     .gap_2()
                                     .rounded_sm()
                                     .bg(if is_sel || is_left {
@@ -564,6 +577,7 @@ pub fn render_comparer_pane(
                                     .child(info_area)
                                     .child(
                                         h_flex()
+                                            .flex_shrink_0()
                                             .items_center()
                                             .gap_1p5()
                                             .children(status_pill.map(|(pill_txt, col)| {

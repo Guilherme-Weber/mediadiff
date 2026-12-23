@@ -1,6 +1,6 @@
 # Pending items
 
-Updated: 2026-12-22 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
+Updated: 2026-12-23 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
 
 ## Shipped through `v1.2.0`
 
@@ -19,5 +19,4 @@ Updated: 2026-12-22 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 - [x] The VLM reviews Variant pairs matched only by geometry when the aspect ratio is the same ([ADR 0005](adr/0005-vlm-reviews-geometry-only-variants.md)).
 - [ ] Repeat that measurement on a new sample (only 15 pairs with the same aspect ratio so far).
 - [ ] Pairs with 16 to 39 matching points: the VLM calls too many of them variants. Rewording the prompt did not help; it needs a better signal, such as how much of the image the matching points cover.
-- [ ] Measure `MiniCPM-V 4.5 Q4_K_M` (the 8 GB preset) on the new pairs.
 - [ ] Run stages 2 to 4 on the full 1.17M-image library and record time and memory.

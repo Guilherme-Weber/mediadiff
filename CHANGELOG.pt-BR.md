@@ -3,14 +3,16 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
-## [1.4.0] - 2026-12-22
+## [1.4.0] - 2026-12-23
 
 ### Alterado
 
-- **O Qwen3.5-9B passa a ser o VLM local recomendado ([ADR 0004](docs/adr/0004-default-vlm-model.md)).** Em pares nunca usados para escrever os prompts, ele põe `81,3%` na fila de revisão certa, contra `64,7%` do MiniCPM-V 4.5 Q6_K, com a mesma memória de GPU. Clique em **Baixar e instalar VLM** nas Opções para obtê-lo (~7,8 GiB). Um MiniCPM-V 4.5 já instalado continua funcionando; a versão Q4_K_M fica como opção para 8 GB.
-- **A revisão por IA também cobre parte dos pares que entram em Variante só pela geometria ([ADR 0005](docs/adr/0005-vlm-reviews-geometry-only-variants.md)).** Uma moldura ou um logo em comum podia prender duas imagens diferentes em Variante. Quando as duas imagens têm a mesma proporção, o VLM agora pode mover esse par para Similar, nunca para Sem relação. Com proporções diferentes o par continua travado, porque quase sempre é um corte. Em 53 pares rotulados, os corretos foram de 41 para 46. A revisão completa cobre 12% mais pares em uma varredura real; esses ficam por último.
+- **O Qwen3.5-9B passa a ser o VLM local recomendado ([ADR 0004](docs/adr/0004-default-vlm-model.md)).** Em pares nunca usados para escrever os prompts, ele põe `81,3%` na fila de revisão certa, contra `64,7%` do MiniCPM-V 4.5 Q6_K, com a mesma memória de GPU. Clique em **Baixar e instalar VLM** nas Opções para obtê-lo (~7,8 GiB). Ele agora é o único modelo oferecido ali: o MiniCPM-V 4.5 saiu da configuração rápida, mas uma cópia instalada ou qualquer outro GGUF em `vlm\models\` continua funcionando.
+- **Uma aba lateral por fila de revisão (`src/gpui_ui/`).** As abas Verde e Amarelo, com filtros dentro, agora são **Iguais**, **Quase igual**, **Variante**, **Semelhante** e **Ignorado pela IA**, cada uma com sua contagem. A última aparece quando uma revisão por IA põe algo nela. **Enviar para a Lixeira**, **Mover para pasta** e a contagem de pendentes agora valem só para a fila aberta; antes, pegavam também arquivos marcados em outras categorias do Amarelo.
+- **A revisão por IA também cobre parte dos pares que entram em Variante só pela geometria ([ADR 0005](docs/adr/0005-vlm-reviews-geometry-only-variants.md)).** Uma moldura ou um logo em comum podia prender duas imagens diferentes em Variante. Quando as duas imagens têm a mesma proporção, o VLM agora pode mover esse par para Semelhante, nunca para Ignorado pela IA. Com proporções diferentes o par continua travado, porque quase sempre é um corte. Em 53 pares rotulados, os corretos foram de 41 para 46. A revisão completa cobre 12% mais pares em uma varredura real; esses ficam por último.
 - **Varreduras usam cerca de metade do tempo de CPU com os mesmos resultados (`src/verify/`, `src/simd.rs`, `src/decode.rs`).** Em um corpus de 8.564 pares, a etapa de verificação caiu de `136 s` para `60 s` e a varredura completa de `157 s` para `81 s`, com os mesmos candidatos, grupos Verdes, alertas Amarelos e classes. Os laços mais pesados agora usam AVX2 + POPCNT quando a CPU tem suporte; os erros de célula exibidos podem mudar na 7ª casa decimal porque a raiz cúbica passou a ser arredondada corretamente.
 - **Busca de candidatos por pHash mais rápida (`src/knn.rs`).** O Multi-Index Hashing da `1.2.0`, que era mais lento que a varredura que substituiu, deu lugar a uma varredura em blocos: de `3,9 s` para `0,47 s` em 26.785 hashes e de `259 s` para `25 s` em 214.280, com pares idênticos. A busca de vizinhos também deixou de copiar cada embedding (2 KiB por imagem).
+- **Manter e Descartar ficam no fim da linha de cada cópia (`src/gpui_ui/comparer.rs`).** Eles se alinham no mesmo lugar em todas as linhas e estão maiores.
 
 ### Adicionado
 
@@ -19,8 +21,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ### Corrigido
 
-- **Uma cópia sem diferença visível podia cair em Variante (`src/verify/mod.rs`).** Quando duas imagens são iguais em quase tudo, uma diferença minúscula em um ponto parecia uma edição local. Esses pares agora são Quase idênticos, inclusive em sessões salvas. Isso move 28 de 39.502 alertas Amarelos em uma varredura real.
-- **A configuração rápida ignorava o modelo escolhido quando havia dois instalados (`src/gpui_ui/mod.rs`).** O app sempre iniciava o maior arquivo de `vlm\models\`. Agora a escolha é salva.
+- **Uma cópia sem diferença visível podia cair em Variante (`src/verify/mod.rs`).** Quando duas imagens são iguais em quase tudo, uma diferença minúscula em um ponto parecia uma edição local. Esses pares agora ficam em Quase igual, inclusive em sessões salvas. Isso move 28 de 39.502 alertas Amarelos em uma varredura real.
+- **A última cópia de um grupo Amarelo podia ser descartada em uma sequência rara (`src/workspace.rs`).** Mover um arquivo que estava em dois grupos e desfazer deixava uma marca oculta de Descartar no segundo grupo. Depois que a outra cópia do primeiro grupo era descartada, uma ação podia levar também o arquivo restaurado. Agora as marcas são limpas em todos os grupos, e uma ação é recusada quando levaria a última cópia viva de qualquer grupo.
+- **A barra do comparador podia cortar o botão Revisado (`src/gpui_ui/comparer.rs`).** Agora ela quebra em duas linhas quando a janela é estreita.
+- **A configuração rápida ignorava o modelo que acabara de instalar quando havia outro na pasta (`src/gpui_ui/mod.rs`).** O app sempre iniciava o maior arquivo de `vlm\models\`. Agora o modelo instalado é salvo.
 - **Um GIF malformado minúsculo podia esgotar a memória (`src/decode.rs`).** Um quadro muito maior que a tela fazia o decodificador alocar gigabytes (7 GB para um arquivo de 144 bytes). Esses arquivos agora são ignorados como corrompidos.
 - **Os workflows semanais de fuzz e Miri nunca rodaram.** Ambos fixavam o `Swatinem/rust-cache` em um SHA de commit truncado, e o GitHub os recusava antes do primeiro passo. A compilação do Miri e as opções de instrumentação MSVC do `scripts/fuzz.ps1` também foram corrigidas.
 - **Afirmações corrigidas na documentação:** uso de rede (atualizações, download do VLM e o servidor VLM configurado se conectam, só a pedido), o benchmark de VLM (não era cego: os prompts foram ajustados nos mesmos pares) e o uso de AVX2/FMA na busca por CPU.

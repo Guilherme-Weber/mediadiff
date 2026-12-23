@@ -12,7 +12,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
 };
 
-use crate::ai_setup::{LlamaBackend, VlmPreset};
+use crate::ai_setup::{LlamaBackend, vlm_label};
 use crate::i18n::{self, Lang};
 use crate::workspace::GITHUB_REPO_URL;
 
@@ -362,31 +362,7 @@ pub fn render_settings_page(
                                         .child(labels.settings_ai_quick_setup_note),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("settings-ai-model-qwen")
-                                        .xsmall()
-                                        .label(VlmPreset::Qwen9B.label(lang))
-                                        .selected(view.ai_setup_preset == VlmPreset::Qwen9B)
-                                        .disabled(busy || view.ai_setup_busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_ai_setup_preset(VlmPreset::Qwen9B, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("settings-ai-model-q4")
-                                        .xsmall()
-                                        .label(VlmPreset::MiniCpmQ4KM.label(lang))
-                                        .selected(view.ai_setup_preset == VlmPreset::MiniCpmQ4KM)
-                                        .disabled(busy || view.ai_setup_busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_ai_setup_preset(VlmPreset::MiniCpmQ4KM, cx);
-                                        })),
-                                ),
-                        )
+                        .child(div().text_xs().text_color(fg).child(vlm_label(lang)))
                         .child(
                             h_flex()
                                 .flex_wrap()

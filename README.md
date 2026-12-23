@@ -20,8 +20,8 @@
 **Status:** `v1.4.0` (Windows 10 and 11 x64). The desktop interface uses GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), defaults to English, and switches to Brazilian Portuguese at runtime (`--lang pt-BR` or the **Settings** tab).
 
 <p align="center">
-  <img src="docs/images/ui-green-sbs.png" alt="mediadiff Duplicates (Green) Side-by-Side review" width="49%" />
-  <img src="docs/images/ui-yellow-diff.png" alt="mediadiff Alerts (Yellow) Diff Map review" width="49%" />
+  <img src="docs/images/ui-green-sbs.png" alt="mediadiff Identical queue, side by side" width="49%" />
+  <img src="docs/images/ui-yellow-diff.png" alt="mediadiff Near-identical queue, diff map" width="49%" />
 </p>
 
 ## Why mediadiff
