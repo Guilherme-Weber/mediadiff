@@ -3,6 +3,12 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- **The local VLM server could keep running, with the model in GPU memory, after the app was gone (`src/ai.rs`, `src/win.rs`).** It happened when the window was closed while the model was still loading, or when the app crashed or was ended from Task Manager. Windows now ends the server together with the app in every case.
+
 ## [1.4.0] - 2026-12-23
 
 ### Changed

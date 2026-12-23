@@ -1,13 +1,13 @@
 //! Windows-only OS helpers that `std` does not expose: directory listings with the file id
 //! of each entry, the volume serial and file id of an open file, and detaching an owned console
-//! window when launched via double-click.
+//! window when launched via double-click, and ending a child process together with this one.
 //!
 //! The `unsafe` calls are `GetFileInformationByHandleEx` (records parsed from plain bytes with
-//! bounds checks in [`parse_extd_dir_info`]) and `GetConsoleProcessList`/`FreeConsole` (used only
-//! when this process is the sole owner of its console).
+//! bounds checks in [`parse_extd_dir_info`]), `GetConsoleProcessList`/`FreeConsole` (used only
+//! when this process is the sole owner of its console), and the job object calls.
 #![expect(
     unsafe_code,
-    reason = "GetFileInformationByHandleEx, GetConsoleProcessList, and FreeConsole have no safe bindings in std"
+    reason = "GetFileInformationByHandleEx, GetConsoleProcessList, FreeConsole, and job objects have no safe bindings in std"
 )]
 
 use std::ffi::OsString;
@@ -15,8 +15,9 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::process::Child;
 
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
@@ -26,6 +27,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileIdExtdDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 
 use crate::scan::{ATTR_DIRECTORY, EntryInfo, EntryKind, FileKey, is_link};
 
@@ -37,6 +43,42 @@ const LIST_BUF_U32: u32 = 64 * 1024;
 /// The listing buffer, aligned for the `LARGE_INTEGER` fields of the records.
 #[repr(C, align(8))]
 struct ListBuf([u8; LIST_BUF]);
+
+/// Puts `child` in a job that Windows ends when the returned handle closes, which also happens
+/// when this process crashes or is killed and no destructor runs.
+///
+/// # Errors
+/// When Windows refuses to create the job or to put the child in it.
+pub fn kill_with_this_process(child: &Child) -> io::Result<OwnedHandle> {
+    // SAFETY: both arguments may be null: default security (not inheritable) and no name.
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a valid handle just created, and nothing else owns it.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: `job` is open; `info` is the struct this class reads, of exactly `size` bytes.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `job` is open, and the process handle is open for the lifetime of `child`.
+    let ok = unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
 
 /// The volume serial and file id of an open file or folder. `None` when the volume does not
 /// give them (FAT, some network shares).
@@ -215,6 +257,24 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use windows_sys::Win32::Storage::FileSystem::FILE_ID_EXTD_DIR_INFO;
+
+    #[test]
+    fn closing_the_job_ends_the_child() {
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = kill_with_this_process(&child).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the child outlived its job");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn offsets_match_the_windows_struct() {
