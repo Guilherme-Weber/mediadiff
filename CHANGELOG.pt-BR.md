@@ -19,6 +19,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ### Corrigido
 
+- **Uma cópia sem diferença visível podia cair em Variante (`src/verify/mod.rs`).** Quando duas imagens são iguais em quase tudo, uma diferença minúscula em um ponto parecia uma edição local. Esses pares agora são Quase idênticos, inclusive em sessões salvas. Isso move 28 de 39.502 alertas Amarelos em uma varredura real.
 - **A configuração rápida ignorava o modelo escolhido quando havia dois instalados (`src/gpui_ui/mod.rs`).** O app sempre iniciava o maior arquivo de `vlm\models\`. Agora a escolha é salva.
 - **Um GIF malformado minúsculo podia esgotar a memória (`src/decode.rs`).** Um quadro muito maior que a tela fazia o decodificador alocar gigabytes (7 GB para um arquivo de 144 bytes). Esses arquivos agora são ignorados como corrompidos.
 - **Os workflows semanais de fuzz e Miri nunca rodaram.** Ambos fixavam o `Swatinem/rust-cache` em um SHA de commit truncado, e o GitHub os recusava antes do primeiro passo. A compilação do Miri e as opções de instrumentação MSVC do `scripts/fuzz.ps1` também foram corrigidas.

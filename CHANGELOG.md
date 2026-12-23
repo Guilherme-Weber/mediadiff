@@ -19,6 +19,7 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ### Fixed
 
+- **A copy with no visible difference could land in Variant (`src/verify/mod.rs`).** When two images are equal almost everywhere, a tiny difference in one spot looked like a local edit. Such pairs are now Near-identical, also in saved sessions. It moves 28 of 39,502 Yellow alerts in a real scan.
 - **Quick Setup ignored the chosen model when two were installed (`src/gpui_ui/mod.rs`).** The app always started the largest file in `vlm\models\`. The choice is now saved.
 - **A tiny malformed GIF could exhaust memory (`src/decode.rs`).** A frame much larger than the canvas made the decoder allocate gigabytes (7 GB for a 144-byte file). Such files are now skipped as corrupt.
 - **Weekly fuzz and Miri workflows never ran.** Both pinned `Swatinem/rust-cache` to a truncated commit SHA, so GitHub rejected them before the first step. The Miri build and the MSVC instrumentation flags of `scripts/fuzz.ps1` are fixed too.
