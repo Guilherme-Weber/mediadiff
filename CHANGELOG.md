@@ -3,7 +3,7 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
-## [Unreleased]
+## [1.4.1] - 2026-12-23
 
 ### Fixed
 
