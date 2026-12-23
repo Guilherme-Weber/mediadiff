@@ -3,7 +3,7 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-22
 
 ### Changed
 
@@ -15,10 +15,11 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 ### Added
 
 - **Held-out accuracy check (`scripts/corpus-holdout.py`, `scripts/corpus-score.py`).** Builds a labeled corpus from images never used in development and scores a scan report with confidence intervals. Result: `0.10%` false green (`5 / 5,053`) and `0 / 1,479` on unrelated pairs ([docs/review-2026-12.md](docs/review-2026-12.md)).
-- **Local VLM benchmark (`examples/pair_eval.rs`, `scripts/vlm-run.py`, `scripts/vlm-score.py`).** Runs the app's own prompts over labeled pairs. On 252 new pairs the current preset (MiniCPM-V 4.5) puts `64.7%` in the right queue and Qwen3.5-9B `81.3%` with the same memory.
+- **Local VLM benchmark (`examples/pair_eval.rs`, `scripts/vlm-run.py`, `scripts/vlm-score.py`).** Runs the app's own prompts over labeled pairs. On 252 new pairs the previous preset (MiniCPM-V 4.5) puts `64.7%` in the right queue and Qwen3.5-9B `81.3%` with the same memory.
 
 ### Fixed
 
+- **A copy with no visible difference could land in Variant (`src/verify/mod.rs`).** When two images are equal almost everywhere, a tiny difference in one spot looked like a local edit. Such pairs are now Near-identical, also in saved sessions. It moves 28 of 39,502 Yellow alerts in a real scan.
 - **Quick Setup ignored the chosen model when two were installed (`src/gpui_ui/mod.rs`).** The app always started the largest file in `vlm\models\`. The choice is now saved.
 - **A tiny malformed GIF could exhaust memory (`src/decode.rs`).** A frame much larger than the canvas made the decoder allocate gigabytes (7 GB for a 144-byte file). Such files are now skipped as corrupt.
 - **Weekly fuzz and Miri workflows never ran.** Both pinned `Swatinem/rust-cache` to a truncated commit SHA, so GitHub rejected them before the first step. The Miri build and the MSVC instrumentation flags of `scripts/fuzz.ps1` are fixed too.

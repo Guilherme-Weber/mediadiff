@@ -1269,10 +1269,15 @@ pub(crate) fn classify_near_identical(m: &FrameMetrics) -> Option<NearIdenticalK
         return None;
     }
 
+    // No visible difference anywhere: how concentrated it is (`rat`, `cb_r`) says nothing then.
+    let imperceptible = m.max < 0.05 && m.cell_err <= 0.006;
+
     let raw_near = m.max < 0.20
         && m.p99 <= 0.15
-        && ((m.cell_err <= 0.025
-            && (rat < 6.0 || (m.max < 0.09 && m.cell_err <= 0.015 && cb_r < 0.72 && rat < 11.0)))
+        && (imperceptible
+            || (m.cell_err <= 0.025
+                && (rat < 6.0
+                    || (m.max < 0.09 && m.cell_err <= 0.015 && cb_r < 0.72 && rat < 11.0)))
             || (m.cell_err <= 0.045
                 && m.mean <= 0.035
                 && (rat < 3.5 || (m.max < 0.12 && mp < 2.2 && rat < 10.0)))
@@ -2144,6 +2149,42 @@ mod tests {
         assert!(m3.cell_err >= 9.0);
         assert!(register_crop(&truncated, &truncated, false, true).is_none());
         assert!(register_crop(&overflow, &truncated, false, true).is_none());
+    }
+
+    #[test]
+    fn imperceptible_concentrated_difference_is_near_identical() {
+        // Recompressed copy, equal almost everywhere: `cell_err / mean` is 10 with nothing to see.
+        let copy = FrameMetrics {
+            mean: 0.000_43,
+            p99: 0.006_71,
+            max: 0.036_96,
+            cell_err: 0.004_29,
+            cell_bias: 0.003_84,
+            glob_bias: 0.000_06,
+            shift: (0, 0),
+            tone_mean: 0.000_5,
+            tone_p99: 0.006_58,
+            tone_max: 0.036_98,
+            tone_cell_err: 0.004_24,
+            grad_cos: 0.999_97,
+        };
+        assert_eq!(classify_near_identical(&copy), Some(NearIdenticalKind::Raw));
+        // Same shape with a visible point or a stronger cell: a small local edit.
+        for edit in [
+            FrameMetrics {
+                max: 0.12,
+                tone_max: 0.12,
+                ..copy
+            },
+            FrameMetrics {
+                cell_err: 0.009,
+                cell_bias: 0.008,
+                tone_cell_err: 0.009,
+                ..copy
+            },
+        ] {
+            assert_eq!(classify_near_identical(&edit), None);
+        }
     }
 
     #[test]
