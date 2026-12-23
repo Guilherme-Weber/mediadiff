@@ -1,6 +1,6 @@
 # Pending items
 
-Updated: 2026-12-22 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
+Updated: 2026-12-23 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
 
 ## Shipped through `v1.2.0`
 

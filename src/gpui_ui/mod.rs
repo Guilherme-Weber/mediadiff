@@ -1905,6 +1905,8 @@ impl WorkspaceView {
                     }
                     if any_cat_change {
                         view.ws.rebuild_yellow_groups_preserving_decisions();
+                        // A pair may change queue, and the pending count is per queue.
+                        view.refresh_cached_counts();
                         view.refresh_active_flat();
                     }
                     if tot_n > 0 && done_n > 0 {
@@ -1939,6 +1941,8 @@ impl WorkspaceView {
                         let _ = view.ws.apply_ai_verdict(aid, &verdict);
                     }
                     view.ws.rebuild_yellow_groups_preserving_decisions();
+                    // A pair may change queue, and the pending count is per queue.
+                    view.refresh_cached_counts();
                     view.refresh_active_flat();
                     cx.notify();
                 });

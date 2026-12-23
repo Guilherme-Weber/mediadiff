@@ -3,7 +3,7 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
-## [1.4.0] - 2026-12-22
+## [1.4.0] - 2026-12-23
 
 ### Changed
 
@@ -22,6 +22,7 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 ### Fixed
 
 - **A copy with no visible difference could land in Variant (`src/verify/mod.rs`).** When two images are equal almost everywhere, a tiny difference in one spot looked like a local edit. Such pairs are now Near-identical, also in saved sessions. It moves 28 of 39,502 Yellow alerts in a real scan.
+- **The last copy of a Yellow group could be disposed of in a rare sequence (`src/workspace.rs`).** Moving a file that was in two groups and undoing it left a hidden Discard mark in the second group. After the other copy in the first group was disposed of, an action could take the restored file too. Marks are now cleared in every group, and an action is refused when it would take the last live copy of any group.
 - **The comparer toolbar could cut off the Reviewed button (`src/gpui_ui/comparer.rs`).** It now wraps to a second line when the window is narrow.
 - **Quick Setup ignored the model it had just installed when another was in the folder (`src/gpui_ui/mod.rs`).** The app always started the largest file in `vlm\models\`. The installed model is now saved.
 - **A tiny malformed GIF could exhaust memory (`src/decode.rs`).** A frame much larger than the canvas made the decoder allocate gigabytes (7 GB for a 144-byte file). Such files are now skipped as corrupt.

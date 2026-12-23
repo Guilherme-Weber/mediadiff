@@ -35,7 +35,10 @@ if ($env:CXXFLAGS -notmatch '_DISABLE_STRING_ANNOTATION') {
 # a libjpeg error that `catch_unwind` handles looked like a crash: the indirect-call hook of
 # coverage level 4 (cargo-fuzz's default; 3 keeps edge coverage) and ASan's stack frame marks
 # (heap and global checks stay on).
-$env:RUSTFLAGS = ("$env:RUSTFLAGS -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-asan-stack=0").Trim()
+# LLVM refuses a repeated option, so a second run in the same shell must not add them again.
+if ($env:RUSTFLAGS -notmatch 'sanitizer-coverage-level') {
+    $env:RUSTFLAGS = ("$env:RUSTFLAGS -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-asan-stack=0").Trim()
+}
 
 # Add MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'

@@ -377,6 +377,8 @@ impl ReviewWorkspace {
         self.green_groups = data.green_groups;
         self.yellow_alerts = data.yellow_alerts;
         self.yellow_groups = build_yellow_groups(&self.yellow_alerts);
+        // Before the sync below, which must not count a disposed copy as a survivor.
+        self.disposed_keys = data.disposed_keys;
         self.decisions.clear();
         self.yellow_decisions.clear();
         for ((gid, pk), dec) in data.decisions {
@@ -412,7 +414,6 @@ impl ReviewWorkspace {
                 }
             }
         }
-        self.disposed_keys = data.disposed_keys;
         self.folder_pairs = data.folder_pairs;
         self.batches = data.batches;
         self.selected_green = (!self.green_groups.is_empty()).then_some(0);
@@ -431,15 +432,19 @@ impl ReviewWorkspace {
         self.zoom.reset();
     }
 
+    fn in_open_queue(&self, g: &YellowGroup) -> bool {
+        match self.yellow_filter {
+            None => g.category != YellowCategory::Unrelated,
+            Some(f) => g.category == f,
+        }
+    }
+
     pub fn rebuild_filtered_yellow_indices(&mut self) {
         self.filtered_yellow_indices = self
             .yellow_groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| match self.yellow_filter {
-                None => g.category != YellowCategory::Unrelated,
-                Some(f) => g.category == f,
-            })
+            .filter(|(_, g)| self.in_open_queue(g))
             .map(|(i, _)| i)
             .collect();
         self.selected_yellow = (!self.filtered_yellow_indices.is_empty()).then_some(0);
@@ -497,7 +502,7 @@ impl ReviewWorkspace {
         let open: HashSet<u64> = self
             .yellow_groups
             .iter()
-            .filter(|g| self.yellow_filter.is_none_or(|c| g.category == c))
+            .filter(|g| self.in_open_queue(g))
             .map(|g| g.id)
             .collect();
         self.yellow_decisions
@@ -1116,13 +1121,36 @@ impl ReviewWorkspace {
                 discarded += group_disc;
             }
         }
+        // Clear an older `Discard` of a kept file in other groups, as a manual `Keep` does. These
+        // rows come first, so the choices above win.
+        let mut all_rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
+        for g in &self.yellow_groups {
+            for m in &g.members {
+                let pk = path_key(&m.path);
+                if kept_keys.contains(&pk)
+                    && self.yellow_decisions.get(&(g.id, pk)) == Some(&Decision::Discard)
+                {
+                    all_rows.push((
+                        g.id | YELLOW_DECISION_TAG,
+                        m.path.clone(),
+                        Decision::Undecided,
+                    ));
+                }
+            }
+        }
+        all_rows.append(&mut rows);
 
         if let Some(sess) = &mut self.session {
-            sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
+            sess.set_decisions_batch(&all_rows)
+                .map_err(|e| e.to_string())?;
         }
-        for (tagged_gid, path, dec) in rows {
-            let gid = tagged_gid & !YELLOW_DECISION_TAG;
-            self.yellow_decisions.insert((gid, path_key(&path)), dec);
+        for (tagged_gid, path, dec) in all_rows {
+            let key = (tagged_gid & !YELLOW_DECISION_TAG, path_key(&path));
+            if dec == Decision::Undecided {
+                self.yellow_decisions.remove(&key);
+            } else {
+                self.yellow_decisions.insert(key, dec);
+            }
         }
         Ok((affected_groups, discarded))
     }
@@ -1348,7 +1376,8 @@ impl ReviewWorkspace {
                     size,
                 });
             }
-            if copies.len() >= 2 {
+            // Also with one live copy left: planning then refuses to dispose of the last one.
+            if !copies.is_empty() {
                 live_groups.push(YellowActionGroup {
                     id: g.id | YELLOW_DECISION_TAG,
                     copies,
@@ -1392,16 +1421,23 @@ impl ReviewWorkspace {
             if matches!(entry.status, EntryStatus::Moved | EntryStatus::Recycled) {
                 let pk = path_key(&entry.src);
                 self.disposed_keys.insert(pk.clone());
-                if entry.group_id >= YELLOW_DECISION_TAG {
-                    let yid = entry.group_id & !YELLOW_DECISION_TAG;
-                    self.yellow_decisions.remove(&(yid, pk));
-                } else {
-                    self.decisions.remove(&(entry.group_id, pk));
-                }
+                // A Yellow mark is repeated in every group with the file: one left behind would
+                // come back with the file on undo.
+                let mut rows = vec![(entry.group_id, entry.src.clone(), Decision::Undecided)];
+                self.yellow_decisions.retain(|(gid, k), _| {
+                    if *k == pk {
+                        rows.push((
+                            gid | YELLOW_DECISION_TAG,
+                            entry.src.clone(),
+                            Decision::Undecided,
+                        ));
+                    }
+                    *k != pk
+                });
+                self.decisions.remove(&(entry.group_id, pk));
                 self.lru.remove(&entry.src);
                 if let Some(sess) = &mut self.session
-                    && let Err(e) =
-                        sess.set_decision(entry.group_id, &entry.src, Decision::Undecided)
+                    && let Err(e) = sess.set_decisions_batch(&rows)
                     && persist_err.is_none()
                 {
                     persist_err = Some(format!("SQLite decision update error: {e}"));
@@ -3529,6 +3565,42 @@ mod tests {
             .unwrap();
         assert!(
             ws.set_yellow_member_decision(b_idx, Decision::Discard)
+                .is_err()
+        );
+
+        // Moving `img_c` from one queue and undoing it leaves no `Discard` behind in the other.
+        let backend = TestBackend::default();
+        for g in &mut ws.yellow_groups {
+            for m in &mut g.members {
+                let p = m.path.to_string_lossy().into_owned();
+                m.content_hash_hex = crate::report::hex(&backend.put(&p, p.as_bytes()));
+                ws.file_size_cache
+                    .insert(path_key(&m.path), Some(p.len() as u64));
+            }
+        }
+        let c_key = path_key(Path::new(r"F:\lib\img_c.jpg"));
+        ws.set_yellow_filter(Some(YellowCategory::NearIdentical));
+        let plan = ws
+            .prepare_yellow_action_plan(ActionKind::MoveTo {
+                dest_root: PathBuf::from(r"F:\moved"),
+            })
+            .unwrap();
+        let outcome = actions::execute_plan(&backend, &plan, None).unwrap();
+        ws.apply_action_outcome(&outcome).unwrap();
+        assert!(ws.disposed_keys.contains(&c_key));
+        ws.undo_batch_from_manifest(&backend, &outcome.manifest.batch_id, &outcome.manifest);
+        assert!(!ws.disposed_keys.contains(&c_key));
+        assert!(ws.yellow_decisions.is_empty());
+
+        // Even with a stale mark, the last live copy of a group in another queue is never disposed
+        // of: `img_c` is all that is left of `NearIdentical`.
+        ws.disposed_keys
+            .insert(path_key(Path::new(r"F:\lib\img_b.jpg")));
+        ws.yellow_decisions
+            .insert((var_gid2, c_key), Decision::Discard);
+        ws.set_yellow_filter(Some(YellowCategory::Variant));
+        assert!(
+            ws.prepare_yellow_action_plan(ActionKind::RecycleBin)
                 .is_err()
         );
     }

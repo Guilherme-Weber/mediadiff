@@ -55,7 +55,7 @@ def main() -> None:
             ok.append(r.get("pred") in labels)
             q = "similar" if r["mode"] == "similar" else "variant"
             if r.get("confidence", 0) >= a.min_confidence:
-                q = QUEUE.get(r["pred"], q)
+                q = QUEUE.get(r.get("pred"), q)
             queue.append(q in {QUEUE[x] for x in labels})
             if "unrelated" not in labels:
                 related += 1

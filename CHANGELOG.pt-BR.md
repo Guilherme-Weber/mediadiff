@@ -3,7 +3,7 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
-## [1.4.0] - 2026-12-22
+## [1.4.0] - 2026-12-23
 
 ### Alterado
 
@@ -22,6 +22,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 ### Corrigido
 
 - **Uma cópia sem diferença visível podia cair em Variante (`src/verify/mod.rs`).** Quando duas imagens são iguais em quase tudo, uma diferença minúscula em um ponto parecia uma edição local. Esses pares agora ficam em Quase igual, inclusive em sessões salvas. Isso move 28 de 39.502 alertas Amarelos em uma varredura real.
+- **A última cópia de um grupo Amarelo podia ser descartada em uma sequência rara (`src/workspace.rs`).** Mover um arquivo que estava em dois grupos e desfazer deixava uma marca oculta de Descartar no segundo grupo. Depois que a outra cópia do primeiro grupo era descartada, uma ação podia levar também o arquivo restaurado. Agora as marcas são limpas em todos os grupos, e uma ação é recusada quando levaria a última cópia viva de qualquer grupo.
 - **A barra do comparador podia cortar o botão Revisado (`src/gpui_ui/comparer.rs`).** Agora ela quebra em duas linhas quando a janela é estreita.
 - **A configuração rápida ignorava o modelo que acabara de instalar quando havia outro na pasta (`src/gpui_ui/mod.rs`).** O app sempre iniciava o maior arquivo de `vlm\models\`. Agora o modelo instalado é salvo.
 - **Um GIF malformado minúsculo podia esgotar a memória (`src/decode.rs`).** Um quadro muito maior que a tela fazia o decodificador alocar gigabytes (7 GB para um arquivo de 144 bytes). Esses arquivos agora são ignorados como corrompidos.
