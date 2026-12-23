@@ -9,19 +9,24 @@ This guide covers the desktop interface, CLI commands, safe file actions, and op
 - **Switch language:** open the **Settings** tab in the left sidebar footer to switch between English (`EN`) and Brazilian Portuguese (`PT-BR`).
 - **Clear cache, updates, and program info:** open **Settings** in the bottom-left navigation pane to inspect cache size and row counts, clear and vacuum the SQLite scan cache (`Clear cache`), check for and install verified GitHub Release updates (`Check for updates` / `Download & install`), configure optional local VLM review, or open the GitHub repository and Releases page.
 
-## Understanding Green Groups vs Yellow Alerts
+## The review queues
 
-`mediadiff` separates findings into two tabs that never mix:
+Each sidebar tab is one queue, with its count. The command line and the reports call **Identical** *Green* and the other queues *Yellow*.
 
-- **Duplicates (Green):** confirmed duplicates eligible for bulk actions, sorted by certainty first (`Exact`, then `Same pixels`, then `Re-encoded`) and then by reclaimable space:
+- **Identical:** confirmed duplicates eligible for bulk actions, sorted by certainty first (`Exact`, then `Same pixels`, then `Re-encoded`) and then by reclaimable space:
   - **Exact:** byte-for-byte identical files (`BLAKE3` match) in different paths.
   - **Same pixels:** different file bytes, identical decoded native RGBA pixels after EXIF orientation, and matching green-blocking attributes (for example, PNG vs BMP or metadata-stripped JPEG).
   - **Re-encoded:** visually identical images that pass Oklab micro-aligned verification (`cell_err <= 0.0206`, `cell_bias <= 0.00276`) with matching attributes.
-- **Alerts (Yellow):** images that are edited, cropped, rotated/mirrored, visually similar, or blocked by a green-blocking attribute (different frame count, alpha, bit depth above 8-bit, HDR, or non-sRGB color profile). Yellow alerts are strictly read-only in bulk actions.
+- **Near-identical:** no visible difference or almost none, but not proven enough for **Identical**, or blocked by an attribute (different frame count, alpha, bit depth above 8-bit, HDR, or non-sRGB color profile).
+- **Variant:** the same picture edited: cropped, rotated, mirrored, recolored, watermarked, or with a local change.
+- **Similar:** related images, such as a burst, another pose, or the same scene.
+- **Ignored by AI:** pairs the optional AI review found unrelated. The tab shows up only when there are any. Nothing in it was deleted; open it to check the AI.
+
+Files marked in one queue are disposed of only from a queue that shows them as marked. Nothing outside **Identical** enters its bulk actions.
 
 ## Reviewing and comparing images
 
-In both **Duplicates (Green)** and **Alerts (Yellow)**:
+In every queue:
 
 - **Navigate:** click a row or press `Up` / `Down` (the list scrolls automatically). Previews decode asynchronously on a background thread with a slim progress bar so the window never freezes.
 - **Side by side:** strict 50/50 split comparing the group reference (left) against the selected copy (right).
@@ -29,13 +34,13 @@ In both **Duplicates (Green)** and **Alerts (Yellow)**:
 - **Diff map:** press `D` to view a high-contrast difference map (`#1E1B4B` dark indigo = identical, cyan -> amber -> magenta = stronger local difference).
 - **Zoom and pan:** use the mouse wheel or `+` / `-` / `0` (`100%` to `800%`). Click and drag to pan both panes together while zoomed.
 - **Decision helpers:** each copy displays format, dimensions, size (plus exact byte count when rounded sizes tie), filesystem modification date (`★ oldest` on the earliest file), EXIF `DateTimeOriginal` capture date when present, metadata presence indicators (`[EXIF·ICC·XMP]`), and a `native-only diff` note when a `Re-encoded` copy has `cell_err == 0.0000` at 512 px while native pixels differ.
-- **Crop check (Yellow tab):** click **Check crop** to run 2D FFT/NCC crop registration on demand and draw a cyan bounding box around the matched region on the larger image.
+- **Crop check (every queue but Identical):** click **Check crop** to run 2D FFT/NCC crop registration on demand and draw a cyan bounding box around the matched region on the larger image.
 - **Mark reviewed:** press `R` or click **Reviewed** to track progress across multi-day review sessions.
 
 ## Bulk selection and Folder A x Folder B
 
-- **Auto: keep best:** keeps the highest-quality live copy in every green group and marks remaining live copies for disposal.
-- **Folder A x Folder B tab:** lists folder pairs sharing green groups. Pick a direction (**Keep Folder A, discard B** or **Keep Folder B, discard A**) to preview affected groups and reclaimable bytes. If any group would keep a lower-quality copy (lower resolution, lossy over lossless, lost alpha, lost high bit depth, lost HDR, fewer frames, or smaller file in the same format), **Apply selection** stays locked until you click **Confirm downgrade**.
+- **Auto: keep best:** keeps the highest-quality live copy in every group of the open queue and marks the remaining live copies for disposal.
+- **Folder A x Folder B tab:** lists folder pairs that share identical images. Pick a direction (**Keep Folder A, discard B** or **Keep Folder B, discard A**) to preview affected groups and reclaimable bytes. If any group would keep a lower-quality copy (lower resolution, lossy over lossless, lost alpha, lost high bit depth, lost HDR, fewer frames, or smaller file in the same format), **Apply selection** stays locked until you click **Confirm downgrade**.
 
 ## Safe execution and Undo
 

@@ -25,76 +25,31 @@ pub const LLAMA_CPP_RELEASES_API: &str =
 pub type HfFile = (&'static str, &'static str, u64, &'static str);
 
 /// Pinned to a commit: this repository replaces its files in place.
-const QWEN_URL: &str = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5";
-const QWEN_MODEL: HfFile = (
-    QWEN_URL,
+const VLM_URL: &str = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5";
+pub(crate) const VLM_MODEL: HfFile = (
+    VLM_URL,
     "Qwen3.5-9B-Q6_K.gguf",
     7_458_301_152,
     "91898433cf5ce0a8f45516a4cc3e9343b6e01d052d01f684309098c66a326c59",
 );
-const QWEN_MMPROJ: HfFile = (
-    QWEN_URL,
+pub(crate) const VLM_MMPROJ: HfFile = (
+    VLM_URL,
     "mmproj-F16.gguf",
     918_166_080,
     "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f",
-);
-
-const MINICPM_URL: &str = "https://huggingface.co/openbmb/MiniCPM-V-4_5-gguf/resolve/main";
-const MINICPM_MODEL: HfFile = (
-    MINICPM_URL,
-    "MiniCPM-V-4_5-Q4_K_M.gguf",
-    5_026_714_304,
-    "c1c3c33100b15b4caf7319acce4e23c0eb0ce1cbd12f70e8d24f05aa67b7512f",
-);
-const MINICPM_MMPROJ: HfFile = (
-    MINICPM_URL,
-    "mmproj-model-f16.gguf",
-    1_095_113_184,
-    "7a7225a32e8d453aaa3d22d8c579b5bf833c253f784cdb05c99c9a76fd616df8",
 );
 
 const MAX_API_JSON_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Selectable local VLM model presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VlmPreset {
-    /// Recommended: best model on new pairs that leaves room on a 16 GB GPU
-    /// (`docs/review-2026-12.md`). About 9 GiB of GPU memory in use.
-    Qwen9B,
-    /// `MiniCPM-V 4.5 Q4_K_M`, for GPUs the recommended model does not fit.
-    MiniCpmQ4KM,
-}
-
-impl VlmPreset {
-    /// Main model weights.
-    #[must_use]
-    pub const fn main_model(self) -> HfFile {
-        match self {
-            Self::Qwen9B => QWEN_MODEL,
-            Self::MiniCpmQ4KM => MINICPM_MODEL,
-        }
-    }
-
-    /// Vision projector that belongs to the main model.
-    #[must_use]
-    pub const fn mmproj(self) -> HfFile {
-        match self {
-            Self::Qwen9B => QWEN_MMPROJ,
-            Self::MiniCpmQ4KM => MINICPM_MMPROJ,
-        }
-    }
-
-    /// Short UI button label.
-    #[must_use]
-    pub const fn label(self, lang: Lang) -> &'static str {
-        match (self, lang) {
-            (Self::Qwen9B, Lang::PtBr) => "Qwen3.5 9B Q6_K (12 GB+ VRAM • ~7,8 GiB)",
-            (Self::Qwen9B, Lang::En) => "Qwen3.5 9B Q6_K (12 GB+ VRAM • ~7.8 GiB)",
-            (Self::MiniCpmQ4KM, Lang::PtBr) => "MiniCPM-V 4.5 Q4_K_M (8 GB+ VRAM • ~5,7 GiB)",
-            (Self::MiniCpmQ4KM, Lang::En) => "MiniCPM-V 4.5 Q4_K_M (8 GB+ VRAM • ~5.7 GiB)",
-        }
+/// Short UI label of the model Quick Setup installs: the best one on new pairs that leaves room on a
+/// 16 GB GPU (`docs/review-2026-12.md`). About 9 GiB of GPU memory in use.
+#[must_use]
+pub const fn vlm_label(lang: Lang) -> &'static str {
+    match lang {
+        Lang::PtBr => "Qwen3.5 9B Q6_K (12 GB+ VRAM • ~7,8 GiB)",
+        Lang::En => "Qwen3.5 9B Q6_K (12 GB+ VRAM • ~7.8 GiB)",
     }
 }
 
@@ -158,7 +113,6 @@ pub struct LlamaReleasePlan {
 #[derive(Debug, Clone)]
 pub struct QuickSetupOptions {
     pub vlm_dir: PathBuf,
-    pub preset: VlmPreset,
     pub backend: LlamaBackend,
     pub lang: Lang,
 }
@@ -466,7 +420,7 @@ pub fn run_quick_setup(
     // Step 2: vision projector
     let mmproj_path = ensure_hf_gguf(
         &models_dir,
-        opts.preset.mmproj(),
+        VLM_MMPROJ,
         2,
         total_steps,
         lang,
@@ -477,7 +431,7 @@ pub fn run_quick_setup(
     // Step 3: main model
     let model_path = ensure_hf_gguf(
         &models_dir,
-        opts.preset.main_model(),
+        VLM_MODEL,
         3,
         total_steps,
         lang,
@@ -897,17 +851,15 @@ mod tests {
     }
 
     #[test]
-    fn pinned_model_presets_have_valid_sha256_and_sizes() {
-        for preset in [VlmPreset::Qwen9B, VlmPreset::MiniCpmQ4KM] {
-            for (base_url, name, size, sha) in [preset.main_model(), preset.mmproj()] {
-                assert!(validate_setup_url(&format!("{base_url}/{name}")).is_ok());
-                assert!(name.ends_with(".gguf"));
-                assert!(size > 900_000_000);
-                assert_eq!(sha.len(), 64);
-                assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
-            }
-            assert!(preset.mmproj().1.contains("mmproj"));
+    fn pinned_model_files_have_valid_sha256_and_sizes() {
+        for (base_url, name, size, sha) in [VLM_MODEL, VLM_MMPROJ] {
+            assert!(validate_setup_url(&format!("{base_url}/{name}")).is_ok());
+            assert!(name.ends_with(".gguf"));
+            assert!(size > 900_000_000);
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
         }
+        assert!(VLM_MMPROJ.1.contains("mmproj"));
     }
 
     #[test]

@@ -987,23 +987,27 @@ mod tests {
 
     #[test]
     fn recommended_model_and_its_projector_win_when_two_models_share_the_folder() {
-        use crate::ai_setup::VlmPreset;
+        use crate::ai_setup::{VLM_MMPROJ, VLM_MODEL};
         let dir = std::env::temp_dir().join(format!("mediadiff-gguf-pair-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for preset in [VlmPreset::MiniCpmQ4KM, VlmPreset::Qwen9B] {
-            for (_, name, size, _) in [preset.main_model(), preset.mmproj()] {
-                let f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(dir.join(name))
-                    .unwrap();
-                f.set_len(size / 1_000_000).unwrap();
-            }
+        for (name, size) in [
+            // The model Quick Setup installed before `1.4.0`.
+            ("MiniCPM-V-4_5-Q6_K.gguf", 6_724_631_360),
+            ("mmproj-model-f16.gguf", 1_095_113_184),
+            (VLM_MODEL.1, VLM_MODEL.2),
+            (VLM_MMPROJ.1, VLM_MMPROJ.2),
+        ] {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join(name))
+                .unwrap();
+            f.set_len(size / 1_000_000).unwrap();
         }
         let (model, mmproj) = find_gguf_pair(&dir).unwrap();
-        assert!(model.ends_with(VlmPreset::Qwen9B.main_model().1));
-        assert!(mmproj.ends_with(VlmPreset::Qwen9B.mmproj().1));
+        assert!(model.ends_with(VLM_MODEL.1));
+        assert!(mmproj.ends_with(VLM_MMPROJ.1));
     }
 
     #[test]

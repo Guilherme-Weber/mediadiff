@@ -377,7 +377,6 @@ impl ReviewWorkspace {
         self.green_groups = data.green_groups;
         self.yellow_alerts = data.yellow_alerts;
         self.yellow_groups = build_yellow_groups(&self.yellow_alerts);
-        self.yellow_filter = None;
         self.decisions.clear();
         self.yellow_decisions.clear();
         for ((gid, pk), dec) in data.decisions {
@@ -492,10 +491,28 @@ impl ReviewWorkspace {
             .collect()
     }
 
-    /// Returns `(discard_file_count, discard_bytes)` across currently live Yellow review copies.
+    /// Like [`Self::yellow_discard_keys`], only for the open queue (`yellow_filter`): an action
+    /// never disposes of a file that the queue on screen does not show as marked.
+    fn open_queue_discard_keys(&self) -> HashSet<String> {
+        let open: HashSet<u64> = self
+            .yellow_groups
+            .iter()
+            .filter(|g| self.yellow_filter.is_none_or(|c| g.category == c))
+            .map(|g| g.id)
+            .collect();
+        self.yellow_decisions
+            .iter()
+            .filter(|&((gid, pk), &d)| {
+                d == Decision::Discard && open.contains(gid) && !self.disposed_keys.contains(pk)
+            })
+            .map(|((_, pk), _)| pk.clone())
+            .collect()
+    }
+
+    /// Returns `(discard_file_count, discard_bytes)` of the live copies marked in the open queue.
     #[must_use]
     pub fn pending_yellow_discard_counts(&self) -> (u64, u64) {
-        let discards = self.yellow_discard_keys();
+        let discards = self.open_queue_discard_keys();
         let mut seen = HashSet::new();
         let mut files = 0u64;
         let mut bytes = 0u64;
@@ -802,9 +819,9 @@ impl ReviewWorkspace {
                 if !would_survive {
                     return Err(if g.id == gid {
                         if self.lang == Lang::PtBr {
-                            "Bloqueado: ao menos 1 imagem deve sobreviver no grupo amarelo.".into()
+                            "Bloqueado: ao menos 1 imagem deve sobreviver no grupo.".into()
                         } else {
-                            "Blocked: at least 1 image must survive in the yellow group.".into()
+                            "Blocked: at least 1 image must survive in the group.".into()
                         }
                     } else if self.lang == Lang::PtBr {
                         format!(
@@ -813,7 +830,7 @@ impl ReviewWorkspace {
                         )
                     } else {
                         format!(
-                            "Blocked: discarding this file would leave yellow group #{} with no surviving copy.",
+                            "Blocked: discarding this file would leave group #{} with no surviving copy.",
                             g.id
                         )
                     });
@@ -1295,18 +1312,18 @@ impl ReviewWorkspace {
             .map_err(|e| format!("Refused: {e}"))
     }
 
-    /// Validates and builds an [`ActionPlan`] from manually marked Yellow review decisions
+    /// Validates and builds an [`ActionPlan`] from the decisions marked in the open Yellow queue
     /// (completely isolated from Green bulk actions).
     ///
     /// # Errors
     /// Returns an error when no Yellow files are marked for disposal or planning violates invariants.
     pub fn prepare_yellow_action_plan(&self, action: ActionKind) -> Result<ActionPlan, String> {
-        let discards = self.yellow_discard_keys();
+        let discards = self.open_queue_discard_keys();
         if discards.is_empty() {
             return Err(if self.lang == Lang::PtBr {
-                "Nenhum arquivo amarelo marcado para descarte.".into()
+                "Nenhum arquivo marcado para descarte nesta fila.".into()
             } else {
-                "No yellow files marked for disposal.".into()
+                "No files marked for disposal in this queue.".into()
             });
         }
         let mut live_groups = Vec::new();
@@ -2220,8 +2237,8 @@ pub fn load_session_snapshot(
 
     on_progress(
         0.38,
-        "Carregando grupos verdes...",
-        "Loading green groups...",
+        "Carregando imagens iguais...",
+        "Loading identical images...",
     );
     let raw_stored = sess.green_groups().map_err(|e| e.to_string())?;
     let mut green_groups: Vec<GreenGroup> = raw_stored
@@ -2238,8 +2255,8 @@ pub fn load_session_snapshot(
 
     on_progress(
         0.62,
-        "Carregando alertas amarelos...",
-        "Loading yellow alerts...",
+        "Carregando pares para revisar...",
+        "Loading pairs to review...",
     );
     let yellow_alerts = sess.yellow_alerts().map_err(|e| e.to_string())?;
 
@@ -3328,6 +3345,7 @@ mod tests {
         // Verify Yellow bulk `apply_yellow_auto_select_best` keeps higher resolution / larger file
         // strictly inside the requested Yellow category and `clear_yellow_decisions` respects scope.
         ws.clear_yellow_decisions(None).unwrap();
+        ws.set_yellow_filter(Some(YellowCategory::NearIdentical));
         assert_eq!(ws.pending_yellow_discard_counts().0, 0);
         ws.metadata_cache.insert(
             path_key(Path::new(r"F:\lib\near_a.jpg")),

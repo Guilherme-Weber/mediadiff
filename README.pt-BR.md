@@ -20,8 +20,8 @@ O `mediadiff` é um aplicativo desktop e CLI em Rust para Windows que encontra i
 **Situação:** `v1.4.0` (Windows 10 e 11 x64). A interface desktop usa GPUI Kit (`gpui-kit 1.0.0`, Direct3D 11), abre em inglês por padrão e alterna para português do Brasil em tempo real (`--lang pt-BR` ou na aba **Opções**).
 
 <p align="center">
-  <img src="docs/images/ui-green-sbs.png" alt="mediadiff Duplicatas (Verde) Lado a lado" width="49%" />
-  <img src="docs/images/ui-yellow-diff.png" alt="mediadiff Alertas (Amarelo) Mapa de diferenças" width="49%" />
+  <img src="docs/images/ui-green-sbs.png" alt="Fila Iguais do mediadiff, lado a lado" width="49%" />
+  <img src="docs/images/ui-yellow-diff.png" alt="Fila Quase igual do mediadiff, mapa de diferenças" width="49%" />
 </p>
 
 ## Por que usar o mediadiff
