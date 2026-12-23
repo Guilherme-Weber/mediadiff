@@ -520,6 +520,9 @@ fn parse_first_model_id(body: &[u8]) -> Option<String> {
 /// Terminates and reaps the child cleanly on [`Drop`].
 pub struct ManagedLlamaServer {
     child: Child,
+    /// Ends the child when this process ends without running [`Drop`].
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
     endpoint: String,
     model_name: String,
 }
@@ -567,10 +570,17 @@ impl ManagedLlamaServer {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd.spawn()?;
+        #[cfg_attr(not(windows), expect(unused_mut, reason = "only killed on Windows"))]
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = crate::win::kill_with_this_process(&child).inspect_err(|_| {
+            let _ = child.kill();
+        })?;
         let endpoint = format!("http://127.0.0.1:{port}");
         let mut guard = Self {
             child,
+            #[cfg(windows)]
+            _job: job,
             endpoint,
             model_name,
         };

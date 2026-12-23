@@ -3,6 +3,12 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.4.1] - 2026-12-23
+
+### Corrigido
+
+- **O servidor VLM local podia continuar rodando, com o modelo na memória da GPU, depois que o app saía (`src/ai.rs`, `src/win.rs`).** Acontecia ao fechar a janela enquanto o modelo ainda carregava, ou quando o app travava ou era encerrado pelo Gerenciador de Tarefas. Agora o Windows encerra o servidor junto com o app em todos os casos.
+
 ## [1.4.0] - 2026-12-23
 
 ### Alterado
