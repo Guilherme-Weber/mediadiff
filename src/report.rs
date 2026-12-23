@@ -506,18 +506,12 @@ mod tests {
 
     #[test]
     fn reports_never_overwrite() {
-        let dir = std::env::temp_dir().join(format!("mediadiff-report-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("report");
         let path = dir.join("r.json");
         drop(create_report(&path).unwrap());
         assert_eq!(
             create_report(&path).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

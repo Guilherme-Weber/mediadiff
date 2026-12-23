@@ -690,8 +690,7 @@ mod tests {
 
     #[test]
     fn reopening_keeps_rows_and_refuses_another_layout() {
-        let dir = std::env::temp_dir().join(format!("mediadiff-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("cache");
         let path = dir.join("c.sqlite");
         {
             let mut c = Cache::open(&path).unwrap();
@@ -708,17 +707,11 @@ mod tests {
             Cache::open(&path),
             Err(CacheError::Schema { found: 99 })
         ));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn other_databases_and_files_are_refused_untouched() {
-        let dir = std::env::temp_dir().join(format!("mediadiff-foreign-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("foreign");
         let db = dir.join("other.db");
         {
             let c = Connection::open(&db).unwrap();
@@ -741,11 +734,6 @@ mod tests {
         let before = std::fs::read(&jpeg).unwrap();
         assert!(matches!(Cache::open(&jpeg), Err(CacheError::NotACache)));
         assert_eq!(std::fs::read(&jpeg).unwrap(), before);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

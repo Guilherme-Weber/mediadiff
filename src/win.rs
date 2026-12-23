@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn listing_matches_std_and_file_key_matches_open_handle() {
-        let dir = std::env::temp_dir().join(format!("mediadiff-win-{}", std::process::id()));
+        let dir = crate::testdir::TestDir::new("win");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let file = dir.join("a.bin");
         {
@@ -432,11 +432,6 @@ mod tests {
                 .any(|e| e.path == dir.join("sub") && e.kind == EntryKind::Dir)
         );
         drop(opened);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     proptest! {

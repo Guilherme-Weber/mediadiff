@@ -394,8 +394,7 @@ mod tests {
 
     #[test]
     fn move_no_overwrite_refuses_existing_target() {
-        let dir = std::env::temp_dir().join(format!("mediadiff-move-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("move");
         let src = dir.join("src.bin");
         let dst = dir.join("dst.bin");
         {
@@ -426,11 +425,5 @@ mod tests {
             AtomicMoveOutcome::Moved
         );
         assert_eq!(std::fs::read(&dst2).unwrap(), b"hello");
-
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

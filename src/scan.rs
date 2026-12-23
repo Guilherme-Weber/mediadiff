@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn real_fs_lists_a_temp_tree() {
-        let dir = std::env::temp_dir().join(format!("mediadiff-scan-{}", std::process::id()));
+        let dir = crate::testdir::TestDir::new("scan");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         for (name, body) in [("a.jpg", &b"x"[..]), ("sub/b.png", b"yy"), ("e.gif", b"")] {
             use std::io::Write;
@@ -720,10 +720,5 @@ mod tests {
             assert!(keys.iter().all(Option::is_some), "{keys:?}");
             assert_ne!(keys[0], keys[1]);
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -996,11 +996,7 @@ mod tests {
 
     #[test]
     fn install_dir_guard_rejects_cargo_target_and_accepts_portable_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "mediadiff-update-test-{}-{}",
-            std::process::id(),
-            unique_nonce()
-        ));
+        let base = crate::testdir::TestDir::new("update");
         let dev_dir = base.join("dev");
         fs::create_dir_all(dev_dir.join("deps")).unwrap();
         assert!(validate_install_dir(&dev_dir).is_err());
@@ -1018,8 +1014,6 @@ mod tests {
         assert!(script.contains("Wait-Process -Id 4242"));
         assert!(script.contains("$item.Name -ieq 'models' -or $item.Name -ieq 'vlm'"));
         assert!(script.contains("Start-Process -FilePath"));
-
-        cleanup_dir(&base);
     }
 
     #[test]

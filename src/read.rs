@@ -601,8 +601,7 @@ mod tests {
     #[test]
     fn real_files_are_read_with_their_file_key() {
         use crate::scan::RealFs;
-        let dir = std::env::temp_dir().join(format!("mediadiff-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("read");
         let path = dir.join("x.png");
         {
             use std::io::Write;
@@ -625,10 +624,5 @@ mod tests {
         assert_eq!(got.hash, Some(*blake3::hash(&png(1000, 5)).as_bytes()));
         #[cfg(windows)]
         assert!(got.meta.file_key.is_some());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "removes the test's own temp folder"
-        )]
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use proptest::prelude::*;
 
@@ -34,31 +34,9 @@ use mediadiff::scan::RealFs;
 use mediadiff::session::{self, AutoSelectRule, ReviewSession, StoredGreenGroup};
 use mediadiff::verify::{self, CropMode, PairClass, PairVerdict, VerifyOptions};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("mediadiff-s6-{tag}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test fixture cleanup of its own temp folder"
-        )]
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+#[path = "../src/testdir.rs"]
+mod testdir;
+use testdir::TestDir;
 
 fn write_new_file(path: &Path, data: &[u8]) {
     if let Some(parent) = path.parent() {
@@ -128,14 +106,14 @@ fn encode_jpeg_q95(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 
 #[test]
 fn real_disk_scan_session_folder_preview_move_collision_and_undo() {
-    let tmp = TempDir::new("e2e");
-    let lib = tmp.path.join("lib");
+    let tmp = TestDir::new("e2e");
+    let lib = tmp.join("lib");
     let folder_a = lib.join("A_master");
     let folder_b = lib.join("B_export");
-    let moved_dir = tmp.path.join("moved");
-    let manifests_dir = tmp.path.join("manifests");
-    let cache_path = tmp.path.join("cache.sqlite");
-    let session_path = tmp.path.join("session.sqlite");
+    let moved_dir = tmp.join("moved");
+    let manifests_dir = tmp.join("manifests");
+    let cache_path = tmp.join("cache.sqlite");
+    let session_path = tmp.join("session.sqlite");
 
     let (w, h) = (128u32, 96u32);
     let base = make_textured_rgba(w, h);
@@ -282,10 +260,10 @@ fn real_disk_scan_session_folder_preview_move_collision_and_undo() {
 
 #[test]
 fn real_ntfs_hard_link_survival_and_action_safety() {
-    let tmp = TempDir::new("hardlink");
-    let lib = tmp.path.join("lib");
-    let moved_dir = tmp.path.join("moved");
-    let cache_path = tmp.path.join("cache.sqlite");
+    let tmp = TestDir::new("hardlink");
+    let lib = tmp.join("lib");
+    let moved_dir = tmp.join("moved");
+    let cache_path = tmp.join("cache.sqlite");
 
     let (w, h) = (32u32, 32u32);
     let png_bytes = encode_png(w, h, &make_textured_rgba(w, h));

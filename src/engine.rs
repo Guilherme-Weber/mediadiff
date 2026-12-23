@@ -2111,9 +2111,7 @@ mod tests {
 
     #[test]
     fn validate_scan_job_enforces_root_isolation_and_drive_root_guard() {
-        let dir =
-            std::env::temp_dir().join(format!("mediadiff-scanjob-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("scanjob");
         let make_cfg =
             |roots: Vec<PathBuf>, cache: PathBuf, session: Option<PathBuf>| ScanJobConfig {
                 roots,
@@ -2182,11 +2180,5 @@ mod tests {
         let c_ok = make_cfg(vec![dir.clone()], ext_cache, Some(ext_sess));
         let v = validate_scan_job(&c_ok).unwrap();
         assert_eq!(v.roots.len(), 1);
-
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test cleanup of its own temporary folder"
-        )]
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

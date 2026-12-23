@@ -998,8 +998,7 @@ mod tests {
     #[test]
     fn recommended_model_and_its_projector_win_when_two_models_share_the_folder() {
         use crate::ai_setup::{VLM_MMPROJ, VLM_MODEL};
-        let dir = std::env::temp_dir().join(format!("mediadiff-gguf-pair-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("gguf-pair");
         for (name, size) in [
             // The model Quick Setup installed before `1.4.0`.
             ("MiniCPM-V-4_5-Q6_K.gguf", 6_724_631_360),
@@ -1104,8 +1103,7 @@ mod tests {
         assert_eq!(status.active_model.as_deref(), Some("mock-vlm-8b"));
 
         // Write two tiny valid PNGs to temp dir and classify them via the mock server.
-        let dir = std::env::temp_dir().join(format!("mediadiff-ai-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("ai");
         let pa = dir.join("a.png");
         let pb = dir.join("b.png");
         let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([80, 120, 200, 255]));
@@ -1118,10 +1116,5 @@ mod tests {
         assert!((verdict.confidence - 0.96).abs() < 1e-4);
 
         let _ = server.join();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test cleanup of its own temp dir"
-        )]
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
