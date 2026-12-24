@@ -40,29 +40,39 @@ if ($env:RUSTFLAGS -notmatch 'sanitizer-coverage-level') {
     $env:RUSTFLAGS = ("$env:RUSTFLAGS -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-asan-stack=0").Trim()
 }
 
-# Add MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
+# Add the MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
+# It must be the default toolset, the one rustc links with: the GitHub runner has several, and the
+# DLL of an older one stops the target at startup (missing `__sanitizer_weak_hook_memcmp`).
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $asanDir = $null
 if (Test-Path $vswhere) {
     $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if ($vsPath) {
-        $dll = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Filter 'clang_rt.asan_dynamic-x86_64.dll' -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
-            Select-Object -First 1
-        if ($dll) { $asanDir = $dll.DirectoryName }
+        $version = (Get-Content -Raw (Join-Path $vsPath 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt')).Trim()
+        $dir = Join-Path $vsPath "VC\Tools\MSVC\$version\bin\Hostx64\x64"
+        if (Test-Path (Join-Path $dir 'clang_rt.asan_dynamic-x86_64.dll')) { $asanDir = $dir }
     }
 }
 if ($asanDir -and ($env:PATH -notlike "*$asanDir*")) {
     $env:PATH = "$asanDir;$env:PATH"
 }
 
+# Build every target once and run the executables directly. `cargo fuzz run` builds twice per
+# target, and each time ort-sys recreates its DLL links and makes Cargo rebuild the whole crate.
+$env:ASAN_OPTIONS = (@($env:ASAN_OPTIONS, 'detect_odr_violation=0') | Where-Object { $_ }) -join ':' # as cargo-fuzz does
+
 Push-Location $repoRoot
 try {
+    cargo "+$toolchain" fuzz build
+    if ($LASTEXITCODE -ne 0) { throw 'cargo fuzz build failed' }
     foreach ($target in $targetList) {
         Write-Host "=== Fuzzing $target ($Seconds s, toolchain $toolchain) ==="
-        cargo "+$toolchain" fuzz run $target -- "-max_total_time=$Seconds"
+        $corpus = "fuzz\corpus\$target"
+        $artifacts = "fuzz\artifacts\$target"
+        New-Item -ItemType Directory -Force $corpus, $artifacts | Out-Null
+        & "fuzz\target\x86_64-pc-windows-msvc\release\$target.exe" "-artifact_prefix=$artifacts\" "-max_total_time=$Seconds" $corpus
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo fuzz failed on target '$target'"
+            throw "Fuzz target '$target' failed"
         }
     }
 } finally {
