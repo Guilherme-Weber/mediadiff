@@ -40,16 +40,17 @@ if ($env:RUSTFLAGS -notmatch 'sanitizer-coverage-level') {
     $env:RUSTFLAGS = ("$env:RUSTFLAGS -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-asan-stack=0").Trim()
 }
 
-# Add MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
+# Add the MSVC Hostx64\x64 directory to PATH so clang_rt.asan_dynamic-x86_64.dll loads at runtime.
+# It must be the default toolset, the one rustc links with: the GitHub runner has several, and the
+# DLL of an older one stops the target at startup (missing `__sanitizer_weak_hook_memcmp`).
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $asanDir = $null
 if (Test-Path $vswhere) {
     $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if ($vsPath) {
-        $dll = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Filter 'clang_rt.asan_dynamic-x86_64.dll' -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
-            Select-Object -First 1
-        if ($dll) { $asanDir = $dll.DirectoryName }
+        $version = (Get-Content -Raw (Join-Path $vsPath 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt')).Trim()
+        $dir = Join-Path $vsPath "VC\Tools\MSVC\$version\bin\Hostx64\x64"
+        if (Test-Path (Join-Path $dir 'clang_rt.asan_dynamic-x86_64.dll')) { $asanDir = $dir }
     }
 }
 if ($asanDir -and ($env:PATH -notlike "*$asanDir*")) {
