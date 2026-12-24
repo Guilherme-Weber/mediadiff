@@ -57,13 +57,22 @@ if ($asanDir -and ($env:PATH -notlike "*$asanDir*")) {
     $env:PATH = "$asanDir;$env:PATH"
 }
 
+# Build every target once and run the executables directly. `cargo fuzz run` builds twice per
+# target, and each time ort-sys recreates its DLL links and makes Cargo rebuild the whole crate.
+$env:ASAN_OPTIONS = (@($env:ASAN_OPTIONS, 'detect_odr_violation=0') | Where-Object { $_ }) -join ':' # as cargo-fuzz does
+
 Push-Location $repoRoot
 try {
+    cargo "+$toolchain" fuzz build
+    if ($LASTEXITCODE -ne 0) { throw 'cargo fuzz build failed' }
     foreach ($target in $targetList) {
         Write-Host "=== Fuzzing $target ($Seconds s, toolchain $toolchain) ==="
-        cargo "+$toolchain" fuzz run $target -- "-max_total_time=$Seconds"
+        $corpus = "fuzz\corpus\$target"
+        $artifacts = "fuzz\artifacts\$target"
+        New-Item -ItemType Directory -Force $corpus, $artifacts | Out-Null
+        & "fuzz\target\x86_64-pc-windows-msvc\release\$target.exe" "-artifact_prefix=$artifacts\" "-max_total_time=$Seconds" $corpus
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo fuzz failed on target '$target'"
+            throw "Fuzz target '$target' failed"
         }
     }
 } finally {
