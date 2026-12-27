@@ -11,6 +11,7 @@ mod lists;
 mod settings;
 mod theme;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1844,6 +1845,8 @@ impl WorkspaceView {
 
         self.clear_error();
         let total = targets.len();
+        let ids: Arc<HashSet<u64>> = Arc::new(targets.iter().map(|t| t.0).collect());
+        let ids_done = Arc::clone(&ids);
         let cancel = Arc::new(AtomicBool::new(false));
         self.ai_cancel = Some(Arc::clone(&cancel));
         self.busy_visible = true;
@@ -1860,18 +1863,11 @@ impl WorkspaceView {
         let cfg_init = self.ai_config.clone();
         let cache_path = self.ws.cache_path.clone();
         let managed_handle = Arc::clone(&self.managed_llama);
-        let (tx, rx) = crossbeam_channel::unbounded::<(
-            u64,
-            crate::ai::AiVerdict,
-            usize,
-            usize,
-            usize,
-            usize,
-        )>();
-        let prog_state: Arc<Mutex<(usize, usize, usize, String)>> = Arc::new(Mutex::new((
+        let (tx, rx) = crossbeam_channel::unbounded::<(u64, crate::ai::AiVerdict)>();
+        let rx_done = rx.clone();
+        let prog_state: Arc<Mutex<(usize, usize, String)>> = Arc::new(Mutex::new((
             0,
             total,
-            0,
             if lang == Lang::PtBr {
                 "Conectando ao servidor VLM local...".into()
             } else {
@@ -1889,16 +1885,20 @@ impl WorkspaceView {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
+                // The task below takes what is left and writes the summary.
+                if done_poll.load(Ordering::Relaxed) {
+                    break;
+                }
                 let mut batch = Vec::new();
                 while let Ok(item) = rx.try_recv() {
                     batch.push(item);
                 }
-                let (done_n, tot_n, unrel_n, note) = prog_poll
+                let (done_n, tot_n, note) = prog_poll
                     .lock()
-                    .map_or((0, total, 0, String::new()), |g| g.clone());
+                    .map_or((0, total, String::new()), |g| g.clone());
                 let _ = this.update(cx, |view, cx| {
                     let mut any_cat_change = false;
-                    for (aid, verdict, _, _, _, _) in &batch {
+                    for (aid, verdict) in &batch {
                         if let Ok(changed) = view.ws.apply_ai_verdict(*aid, verdict) {
                             any_cat_change |= changed;
                         }
@@ -1918,32 +1918,13 @@ impl WorkspaceView {
                     if !note.is_empty() {
                         view.status_text = note;
                     } else if done_n > 0 {
+                        let [ignored_n, ..] = view.ws.ai_outcome_counts(&ids);
                         view.status_text = if lang == Lang::PtBr {
-                            format!("IA: {done_n}/{tot_n} pares ({unrel_n} sem relação)...")
+                            format!("IA: {done_n}/{tot_n} pares ({ignored_n} ignorados)...")
                         } else {
-                            format!("AI: {done_n}/{tot_n} pairs ({unrel_n} unrelated)...")
+                            format!("AI: {done_n}/{tot_n} pairs ({ignored_n} ignored)...")
                         };
                     }
-                    cx.notify();
-                });
-                if done_poll.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            // Final drain after worker exits.
-            let mut rest = Vec::new();
-            while let Ok(item) = rx.try_recv() {
-                rest.push(item);
-            }
-            if !rest.is_empty() {
-                let _ = this.update(cx, |view, cx| {
-                    for (aid, verdict, _, _, _, _) in rest {
-                        let _ = view.ws.apply_ai_verdict(aid, &verdict);
-                    }
-                    view.ws.rebuild_yellow_groups_preserving_decisions();
-                    // A pair may change queue, and the pending count is per queue.
-                    view.refresh_cached_counts();
-                    view.refresh_active_flat();
                     cx.notify();
                 });
             }
@@ -1951,7 +1932,7 @@ impl WorkspaceView {
         .detach();
 
         cx.spawn(async move |this, cx| {
-            let res: Result<(usize, usize, usize, usize, usize, bool), String> = cx
+            let res: Result<(usize, usize, bool), String> = cx
                 .background_executor()
                 .spawn(async move {
                     let mut cfg = cfg_init;
@@ -1960,7 +1941,7 @@ impl WorkspaceView {
                         && let Some(bundle) = st.local_bundle.clone()
                     {
                         if let Ok(mut g) = prog_state.lock() {
-                            g.3 = if lang == Lang::PtBr {
+                            g.2 = if lang == Lang::PtBr {
                                 "Iniciando VLM local na GPU (~8–15 s)...".into()
                             } else {
                                 "Starting local VLM on GPU (~8–15 s)...".into()
@@ -2005,9 +1986,6 @@ impl WorkspaceView {
                     let lang_code = lang.code();
                     let mut done_n = 0usize;
                     let mut cached_n = 0usize;
-                    let mut unrelated_n = 0usize;
-                    let mut variant_n = 0usize;
-                    let mut same_char_n = 0usize;
                     let mut cancelled = false;
 
                     for (aid, ha, hb, pa, pb, mode) in targets {
@@ -2045,46 +2023,43 @@ impl WorkspaceView {
                             }
                         };
                         done_n += 1;
-                        match verdict.class {
-                            crate::ai::AiClass::Unrelated => unrelated_n += 1,
-                            crate::ai::AiClass::SameArtworkVariant => variant_n += 1,
-                            crate::ai::AiClass::SameCharacterDiffPose
-                            | crate::ai::AiClass::SameSeriesTemplate => same_char_n += 1,
-                            crate::ai::AiClass::NearIdentical => {}
-                        }
                         if let Ok(mut g) = prog_state.lock() {
                             g.0 = done_n;
-                            g.2 = unrelated_n;
-                            g.3.clear();
+                            g.2.clear();
                         }
-                        let _ = tx.send((aid, verdict, done_n, unrelated_n, variant_n, same_char_n));
+                        let _ = tx.send((aid, verdict));
                     }
                     if let Some(c) = cache.as_ref() {
                         let _ = c.checkpoint();
                     }
                     done_flag.store(true, Ordering::Relaxed);
-                    Ok((done_n, cached_n, unrelated_n, variant_n, same_char_n, cancelled))
+                    Ok((done_n, cached_n, cancelled))
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 view.ai_cancel = None;
                 view.busy_visible = false;
+                // Verdicts the poll loop did not take, so that the summary counts every pair.
+                while let Ok((aid, verdict)) = rx_done.try_recv() {
+                    let _ = view.ws.apply_ai_verdict(aid, &verdict);
+                }
                 view.ws.rebuild_yellow_groups_preserving_decisions();
                 view.refresh_cached_counts();
                 view.refresh_active_flat();
                 view.schedule_comparer_refresh(cx);
                 match res {
-                    Ok((done_n, cached_n, unrel_n, var_n, same_n, cancelled)) => {
+                    Ok((done_n, cached_n, cancelled)) => {
                         view.clear_error();
+                        let [ignored_n, var_n, sim_n] = view.ws.ai_outcome_counts(&ids_done);
                         view.status_text = if lang == Lang::PtBr {
                             format!(
-                                "IA {}: {done_n} pares ({cached_n} do cache) — {unrel_n} sem relação, {var_n} variante(s), {same_n} mesmo personagem.",
+                                "IA {}: {done_n} pares ({cached_n} do cache) — {ignored_n} ignorado(s), {var_n} variante(s), {sim_n} semelhante(s).",
                                 if cancelled { "cancelada" } else { "concluída" }
                             )
                         } else {
                             format!(
-                                "AI {}: {done_n} pairs ({cached_n} cached) — {unrel_n} unrelated, {var_n} variant(s), {same_n} same character.",
+                                "AI {}: {done_n} pairs ({cached_n} cached) — {ignored_n} ignored, {var_n} variant(s), {sim_n} similar.",
                                 if cancelled { "cancelled" } else { "complete" }
                             )
                         };
@@ -3484,6 +3459,100 @@ mod tests {
 
             // The view outlives `dir`: close the database so that the folder can be removed.
             this.ws.session = None;
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ai_review_summary_counts_final_queues_and_stays_on_screen(cx: &mut TestAppContext) {
+        use std::io::{Read as _, Write as _};
+
+        let dir = crate::testdir::TestDir::new("gpui-ai-review");
+        let cache_path = dir.join("cache.sqlite");
+
+        // Two pairs the VLM calls unrelated. The app follows it on the first; the second has strong
+        // geometry (ADR 0005) and stays in Similar.
+        let alert = |id: u64, class: &str, cell_err: Option<f32>, inliers: Option<u32>| {
+            serde_json::from_value::<StoredYellowAlert>(serde_json::json!({
+                "id": id,
+                "class": class,
+                "hash_a_hex": format!("{id:064x}"),
+                "hash_b_hex": format!("{:064x}", id + 100),
+                "rep_a": format!(r"F:\lib\{id}_a.png"),
+                "rep_b": format!(r"F:\lib\{id}_b.png"),
+                "orient": 0,
+                "blocking_attrs": [],
+                "phash_best8": 40,
+                "cell_err": cell_err,
+                "frame_grad_cos": 0.20,
+                "geom_inliers": inliers,
+                "reasons": [],
+                "from_unmerged_green": false,
+                "reviewed": false,
+            }))
+            .unwrap()
+        };
+        let alerts = vec![
+            alert(1, "similar", None, None),
+            alert(2, "variant", Some(0.55), Some(180)),
+        ];
+        let mut cache = crate::cache::Cache::open(&cache_path).unwrap();
+        for al in &alerts {
+            let verdict = crate::ai::AiVerdict {
+                class: crate::ai::AiClass::Unrelated,
+                confidence: 0.99,
+                reason: "Two cards".into(),
+                model: "mock-vlm".into(),
+                prompt_version: crate::ai::AI_PROMPT_VERSION,
+            };
+            cache
+                .put_ai_verdict(&al.hash_a_hex, &al.hash_b_hex, Lang::En.code(), &verdict)
+                .unwrap();
+        }
+        drop(cache);
+
+        // Answers the connection probe; the verdicts come from the cache.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 1024]);
+                let body = r#"{"data":[{"id":"mock-vlm"}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::apply_dark_theme(cx);
+        });
+        let opts = UiOptions {
+            initial_session: None,
+            cache_path,
+            model_path: None,
+            lang: Lang::En,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(&opts, window, cx));
+        view.update(cx, |this, cx| {
+            this.ws.yellow_alerts = alerts;
+            this.ai_config.endpoint = endpoint;
+            this.ai_config.model = "mock-vlm".into();
+            this.start_ai_review_yellow(cx);
+        });
+        cx.run_until_parked();
+        // The poll loop wakes once more after the review ends: the summary must survive it.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        view.update(cx, |this, _| {
+            assert_eq!(this.ws.yellow_category_counts(), [0, 0, 1, 1]);
+            assert_eq!(
+                this.status_text,
+                "AI complete: 2 pairs (2 cached) — 1 ignored, 0 variant(s), 1 similar."
+            );
         });
     }
 }
