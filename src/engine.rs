@@ -177,6 +177,8 @@ impl Default for Stage3Options<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stage4Options {
     pub verify: VerifyOptions,
+    /// Report every Yellow alert, also those [`groups::keep_review_sets`] would drop.
+    pub all_alerts: bool,
 }
 
 /// Options of [`run`].
@@ -1243,7 +1245,10 @@ fn run_stage4_verify_and_group<F: FsView + Opener>(
             kinds_by_hash.iter().map(|(&h, &(_, sz))| (h, sz)).collect();
         let contents =
             groups::collect_content_meta(&report.grouping, &features_ref, &kind_only, &size_only);
-        let grouped = groups::build_groups(&contents, &report.same_pixels, &v_out.verdicts);
+        let mut grouped = groups::build_groups(&contents, &report.same_pixels, &v_out.verdicts);
+        if !s4.all_alerts {
+            groups::keep_review_sets(&mut grouped);
+        }
         report.stats.groups = grouped.stats;
         report.green_groups = grouped.green_groups;
         report.yellow_alerts = grouped.yellow_alerts;
@@ -1274,6 +1279,8 @@ pub struct ScanJobConfig {
     pub embed_min_side: u32,
     pub knn: KnnOptions,
     pub verify: VerifyOptions,
+    /// See [`Stage4Options::all_alerts`].
+    pub all_alerts: bool,
     pub allow_drive_root: bool,
 }
 
@@ -1495,7 +1502,10 @@ pub fn run_scan_job(
         None
     };
     let stage4 = if stage3.is_some() && cfg.run_stage4 {
-        Some(Stage4Options { verify: cfg.verify })
+        Some(Stage4Options {
+            verify: cfg.verify,
+            all_alerts: cfg.all_alerts,
+        })
     } else {
         None
     };
@@ -2129,6 +2139,7 @@ mod tests {
                 embed_min_side: EMBED_MIN_SIDE,
                 knn: KnnOptions::default(),
                 verify: VerifyOptions::default(),
+                all_alerts: false,
                 allow_drive_root: false,
             };
 

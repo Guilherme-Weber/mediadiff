@@ -33,4 +33,4 @@ was in use before the scan. The cache takes 4.1 GiB on disk and the review sessi
 - **The alerts come from sets of near-equal frames.** 57% of the alert entries point into one folder
   of game frames and 18% into one of game textures, and 94% of the pairs are inside one folder tree.
   A median image has 14 alerts and the worst 801: each frame of an animation is reported against
-  many of the others. The alerts need to be grouped or capped per set, not reviewed as pairs.
+  many of the others. The scan has kept review sets instead of pairs since then ([ADR 0008](adr/0008-yellow-review-sets.md)).

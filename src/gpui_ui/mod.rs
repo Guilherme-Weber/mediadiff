@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as QueueIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1881,6 +1881,10 @@ impl WorkspaceView {
 
         // UI poll loop: drains newly finished verdicts into workspace + SQLite session smoothly.
         cx.spawn(async move |this, cx| {
+            // Grouping takes seconds on a very large session, so the lists follow in a small part of
+            // the time only. The task below brings them up to date at the end.
+            let mut any_cat_change = false;
+            let mut next_regroup = Instant::now();
             while !done_poll.load(Ordering::Relaxed) {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
@@ -1897,17 +1901,19 @@ impl WorkspaceView {
                     .lock()
                     .map_or((0, total, String::new()), |g| g.clone());
                 let _ = this.update(cx, |view, cx| {
-                    let mut any_cat_change = false;
                     for (aid, verdict) in &batch {
                         if let Ok(changed) = view.ws.apply_ai_verdict(*aid, verdict) {
                             any_cat_change |= changed;
                         }
                     }
-                    if any_cat_change {
+                    let started = Instant::now();
+                    if any_cat_change && started >= next_regroup {
+                        any_cat_change = false;
                         view.ws.rebuild_yellow_groups_preserving_decisions();
                         // A pair may change queue, and the pending count is per queue.
                         view.refresh_cached_counts();
                         view.refresh_active_flat();
+                        next_regroup = Instant::now() + started.elapsed() * 20;
                     }
                     if tot_n > 0 && done_n > 0 {
                         let frac = (done_n as f32 / tot_n as f32).clamp(0.0, 1.0);
@@ -3080,7 +3086,7 @@ mod tests {
     use crate::format::Kind;
     use crate::groups::{GreenGroupKind, GreenMember, GreenRelation};
     use crate::session::{ReviewSession, StoredGreenGroup, StoredYellowAlert};
-    use crate::workspace::LoadedSessionData;
+    use crate::workspace::{LoadedSessionData, YellowGroups};
 
     fn make_group(id: u64, a_path: &str, b_path: &str) -> GreenGroup {
         GreenGroup {
@@ -3276,6 +3282,7 @@ mod tests {
                     roots: vec![PathBuf::from(r"F:\lib")],
                     stored_greens,
                     green_groups,
+                    yellow_groups: YellowGroups::new(&yellow_alerts),
                     yellow_alerts,
                     decisions: HashMap::new(),
                     disposed_keys: HashSet::new(),

@@ -22,6 +22,8 @@ Each sidebar tab is one queue, with its count. The command line and the reports 
 - **Similar:** related images, such as a burst, another pose, or the same scene.
 - **Ignored by AI:** pairs the optional AI review found unrelated. The tab shows up only when there are any. Nothing in it was deleted; open it to check the AI.
 
+In **Near-identical**, **Variant**, and **Similar**, a group is one image and the images paired with it directly, so the same image can be in more than one group. In a large set of near-equal images, such as animation frames, the scan keeps the groups and the closest match of every image, and only counts the other pairs ([ADR 0008](adr/0008-yellow-review-sets.md)).
+
 Files marked in one queue are disposed of only from a queue that shows them as marked. Nothing outside **Identical** enters its bulk actions.
 
 ## Reviewing and comparing images
@@ -74,6 +76,7 @@ mediadiff update [--check]
 | `--no-verify` | off | Stop after Stage 3 candidate search. |
 | `--crop-mode <off\|auto\|always>` | `off` | Batch FFT/NCC crop registration during Stage 4. |
 | `--thumb-cache-mib <n>` | `512` | RAM budget for Stage 4 thumbnails (`>= 1`). |
+| `--all-alerts` | off | Keep every Yellow pair, also those that only link two images already on review. On a large library this can be millions. |
 | `--model <file>` | auto-discover | Explicit path to `sscd_disc_mixup.onnx`. |
 | `--ep <auto\|dml\|cuda\|cpu>` | `auto` | Execution provider for SSCD embeddings. |
 | `--knn-ep <auto\|cuda\|dml\|cpu>` | `auto` | Execution provider for exact `f16` neighbor search. |

@@ -52,6 +52,7 @@ Scan options:
   --no-verify            Skip Stage 4 layered verification and grouping (Stage 1–3 only)
   --crop-mode <off|auto|always> FFT/NCC crop registration mode (default: off)
   --thumb-cache-mib <n>  Thumbnail RAM budget during verification, in MiB (default 512)
+  --all-alerts           Keep every yellow alert, also between images already on review
   --model <file>         Path to sscd_disc_mixup.onnx (auto-discovered if omitted)
   --ep <auto|dml|cuda|cpu>      Execution provider for SSCD embeddings (default: auto)
   --knn-ep <auto|cuda|dml|cpu>  Execution provider for exact f16 neighbor search (default: auto)
@@ -80,6 +81,7 @@ struct Args {
     no_verify: bool,
     crop_mode: CropMode,
     thumb_cache_mib: u64,
+    all_alerts: bool,
     model: Option<PathBuf>,
     ep: EpPreference,
     knn_ep: KnnEpPreference,
@@ -143,6 +145,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         no_verify: false,
         crop_mode: CropMode::Off,
         thumb_cache_mib: 512,
+        all_alerts: false,
         model: None,
         ep: EpPreference::Auto,
         knn_ep: KnnEpPreference::Auto,
@@ -179,6 +182,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
                 })?;
             }
             Long("thumb-cache-mib") => a.thumb_cache_mib = p.value()?.parse()?,
+            Long("all-alerts") => a.all_alerts = true,
             Long("model") => a.model = Some(p.value()?.into()),
             Long("ep") => {
                 let raw = p.value()?.string()?;
@@ -452,6 +456,7 @@ fn scan(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
             thumb_budget_bytes: budget,
             ..VerifyOptions::default()
         },
+        all_alerts: args.all_alerts,
         allow_drive_root: args.allow_drive_root,
     };
     // Pre-validate before registering Ctrl+C or printing banners.
@@ -647,7 +652,7 @@ fn print_summary(r: &ScanReport, elapsed: Duration, cache: &Path) {
         let g_extra: u64 = r.green_groups.iter().map(GreenGroup::extra_copies).sum();
         let g_bytes: u64 = r.green_groups.iter().map(GreenGroup::extra_bytes).sum();
         println!(
-            "Stage 4: {} verified ({} green [{} same-px, {} reenc], {} yellow [{} edited, {} similar], {} diff; {} thumbs, {} native-hash) -> {} green groups ({g_extra} extra, {:.1} MiB), {} yellow alerts",
+            "Stage 4: {} verified ({} green [{} same-px, {} reenc], {} yellow [{} edited, {} similar], {} diff; {} thumbs, {} native-hash) -> {} green groups ({g_extra} extra, {:.1} MiB), {} yellow alerts ({} more only link images already on review)",
             v.candidates_in,
             v.green_same_pixels + v.green_reencoded,
             v.green_same_pixels,
@@ -660,7 +665,8 @@ fn print_summary(r: &ScanReport, elapsed: Duration, cache: &Path) {
             v.native_hashes_computed,
             r.green_groups.len(),
             mib(g_bytes),
-            r.yellow_alerts.len()
+            r.yellow_alerts.len(),
+            s.groups.yellow_omitted
         );
     }
     println!(

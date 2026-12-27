@@ -16,11 +16,13 @@ Cada aba lateral é uma fila, com sua contagem. A linha de comando e os relatór
 - **Iguais:** duplicatas confirmadas aptas a ações em massa, ordenadas primeiro por certeza (`Exata`, depois `Mesmos pixels`, depois `Re-codificada`) e depois por espaço recuperável:
   - **Exata:** arquivos idênticos byte a byte (mesmo hash `BLAKE3`) em caminhos diferentes.
   - **Mesmos pixels:** bytes diferentes, mas todos os pixels RGBA nativos batem bit a bit após orientação EXIF, com atributos compatíveis (por exemplo, PNG vs BMP ou JPEG sem metadados).
-  - **Re-codificada:** imagens visualmente idênticas aprovadas na verificação Oklab com micro-alinhamento (`cell_err <= 0,0206`, `cell_bias <= 0,00276`) e atributos compatíveis.
+  - **Re-codificada:** imagens visualmente idênticas aprovadas na verificação Oklab com micro-alinhamento (`cell_err <= 0,0206`, `cell_bias <= 0,00276`, ponto mais diferente abaixo de `0,16`) e atributos compatíveis. Uma mudança pequena e forte, como outra expressão no mesmo desenho, manda o par para **Variante**.
 - **Quase igual:** nenhuma diferença visível ou quase nenhuma, mas sem prova suficiente para **Iguais**, ou bloqueada por atributo (contagem de quadros diferente, canal alfa, mais de 8 bits, HDR ou perfil de cor não-sRGB).
 - **Variante:** a mesma imagem editada: recortada, rotacionada, espelhada, com outra cor, com marca d'água ou com uma mudança local.
 - **Semelhante:** imagens relacionadas, como uma sequência de fotos, outra pose ou a mesma cena.
 - **Ignorado pela IA:** pares que a revisão opcional por IA considerou sem relação. A aba só aparece quando há algum. Nada nela foi apagado; abra-a para conferir a IA.
+
+Em **Quase igual**, **Variante** e **Semelhante**, um grupo é uma imagem e as que formam par direto com ela; por isso, a mesma imagem pode estar em mais de um grupo. Em um conjunto grande de imagens quase iguais, como quadros de animação, a varredura guarda os grupos e a correspondência mais próxima de cada imagem, e só conta os outros pares ([ADR 0008](../adr/0008-yellow-review-sets.md)).
 
 Arquivos marcados em uma fila só são descartados a partir de uma fila que os mostra marcados. Nada fora de **Iguais** entra nas ações em massa dela.
 
@@ -74,6 +76,7 @@ mediadiff update [--check]
 | `--no-verify` | desligado | Para após busca de candidatos (Etapa 3). |
 | `--crop-mode <off\|auto\|always>` | `off` | Registro de recorte FFT/NCC em lote na Etapa 4. |
 | `--thumb-cache-mib <n>` | `512` | Teto de RAM para miniaturas na Etapa 4 (`>= 1`). |
+| `--all-alerts` | desligado | Guarda todos os pares amarelos, inclusive os que só ligam duas imagens que já estão em revisão. Em uma biblioteca grande podem ser milhões. |
 | `--model <arquivo>` | autodescoberta | Caminho explícito para `sscd_disc_mixup.onnx`. |
 | `--ep <auto\|dml\|cuda\|cpu>` | `auto` | Provedor de execução para embeddings SSCD. |
 | `--knn-ep <auto\|cuda\|dml\|cpu>` | `auto` | Provedor de execução para busca exata `f16`. |

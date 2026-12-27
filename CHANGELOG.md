@@ -3,6 +3,21 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- `mediadiff scan --all-alerts` keeps every Yellow pair, as earlier versions did.
+
+### Changed
+
+- **Far fewer groups to review in large sets of near-equal images ([ADR 0008](docs/adr/0008-yellow-review-sets.md)).** The scan keeps the review groups and the closest match of every image, and only counts the pairs that link two images already on review. On a library of 1.17M images, the queues go from 3.7M groups to 284k, and no image leaves the review. It applies to new scans.
+
+### Fixed
+
+- **A review session with millions of pairs could take hours to open (`src/sets.rs`, `src/workspace.rs`).** Grouping is now fast and runs in the background, and marking a file no longer searches every group.
+- **Saved marks in Near-identical, Variant, and Similar could be lost or counted in the wrong queue when the groups changed, for example after an AI review.** They now follow the file.
+
 ## [1.4.2] - 2026-12-27
 
 ### Changed

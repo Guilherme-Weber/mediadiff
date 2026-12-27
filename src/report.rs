@@ -65,6 +65,7 @@ struct Summary {
     green_extra_copies: u64,
     green_extra_bytes: u64,
     yellow_alerts: u64,
+    yellow_omitted: u64,
     verified_pairs: u64,
     verified_green: u64,
     verified_yellow: u64,
@@ -237,6 +238,7 @@ pub fn write_json(out: impl Write, r: &ScanReport, roots: &[PathBuf]) -> io::Res
                 .map(crate::groups::GreenGroup::extra_bytes)
                 .sum(),
             yellow_alerts: r.yellow_alerts.len() as u64,
+            yellow_omitted: r.stats.groups.yellow_omitted,
             verified_pairs: r.stats.verify.candidates_in,
             verified_green: r.stats.verify.green_same_pixels + r.stats.verify.green_reencoded,
             verified_yellow: r.stats.verify.yellow_edited + r.stats.verify.yellow_similar,
