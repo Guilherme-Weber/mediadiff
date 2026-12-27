@@ -23,3 +23,4 @@ Updated: 2026-12-27 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 - [x] Stages 2 to 4 on the full 1.17M-image library: 5 h 38 min, 13.4 GiB of memory at most ([full-library-scan.md](full-library-scan.md)).
 - [ ] That scan gives 8.08M yellow alerts, mostly between frames of the same animation or texture set. Group or cap them per set so that a large library can be reviewed.
 - [ ] Verification is 75% of that scan. It decodes each thumbnail about 8 times and leaves most threads idle in the last 20 minutes. Measure a larger `--thumb-cache-mib` and a better split of the last batches.
+- [ ] Remove the `RUSTSEC-2026-0724` exception (`zbus`, Linux-only, not in the Windows build) from `.cargo/audit.toml` once no `zbus` older than 6.9.0 is in `Cargo.lock`. Version 5 comes from `atspi` through `gpui-kit` and has no fix yet.

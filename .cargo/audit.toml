@@ -13,4 +13,8 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant 5.15.1 <- gpui_platform_linux / accesskit_unix (Linux-only)
     "RUSTSEC-2026-0371", # zbus_names 4.3.5 <- gpui_platform_linux / accesskit_unix (Linux-only)
     "RUSTSEC-2026-0372", # zvariant_derive 5.15.1 <- gpui_platform_linux / accesskit_unix (Linux-only)
+    # A vulnerability (medium), not `unmaintained`: zbus 5.19.0 and 6.6.0 talk to D-Bus on Linux only,
+    # and the Windows build has neither (`cargo tree -i zbus@<version> --target x86_64-pc-windows-msvc`
+    # is empty). Fixed in 6.9.0; no fix for 5.x. Remove once no zbus older than 6.9.0 is locked.
+    "RUSTSEC-2026-0724",
 ]
