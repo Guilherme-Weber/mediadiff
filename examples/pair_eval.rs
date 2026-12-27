@@ -19,7 +19,7 @@ use std::time::Instant;
 use mediadiff::ai::{AiConfig, AiPairMode, classify_pair};
 use mediadiff::i18n::Lang;
 use mediadiff::session::{ReviewSession, YellowCategory};
-use mediadiff::verify::{PairInput, VerifyOptions, verify_pair};
+use mediadiff::verify::{PairInput, VerifyOptions, geom, verify_pair};
 use mediadiff::{decode, format};
 use serde_json::{Value, json};
 
@@ -39,7 +39,7 @@ fn targets(session: &str) -> Res<()> {
         let row = json!({
             "id": al.id, "mode": mode, "queue": al.base_category().label(), "a": al.rep_a, "b": al.rep_b, "class": al.class,
             "sscd": al.sscd_cosine, "phash8": al.phash_best8, "orient": al.orient,
-            "geom": al.geom_inliers, "grad": al.frame_grad_cos, "cell_err": al.cell_err,
+            "geom": al.geom_inliers, "same": al.geom_same, "grad": al.frame_grad_cos, "cell_err": al.cell_err,
         });
         writeln!(out, "{row}")?;
     }
@@ -94,7 +94,12 @@ fn measure(row: &mut Value) -> Result<(), String> {
     row["ar_log"] = v.ar_log.into();
     row["tiny"] = v.tiny.into();
     row["phash8"] = v.phash_best8.into();
-    row["geom"] = v.geom.map(|g| g.inliers).into();
+    let (ta, tb) = (&a.thumbs[0], &b.thumbs[0]);
+    let geom = v.geom.or_else(|| geom::verify_geometry(ta, tb));
+    row["geom"] = geom.map(|g| g.inliers).into();
+    if let Some(g) = geom {
+        row["same"] = geom::overlap_same(ta, tb, &g).into();
+    }
     if let Some(f) = v.frame {
         row["frame"] = json!({
             "mean": f.mean, "p99": f.p99, "max": f.max, "cell_err": f.cell_err,

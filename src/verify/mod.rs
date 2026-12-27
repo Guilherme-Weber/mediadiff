@@ -1647,11 +1647,22 @@ pub(crate) fn verify_pair_cached(
                 owned_b = geom::extract_keypoints(&tb0_rot);
                 &owned_b
             };
-            geom::match_keypoints(ka, kb)
+            let mut found = geom::match_keypoints(ka, kb);
+            // Few points can come from a shared frame, logo or template: look at the pixels too.
+            let aligned = frame_metrics.is_some_and(|m| m.cell_err <= 0.20 || m.grad_cos >= 0.50);
+            if let Some(g) = found.as_mut()
+                && g.is_confirmed()
+                && g.inliers < geom::STRONG_GEOM_INLIERS
+                && orient == 0
+                && !aligned
+            {
+                g.same = geom::overlap_same(ta0, tb0, g);
+            }
+            found
         } else {
             None
         };
-        let geom_confirmed = geom.is_some_and(GeomMatch::is_confirmed);
+        let geom_confirmed = geom.is_some_and(|g| g.is_confirmed() && !g.differs());
         let high_sscd_fallback = input
             .sscd_cosine
             .is_some_and(|c| c >= DEFAULT_VARIANT_SSCD_FALLBACK);

@@ -5,6 +5,10 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- **Fewer different pictures in Variant because of a shared frame, logo, or menu ([ADR 0006](docs/adr/0006-weak-geometry-needs-matching-pixels.md)).** A match with few points now also compares the area the two images share, and goes to Similar when most of it differs. On 80 new labeled pairs of this kind, the right ones went from 24 to 44 without AI review and from 47 to 52 with it, with no variant lost. It applies to new scans; saved sessions do not change.
+
 ### Fixed
 
 - **The AI review summary could count more unrelated pairs than the "Ignored by AI" tab shows (`src/gpui_ui/mod.rs`, `src/workspace.rs`).** It counted the model's answers, also when the app keeps the pair in Similar. It now counts the tab where each pair ended up, and the progress line no longer replaces the summary when the review ends.

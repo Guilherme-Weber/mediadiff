@@ -8,4 +8,5 @@ Each record captures a measured technical choice, rejected alternatives, and the
 | [0002](0002-ui-gpui.md) | Migrate the desktop UI from Slint to GPUI Kit | Accepted | 2026-12-16 |
 | [0003](0003-local-vlm-review.md) | Optional local VLM review for Yellow alerts via OpenAI-compatible HTTP | Accepted; model choice superseded by 0004, 40-inlier lock by 0005 | 2026-12-18 |
 | [0004](0004-default-vlm-model.md) | Qwen3.5-9B is the default local VLM | Accepted | 2026-12-22 |
-| [0005](0005-vlm-reviews-geometry-only-variants.md) | The VLM may review Variants matched only by geometry, except crops | Accepted | 2026-12-22 |
+| [0005](0005-vlm-reviews-geometry-only-variants.md) | The VLM may review Variants matched only by geometry, except crops | Accepted; narrowed by 0006 | 2026-12-22 |
+| [0006](0006-weak-geometry-needs-matching-pixels.md) | A weak geometric match must also match in pixels | Accepted | 2026-12-27 |
