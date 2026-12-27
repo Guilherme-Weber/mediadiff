@@ -164,6 +164,7 @@ fn real_disk_scan_session_folder_preview_move_collision_and_undo() {
                 crop_mode: CropMode::Off,
                 ..VerifyOptions::default()
             },
+            all_alerts: false,
         }),
         batch: 100,
         cancel: &cancel,

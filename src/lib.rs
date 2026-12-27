@@ -30,6 +30,7 @@ pub mod recycle;
 pub mod report;
 pub mod scan;
 pub mod session;
+pub mod sets;
 pub mod simd;
 #[cfg(test)]
 mod testdir;

@@ -20,7 +20,7 @@ Folders (read-only)
      SSCD 288x288 letterbox (DirectML / CUDA-fp32 / CPU)
      Pure-Rust ONNX f16 GPU top-k + exact f32 CPU re-score + CSLS + pHash8 union
   │
-  ▼  Stage 4: verify/{mod.rs, crop.rs, driver.rs} + groups.rs
+  ▼  Stage 4: verify/{mod.rs, crop.rs, driver.rs} + groups.rs + sets.rs
      Full 8/8 JPEG decode (<= 64 MP), +-1 px micro-aligned Oklab cell_err/cell_bias
      Dual black/white alpha check, < 64 px native branch, optional 2D FFT/NCC crop
      Non-chaining star GreenGroups (Exact -> SamePixels -> Reencoded) + YellowAlerts

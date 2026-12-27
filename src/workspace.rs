@@ -4,7 +4,7 @@
 //! confirmation, action execution and undo, preview caching, and scan-job configuration behind a
 //! framework-free interface so CLI, unit tests, Miri, and fuzz targets remain independent of GPUI.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,7 @@ use crate::session::{
     self, AutoSelectRule, Decision, FolderPairSummary, FolderRulePreview, ReviewSession,
     SessionBatch, StoredGreenGroup, StoredYellowAlert, YELLOW_DECISION_TAG, YellowCategory,
 };
+use crate::sets;
 use crate::verify::{self, CropMatch, CropMode, VerifyOptions};
 
 /// Launch options for the GPUI desktop review UI.
@@ -90,6 +91,7 @@ pub struct LoadedSessionData {
     pub stored_greens: Vec<StoredGreenGroup>,
     pub green_groups: Vec<GreenGroup>,
     pub yellow_alerts: Vec<StoredYellowAlert>,
+    pub yellow_groups: YellowGroups,
     pub decisions: HashMap<(u64, String), Decision>,
     pub disposed_keys: HashSet<String>,
     pub folder_pairs: Vec<FolderPairSummary>,
@@ -145,6 +147,48 @@ pub struct YellowGroup {
     pub reviewed: bool,
 }
 
+/// The review groups of [`build_yellow_groups`], with an index of the groups each file is in: on a
+/// large library they are too many to search on every click.
+#[derive(Debug, Default)]
+pub struct YellowGroups {
+    list: Vec<YellowGroup>,
+    by_path: HashMap<String, Vec<u32>>,
+}
+
+impl YellowGroups {
+    #[must_use]
+    pub fn new(alerts: &[StoredYellowAlert]) -> Self {
+        let list = build_yellow_groups(alerts);
+        let mut by_path: HashMap<String, Vec<u32>> = HashMap::new();
+        for (gi, g) in list.iter().enumerate() {
+            for m in &g.members {
+                let groups = by_path.entry(path_key(&m.path)).or_default();
+                if groups.last() != Some(&(gi as u32)) {
+                    groups.push(gi as u32);
+                }
+            }
+        }
+        Self { list, by_path }
+    }
+
+    /// The groups with the file `pk` (a [`path_key`]).
+    fn with(&self, pk: &str) -> impl Iterator<Item = &YellowGroup> {
+        self.by_path
+            .get(pk)
+            .into_iter()
+            .flatten()
+            .map(|&gi| &self.list[gi as usize])
+    }
+}
+
+impl std::ops::Deref for YellowGroups {
+    type Target = [YellowGroup];
+
+    fn deref(&self) -> &[YellowGroup] {
+        &self.list
+    }
+}
+
 /// Active comparison pair metadata for either the Green Groups or Yellow Alerts tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivePairInfo {
@@ -168,7 +212,7 @@ pub struct ReviewWorkspace {
     pub stored_greens: Vec<StoredGreenGroup>,
     pub green_groups: Vec<GreenGroup>,
     pub yellow_alerts: Vec<StoredYellowAlert>,
-    pub yellow_groups: Vec<YellowGroup>,
+    pub yellow_groups: YellowGroups,
     pub yellow_filter: Option<YellowCategory>,
     pub filtered_yellow_indices: Vec<usize>,
     /// Green group Keep/Discard decisions keyed by `(green_group_id, path_key)`.
@@ -221,7 +265,7 @@ impl ReviewWorkspace {
             stored_greens: Vec::new(),
             green_groups: Vec::new(),
             yellow_alerts: Vec::new(),
-            yellow_groups: Vec::new(),
+            yellow_groups: YellowGroups::default(),
             yellow_filter: None,
             filtered_yellow_indices: Vec::new(),
             decisions: HashMap::new(),
@@ -349,6 +393,7 @@ impl ReviewWorkspace {
                 crop_mode: CropMode::Off,
                 ..VerifyOptions::default()
             },
+            all_alerts: false,
             allow_drive_root: false,
         }
     }
@@ -376,18 +421,32 @@ impl ReviewWorkspace {
         self.stored_greens = data.stored_greens;
         self.green_groups = data.green_groups;
         self.yellow_alerts = data.yellow_alerts;
-        self.yellow_groups = build_yellow_groups(&self.yellow_alerts);
+        self.yellow_groups = data.yellow_groups;
         // Before the sync below, which must not count a disposed copy as a survivor.
         self.disposed_keys = data.disposed_keys;
         self.decisions.clear();
         self.yellow_decisions.clear();
+        let mut yellow_saved = Vec::new();
+        let mut moved = Vec::new();
         for ((gid, pk), dec) in data.decisions {
             if gid >= YELLOW_DECISION_TAG {
-                self.yellow_decisions
-                    .insert((gid & !YELLOW_DECISION_TAG, pk), dec);
+                yellow_saved.push((gid & !YELLOW_DECISION_TAG, pk, dec));
             } else {
                 self.decisions.insert((gid, pk), dec);
             }
+        }
+        // Group numbers change with the AI verdicts and with the grouping of another version: a mark
+        // whose group no longer has the file goes to the groups that do.
+        for (gid, pk, dec) in yellow_saved {
+            let ids: Vec<u64> = self.yellow_groups.with(&pk).map(|g| g.id).collect();
+            if ids.contains(&gid) {
+                self.yellow_decisions.insert((gid, pk), dec);
+            } else {
+                moved.extend(ids.into_iter().map(|id| ((id, pk.clone()), dec)));
+            }
+        }
+        for (key, dec) in moved {
+            self.yellow_decisions.entry(key).or_insert(dec);
         }
         // Sync any persisted Yellow `Discard` across all Yellow groups sharing the same file path
         // so cross-group marks stay consistent when reopening a saved session.
@@ -398,19 +457,17 @@ impl ReviewWorkspace {
             .map(|((_, pk), _)| pk.clone())
             .collect();
         for pk in persisted_discards {
-            for g in &self.yellow_groups {
-                if g.members.iter().any(|m| path_key(&m.path) == pk) {
-                    let has_other_survivor = g.members.iter().any(|m| {
-                        let sk = path_key(&m.path);
-                        sk != pk
-                            && !self.disposed_keys.contains(&sk)
-                            && self.yellow_decisions.get(&(g.id, sk)).copied()
-                                != Some(Decision::Discard)
-                    });
-                    if has_other_survivor {
-                        self.yellow_decisions
-                            .insert((g.id, pk.clone()), Decision::Discard);
-                    }
+            for g in self.yellow_groups.with(&pk) {
+                let has_other_survivor = g.members.iter().any(|m| {
+                    let sk = path_key(&m.path);
+                    sk != pk
+                        && !self.disposed_keys.contains(&sk)
+                        && self.yellow_decisions.get(&(g.id, sk)).copied()
+                            != Some(Decision::Discard)
+                });
+                if has_other_survivor {
+                    self.yellow_decisions
+                        .insert((g.id, pk.clone()), Decision::Discard);
                 }
             }
         }
@@ -467,7 +524,7 @@ impl ReviewWorkspace {
     #[must_use]
     pub fn yellow_category_counts(&self) -> [usize; 4] {
         let mut counts = [0usize; 4];
-        for g in &self.yellow_groups {
+        for g in self.yellow_groups.iter() {
             match g.category {
                 YellowCategory::NearIdentical => counts[0] += 1,
                 YellowCategory::Variant => counts[1] += 1,
@@ -517,23 +574,13 @@ impl ReviewWorkspace {
     /// Returns `(discard_file_count, discard_bytes)` of the live copies marked in the open queue.
     #[must_use]
     pub fn pending_yellow_discard_counts(&self) -> (u64, u64) {
-        let discards = self.open_queue_discard_keys();
-        let mut seen = HashSet::new();
         let mut files = 0u64;
         let mut bytes = 0u64;
-        for g in &self.yellow_groups {
-            for m in &g.members {
-                let pk = path_key(&m.path);
-                if discards.contains(&pk) && seen.insert(pk.clone()) {
-                    files += 1;
-                    let sz = self
-                        .file_size_cache
-                        .get(&pk)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(0);
-                    bytes = bytes.saturating_add(sz);
-                }
+        for pk in self.open_queue_discard_keys() {
+            if self.yellow_groups.by_path.contains_key(&pk) {
+                files += 1;
+                let sz = self.file_size_cache.get(&pk).copied().flatten();
+                bytes = bytes.saturating_add(sz.unwrap_or(0));
             }
         }
         (files, bytes)
@@ -802,10 +849,7 @@ impl ReviewWorkspace {
             // Check survivor invariant across EVERY Yellow group containing `target_key` (counting
             // both Yellow and Green pending discards) so marking a file for removal in one category
             // can never silently wipe out the last surviving copy in another group.
-            for g in &self.yellow_groups {
-                if !g.members.iter().any(|m| path_key(&m.path) == target_key) {
-                    continue;
-                }
+            for g in self.yellow_groups.with(&target_key) {
                 let would_survive = g.members.iter().any(|m| {
                     let sk = path_key(&m.path);
                     if sk == target_key
@@ -853,7 +897,7 @@ impl ReviewWorkspace {
             Decision::Discard => {
                 // Propagate `Discard` to every Yellow group containing this physical path so the
                 // user immediately sees it marked for removal in all categories.
-                for g in &self.yellow_groups {
+                for g in self.yellow_groups.with(&target_key) {
                     if let Some(m) = g.members.iter().find(|m| path_key(&m.path) == target_key) {
                         rows.push((
                             g.id | YELLOW_DECISION_TAG,
@@ -870,7 +914,7 @@ impl ReviewWorkspace {
                     Decision::Keep,
                 ));
                 // Clear conflicting `Discard` marks on the same path in other Yellow groups.
-                for g in &self.yellow_groups {
+                for g in self.yellow_groups.with(&target_key) {
                     if g.id != gid
                         && self
                             .yellow_decisions
@@ -889,7 +933,7 @@ impl ReviewWorkspace {
             }
             Decision::Undecided => {
                 if prev == Decision::Discard {
-                    for g in &self.yellow_groups {
+                    for g in self.yellow_groups.with(&target_key) {
                         if self
                             .yellow_decisions
                             .get(&(g.id, target_key.clone()))
@@ -939,11 +983,11 @@ impl ReviewWorkspace {
         let Some(&gi) = self.filtered_yellow_indices.get(fi) else {
             return Ok(false);
         };
-        let Some(yg) = self.yellow_groups.get_mut(gi) else {
+        let Some(yg) = self.yellow_groups.list.get_mut(gi) else {
             return Ok(false);
         };
         let next = !yg.reviewed;
-        let alert_ids = yg.alert_ids.clone();
+        let alert_ids: HashSet<u64> = yg.alert_ids.iter().copied().collect();
         if let Some(sess) = &mut self.session {
             for &aid in &alert_ids {
                 sess.set_alert_reviewed(aid, next)
@@ -987,7 +1031,7 @@ impl ReviewWorkspace {
     pub fn uncached_yellow_category_paths(&self, category: YellowCategory) -> Vec<PathBuf> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for g in &self.yellow_groups {
+        for g in self.yellow_groups.iter() {
             if g.category != category {
                 continue;
             }
@@ -1024,7 +1068,7 @@ impl ReviewWorkspace {
         let mut affected_groups = 0usize;
         let mut discarded = 0usize;
 
-        for g in &self.yellow_groups {
+        for g in self.yellow_groups.iter() {
             if g.category != category {
                 continue;
             }
@@ -1079,10 +1123,7 @@ impl ReviewWorkspace {
                 let pk = path_key(&m.path);
                 let safe_to_discard = i != best_idx
                     && !kept_keys.contains(&pk)
-                    && self.yellow_groups.iter().all(|og| {
-                        if !og.members.iter().any(|om| path_key(&om.path) == pk) {
-                            return true;
-                        }
+                    && self.yellow_groups.with(&pk).all(|og| {
                         og.members.iter().any(|om| {
                             let sk = path_key(&om.path);
                             sk != pk
@@ -1103,7 +1144,7 @@ impl ReviewWorkspace {
                 if dec == Decision::Discard {
                     // Propagate `Discard` to any other Yellow group sharing `pk` so the user
                     // sees it marked consistently everywhere.
-                    for og in &self.yellow_groups {
+                    for og in self.yellow_groups.with(&pk) {
                         if og.id != g.id
                             && let Some(om) = og.members.iter().find(|om| path_key(&om.path) == pk)
                         {
@@ -1124,7 +1165,7 @@ impl ReviewWorkspace {
         // Clear an older `Discard` of a kept file in other groups, as a manual `Keep` does. These
         // rows come first, so the choices above win.
         let mut all_rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
-        for g in &self.yellow_groups {
+        for g in self.yellow_groups.iter() {
             for m in &g.members {
                 let pk = path_key(&m.path);
                 if kept_keys.contains(&pk)
@@ -1200,7 +1241,7 @@ impl ReviewWorkspace {
             .collect();
         let mut rows: Vec<(u64, PathBuf, Decision)> = Vec::new();
         let mut cleared_discards: HashSet<String> = HashSet::new();
-        for g in &self.yellow_groups {
+        for g in self.yellow_groups.iter() {
             if !target_gids.contains(&g.id) {
                 continue;
             }
@@ -1220,7 +1261,7 @@ impl ReviewWorkspace {
         }
         // Also clear synced `Discard` marks for those paths in other Yellow groups.
         if !cleared_discards.is_empty() {
-            for g in &self.yellow_groups {
+            for g in self.yellow_groups.iter() {
                 if target_gids.contains(&g.id) {
                     continue;
                 }
@@ -1354,8 +1395,16 @@ impl ReviewWorkspace {
                 "No files marked for disposal in this queue.".into()
             });
         }
+        // The other groups lose nothing, and on a large library reading their file sizes takes long.
+        let affected: BTreeSet<u32> = discards
+            .iter()
+            .filter_map(|pk| self.yellow_groups.by_path.get(pk))
+            .flatten()
+            .copied()
+            .collect();
         let mut live_groups = Vec::new();
-        for g in &self.yellow_groups {
+        for gi in affected {
+            let g = &self.yellow_groups[gi as usize];
             let mut copies = Vec::new();
             for m in &g.members {
                 let pk = path_key(&m.path);
@@ -1685,9 +1734,9 @@ impl ReviewWorkspace {
             .filter(|&(_, &d)| d == Decision::Keep)
             .map(|((_, pk), _)| pk.clone())
             .collect();
-        self.yellow_groups = build_yellow_groups(&self.yellow_alerts);
+        self.yellow_groups = YellowGroups::new(&self.yellow_alerts);
         let mut rebuilt = HashMap::new();
-        for g in &self.yellow_groups {
+        for g in self.yellow_groups.iter() {
             for m in &g.members {
                 let pk = path_key(&m.path);
                 if discard_pks.contains(&pk) {
@@ -1922,98 +1971,58 @@ impl ReviewWorkspace {
 
 /// Groups pairwise [`StoredYellowAlert`]s into deterministic, non-chaining multi-image star groups
 /// per [`YellowCategory`] so artwork variant families (e.g. `v1`, `v2`, `v3`, `v4`) appear as one
-/// multi-copy group while guaranteeing zero alerts are lost.
+/// multi-copy group while guaranteeing zero alerts are lost. An image can be in more than one group.
 #[must_use]
 pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
-    if alerts.is_empty() {
-        return Vec::new();
-    }
     let mut groups: Vec<YellowGroup> = Vec::new();
 
     // Cluster within each YellowCategory so NearIdentical, Variant, Similar, and AI-filtered
     // Unrelated stay cleanly separated for filtering and review.
-    for cat in [
+    let mut queues: [Vec<&StoredYellowAlert>; 4] = Default::default();
+    for al in alerts {
+        if al.hash_a_hex != al.hash_b_hex {
+            queues[al.category() as usize].push(al);
+        }
+    }
+    // Strongest first: the order of the members of a group.
+    for queue in &mut queues {
+        let cos = |al: &StoredYellowAlert| al.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
+        queue.sort_by(|a, b| cos(b).total_cmp(&cos(a)));
+    }
+    for (cat, queue) in [
         YellowCategory::NearIdentical,
         YellowCategory::Variant,
         YellowCategory::Similar,
         YellowCategory::Unrelated,
-    ] {
-        let cat_alerts: Vec<&StoredYellowAlert> =
-            alerts.iter().filter(|a| a.category() == cat).collect();
-        if cat_alerts.is_empty() {
-            continue;
-        }
-
-        // Build adjacency list per content hash within this category.
-        let mut deg: HashMap<&str, usize> = HashMap::new();
-        let mut path_for_hash: HashMap<&str, &Path> = HashMap::new();
-        let mut adj: HashMap<&str, Vec<&StoredYellowAlert>> = HashMap::new();
-        for &al in &cat_alerts {
-            *deg.entry(al.hash_a_hex.as_str()).or_insert(0) += 1;
-            *deg.entry(al.hash_b_hex.as_str()).or_insert(0) += 1;
-            path_for_hash
-                .entry(al.hash_a_hex.as_str())
-                .or_insert(al.rep_a.as_path());
-            path_for_hash
-                .entry(al.hash_b_hex.as_str())
-                .or_insert(al.rep_b.as_path());
-            adj.entry(al.hash_a_hex.as_str()).or_default().push(al);
-            adj.entry(al.hash_b_hex.as_str()).or_default().push(al);
-        }
-
-        // Order candidate anchors by descending degree, then canonical path key & hash.
-        let mut nodes: Vec<&str> = deg.keys().copied().collect();
-        nodes.sort_by(|a, b| {
-            deg[b]
-                .cmp(&deg[a])
-                .then_with(|| path_key(path_for_hash[a]).cmp(&path_key(path_for_hash[b])))
-                .then_with(|| a.cmp(b))
-        });
-
-        let mut assigned_nodes: HashSet<&str> = HashSet::new();
-        let mut covered_alerts: HashSet<u64> = HashSet::new();
-
-        for anchor in nodes {
-            if assigned_nodes.contains(anchor) {
-                continue;
-            }
-            let Some(edges) = adj.get(anchor) else {
-                continue;
-            };
-            let mut members = Vec::new();
-            let mut alert_ids = Vec::new();
-            let mut all_reviewed = true;
-
-            // Collect all unassigned direct neighbors of `anchor` (no transitive chaining).
-            let mut direct: Vec<(&str, &Path, &StoredYellowAlert)> = Vec::new();
-            let mut seen_nb: HashSet<&str> = HashSet::new();
-            for &al in edges {
-                let (other_h, other_p) = if al.hash_a_hex == anchor {
-                    (al.hash_b_hex.as_str(), al.rep_b.as_path())
+    ]
+    .into_iter()
+    .zip(&queues)
+    {
+        let ids = sets::number(queue.iter().flat_map(|al| {
+            [
+                (al.hash_a_hex.as_str(), al.rep_a.as_path()),
+                (al.hash_b_hex.as_str(), al.rep_b.as_path()),
+            ]
+        }));
+        let pairs: Vec<(u32, u32)> = queue
+            .iter()
+            .map(|al| (ids[al.hash_a_hex.as_str()], ids[al.hash_b_hex.as_str()]))
+            .collect();
+        for star in sets::stars(ids.len(), &pairs, true) {
+            let ends = |e: u32| {
+                let al = queue[e as usize];
+                let a = (&al.hash_a_hex, &al.rep_a);
+                let b = (&al.hash_b_hex, &al.rep_b);
+                if pairs[e as usize].0 == star.anchor {
+                    (a, b, al)
                 } else {
-                    (al.hash_a_hex.as_str(), al.rep_a.as_path())
-                };
-                if other_h == anchor || assigned_nodes.contains(other_h) || !seen_nb.insert(other_h)
-                {
-                    continue;
+                    (b, a, al)
                 }
-                direct.push((other_h, other_p, al));
-            }
-            if direct.is_empty() {
-                continue;
-            }
-            direct.sort_by(|x, y| {
-                let cx = x.2.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
-                let cy = y.2.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
-                cy.total_cmp(&cx)
-                    .then_with(|| path_key(x.1).cmp(&path_key(y.1)))
-                    .then_with(|| x.0.cmp(y.0))
-            });
-
-            assigned_nodes.insert(anchor);
-            members.push(YellowGroupMember {
-                content_hash_hex: anchor.to_owned(),
-                path: path_for_hash[anchor].to_path_buf(),
+            };
+            let (anchor, _, _) = ends(star.edges[0]);
+            let mut members = vec![YellowGroupMember {
+                content_hash_hex: anchor.0.clone(),
+                path: anchor.1.clone(),
                 alert_id: None,
                 category: cat,
                 orient: 0,
@@ -2021,12 +2030,9 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
                 sscd_cosine: None,
                 cell_err: None,
                 cell_bias: None,
-            });
-            for (oh, op, al) in direct {
-                assigned_nodes.insert(oh);
-                covered_alerts.insert(al.id);
-                alert_ids.push(al.id);
-                all_reviewed &= al.reviewed;
+            }];
+            for &e in &star.edges {
+                let (_, (hash, path), al) = ends(e);
                 let mut reasons = Vec::with_capacity(al.reasons.len() + 1);
                 if let Some(ai_r) = &al.ai_reason
                     && !ai_r.is_empty()
@@ -2036,8 +2042,8 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
                 }
                 reasons.extend(al.reasons.iter().cloned());
                 members.push(YellowGroupMember {
-                    content_hash_hex: oh.to_owned(),
-                    path: op.to_path_buf(),
+                    content_hash_hex: hash.clone(),
+                    path: path.clone(),
                     alert_id: Some(al.id),
                     category: cat,
                     orient: al.orient,
@@ -2047,71 +2053,18 @@ pub fn build_yellow_groups(alerts: &[StoredYellowAlert]) -> Vec<YellowGroup> {
                     cell_bias: al.cell_bias,
                 });
             }
-            // Mark intra-star edges as covered too so no redundant 2-item duplicate is emitted.
-            let star_set: HashSet<&str> = members
+            let shown: Vec<&StoredYellowAlert> = star
+                .edges
                 .iter()
-                .map(|m| m.content_hash_hex.as_str())
+                .chain(&star.inner)
+                .map(|&e| queue[e as usize])
                 .collect();
-            for &al in &cat_alerts {
-                if star_set.contains(al.hash_a_hex.as_str())
-                    && star_set.contains(al.hash_b_hex.as_str())
-                    && covered_alerts.insert(al.id)
-                {
-                    alert_ids.push(al.id);
-                    all_reviewed &= al.reviewed;
-                }
-            }
             groups.push(YellowGroup {
                 id: 0,
                 category: cat,
-                alert_ids,
+                alert_ids: shown.iter().map(|al| al.id).collect(),
                 members,
-                reviewed: all_reviewed,
-            });
-        }
-
-        // Preserve any cross-star edge as a 2-member group so zero alerts are silently lost.
-        for &al in &cat_alerts {
-            if covered_alerts.contains(&al.id) {
-                continue;
-            }
-            let mut edge_reasons = Vec::with_capacity(al.reasons.len() + 1);
-            if let Some(ai_r) = &al.ai_reason
-                && !ai_r.is_empty()
-            {
-                let pct = (al.ai_confidence.unwrap_or(0.0) * 100.0).round() as u32;
-                edge_reasons.push(format!("[AI {pct}%] {ai_r}"));
-            }
-            edge_reasons.extend(al.reasons.iter().cloned());
-            groups.push(YellowGroup {
-                id: 0,
-                category: cat,
-                alert_ids: vec![al.id],
-                members: vec![
-                    YellowGroupMember {
-                        content_hash_hex: al.hash_a_hex.clone(),
-                        path: al.rep_a.clone(),
-                        alert_id: None,
-                        category: cat,
-                        orient: 0,
-                        reasons: Vec::new(),
-                        sscd_cosine: None,
-                        cell_err: None,
-                        cell_bias: None,
-                    },
-                    YellowGroupMember {
-                        content_hash_hex: al.hash_b_hex.clone(),
-                        path: al.rep_b.clone(),
-                        alert_id: Some(al.id),
-                        category: cat,
-                        orient: al.orient,
-                        reasons: edge_reasons,
-                        sscd_cosine: al.sscd_cosine,
-                        cell_err: al.cell_err,
-                        cell_bias: al.cell_bias,
-                    },
-                ],
-                reviewed: al.reviewed,
+                reviewed: shown.iter().all(|al| al.reviewed),
             });
         }
     }
@@ -2313,6 +2266,7 @@ pub fn load_session_snapshot(
         "Loading pairs to review...",
     );
     let yellow_alerts = sess.yellow_alerts().map_err(|e| e.to_string())?;
+    let yellow_groups = YellowGroups::new(&yellow_alerts);
 
     on_progress(
         0.82,
@@ -2336,6 +2290,7 @@ pub fn load_session_snapshot(
         stored_greens,
         green_groups,
         yellow_alerts,
+        yellow_groups,
         decisions,
         disposed_keys,
         folder_pairs,
@@ -2853,6 +2808,7 @@ mod tests {
             }],
             green_groups: vec![g],
             yellow_alerts: Vec::new(),
+            yellow_groups: YellowGroups::default(),
             decisions: HashMap::new(),
             disposed_keys: HashSet::new(),
             folder_pairs,
@@ -3018,6 +2974,60 @@ mod tests {
         assert_eq!(after.feature_rows, 0);
     }
 
+    fn yellow_alert(id: u64, a: u8, b: u8, cos: f32) -> StoredYellowAlert {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "class": "variant",
+            "hash_a_hex": format!("{a:02x}").repeat(32), "hash_b_hex": format!("{b:02x}").repeat(32),
+            "rep_a": format!(r"F:\lib\{a:02}.png"), "rep_b": format!(r"F:\lib\{b:02}.png"),
+            "orient": 0, "blocking_attrs": [], "sscd_cosine": cos, "phash_best8": 4,
+            "cell_err": 0.29, "cell_bias": 0.03, "frame_grad_cos": 0.9, "frame_mean": 0.02,
+            "frame_glob_bias": 0.0, "crop_ncc": null, "crop_cover": null, "reasons": [],
+            "from_unmerged_green": false, "reviewed": false,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn saved_yellow_marks_follow_the_file_when_group_numbers_change() {
+        let (mut ws, _backend) = make_workspace_with_group();
+        let saved = |gid: u64, file: &str| (gid | YELLOW_DECISION_TAG, path_key(Path::new(file)));
+        // 1 is paired with 2, 3 and 4; 5 only with 6.
+        let alerts = vec![
+            yellow_alert(1, 1, 2, 0.99),
+            yellow_alert(2, 1, 3, 0.98),
+            yellow_alert(3, 1, 4, 0.97),
+            yellow_alert(4, 5, 6, 0.96),
+        ];
+        ws.apply_loaded_session_in_memory(LoadedSessionData {
+            path: PathBuf::from(r"D:\session.sqlite"),
+            roots: vec![PathBuf::from(r"F:\lib")],
+            stored_greens: Vec::new(),
+            green_groups: Vec::new(),
+            yellow_groups: YellowGroups::new(&alerts),
+            yellow_alerts: alerts,
+            decisions: HashMap::from([
+                (saved(77, r"F:\lib\03.png"), Decision::Discard),
+                (saved(1, r"F:\lib\06.png"), Decision::Keep),
+                (saved(2, r"F:\lib\gone.png"), Decision::Discard),
+            ]),
+            disposed_keys: HashSet::new(),
+            folder_pairs: Vec::new(),
+            batches: Vec::new(),
+        });
+        assert_eq!(ws.yellow_groups.len(), 2);
+        assert_eq!(
+            ws.yellow_decisions,
+            HashMap::from([
+                (
+                    (1, path_key(Path::new(r"F:\lib\03.png"))),
+                    Decision::Discard
+                ),
+                ((2, path_key(Path::new(r"F:\lib\06.png"))), Decision::Keep),
+            ])
+        );
+        assert_eq!(ws.pending_yellow_discard_counts().0, 1);
+    }
+
     #[test]
     fn yellow_groups_cluster_multi_image_variants_and_isolate_decisions_from_green() {
         let (mut ws, _backend) = make_workspace_with_group();
@@ -3125,7 +3135,7 @@ mod tests {
                 reviewed: false,
             },
         ];
-        ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
+        ws.yellow_groups = YellowGroups::new(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
 
         // Legacy sessions classify `#3` (`0.0050/0.0048`) as NearIdentical and `#1,#2` (`0.2923/0.0334`)
@@ -3556,7 +3566,7 @@ mod tests {
                 reviewed: false,
             },
         ];
-        ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
+        ws.yellow_groups = YellowGroups::new(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
         assert_eq!(ws.yellow_groups.len(), 2);
         let near_gid2 = ws.yellow_groups[0].id;
@@ -3590,7 +3600,7 @@ mod tests {
 
         // Moving `img_c` from one queue and undoing it leaves no `Discard` behind in the other.
         let backend = TestBackend::default();
-        for g in &mut ws.yellow_groups {
+        for g in &mut ws.yellow_groups.list {
             for m in &mut g.members {
                 let p = m.path.to_string_lossy().into_owned();
                 m.content_hash_hex = crate::report::hex(&backend.put(&p, p.as_bytes()));
@@ -3779,7 +3789,7 @@ mod tests {
                 a
             },
         ];
-        ws.yellow_groups = build_yellow_groups(&ws.yellow_alerts);
+        ws.yellow_groups = YellowGroups::new(&ws.yellow_alerts);
         ws.rebuild_filtered_yellow_indices();
         assert_eq!(ws.yellow_category_counts(), [1, 5, 4, 0]);
         let targets = ws.collect_ai_review_targets(YellowCategory::Similar);

@@ -3,6 +3,21 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Adicionado
+
+- `mediadiff scan --all-alerts` guarda todos os pares amarelos, como nas versões anteriores.
+
+### Alterado
+
+- **Muito menos grupos para revisar em conjuntos grandes de imagens quase iguais ([ADR 0008](docs/adr/0008-yellow-review-sets.md)).** A varredura guarda os grupos de revisão e a correspondência mais próxima de cada imagem, e só conta os pares que ligam duas imagens que já estão em revisão. Em uma biblioteca de 1,17 milhão de imagens, as filas vão de 3,7 milhões de grupos para 284 mil, e nenhuma imagem sai da revisão. Vale para varreduras novas.
+
+### Corrigido
+
+- **Uma sessão de revisão com milhões de pares podia levar horas para abrir (`src/sets.rs`, `src/workspace.rs`).** O agrupamento agora é rápido e roda em segundo plano, e marcar um arquivo não procura mais em todos os grupos.
+- **Marcas salvas em Quase igual, Variante e Semelhante podiam se perder ou contar na fila errada quando os grupos mudavam, por exemplo depois de uma revisão por IA.** Agora elas acompanham o arquivo.
+
 ## [1.4.2] - 2026-12-27
 
 ### Alterado

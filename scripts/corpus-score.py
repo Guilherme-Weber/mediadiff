@@ -5,6 +5,9 @@ alert links the two files or their green groups. Every false green is listed, an
 printed with its 95% Wilson interval: zero or one event in a few thousand pairs is not "zero".
 With a `noop` column (corpus-holdout.py) edits with no visible effect are reported both ways.
 
+Scan the corpus with `--all-alerts`: without it the report leaves out pairs between images that are
+already on review, and they would count as missed.
+
 Usage: python scripts/corpus-score.py <corpus-dir> <report.json> [--csv <per-pair output>]
 """
 

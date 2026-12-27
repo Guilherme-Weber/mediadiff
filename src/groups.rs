@@ -215,6 +215,8 @@ pub struct GroupStats {
     pub yellow_alerts: u64,
     pub yellow_edited: u64,
     pub yellow_similar: u64,
+    /// Alerts dropped by [`keep_review_sets`].
+    pub yellow_omitted: u64,
 }
 
 /// Output of [`build_groups`].
@@ -603,7 +605,6 @@ pub fn build_groups(
 
     let mut stats = GroupStats {
         green_groups: green_groups.len() as u64,
-        yellow_alerts: yellow_alerts.len() as u64,
         ..GroupStats::default()
     };
     for g in &green_groups {
@@ -615,21 +616,81 @@ pub fn build_groups(
         stats.green_extra_copies += g.extra_copies();
         stats.green_extra_bytes += g.extra_bytes();
     }
-    for y in &yellow_alerts {
-        match y.class {
-            PairClass::NearIdentical | PairClass::Variant | PairClass::Edited => {
-                stats.yellow_edited += 1;
-            }
-            PairClass::Similar => stats.yellow_similar += 1,
-            _ => {}
-        }
-    }
+    stats.count_yellow(&yellow_alerts);
 
     GroupOutcome {
         green_groups,
         yellow_alerts,
         stats,
     }
+}
+
+impl GroupStats {
+    fn count_yellow(&mut self, alerts: &[YellowAlert]) {
+        self.yellow_alerts = alerts.len() as u64;
+        self.yellow_similar = alerts
+            .iter()
+            .filter(|y| y.class == PairClass::Similar)
+            .count() as u64;
+        self.yellow_edited = self.yellow_alerts - self.yellow_similar;
+    }
+}
+
+/// Drops the Variant and Similar alerts that a review does not need (ADR 0008). In a set of
+/// near-equal images almost every pair is an alert. Kept, per queue:
+/// - the pairs that make up the review sets of [`crate::sets::stars`];
+/// - the strongest pair of every image.
+///
+/// Near-identical alerts, unmerged green links and pairs as close in pixels as a Green one (a rotated
+/// copy, whose cosine is low) always stay. The rest only links two images that are both still on
+/// review, and is counted in [`GroupStats::yellow_omitted`].
+pub fn keep_review_sets(out: &mut GroupOutcome) {
+    let alerts = &out.yellow_alerts;
+    let mut keep: Vec<bool> = alerts
+        .iter()
+        .map(|y| {
+            y.class == PairClass::NearIdentical
+                || y.from_unmerged_green
+                || y.frame
+                    .is_some_and(|m| m.cell_err <= crate::verify::DEFAULT_GREEN_CELL_ERR)
+        })
+        .collect();
+    for similar in [false, true] {
+        let queue: Vec<usize> = (0..alerts.len())
+            .filter(|&i| match alerts[i].class {
+                PairClass::NearIdentical => false,
+                class => (class == PairClass::Similar) == similar,
+            })
+            .collect();
+        let ids = crate::sets::number(queue.iter().flat_map(|&i| {
+            let y = &alerts[i];
+            [(y.hash_a, &*y.rep_a), (y.hash_b, &*y.rep_b)]
+        }));
+        let pairs: Vec<(u32, u32)> = queue
+            .iter()
+            .map(|&i| (ids[&alerts[i].hash_a], ids[&alerts[i].hash_b]))
+            .collect();
+        for star in crate::sets::stars(ids.len(), &pairs, false) {
+            for e in star.edges {
+                keep[queue[e as usize]] = true;
+            }
+        }
+        // Alerts are sorted strongest first.
+        let mut has_best = vec![false; ids.len()];
+        for (&i, &(a, b)) in queue.iter().zip(&pairs) {
+            for v in [a, b] {
+                keep[i] |= !std::mem::replace(&mut has_best[v as usize], true);
+            }
+        }
+    }
+    let before = out.yellow_alerts.len();
+    let mut kept = keep.into_iter();
+    out.yellow_alerts.retain(|_| kept.next() == Some(true));
+    for (i, y) in out.yellow_alerts.iter_mut().enumerate() {
+        y.id = (i + 1) as u64;
+    }
+    out.stats.yellow_omitted = (before - out.yellow_alerts.len()) as u64;
+    out.stats.count_yellow(&out.yellow_alerts);
 }
 
 /// Sorts green groups in canonical review order: highest-certainty tier first
@@ -982,5 +1043,53 @@ mod tests {
         assert_eq!(out.yellow_alerts.len(), 1);
         assert_eq!(out.yellow_alerts[0].hash_a, [1; 32]);
         assert_eq!(out.yellow_alerts[0].hash_b, [3; 32]);
+    }
+
+    #[test]
+    fn review_sets_keep_every_image_with_its_strongest_pair() {
+        // 12 frames, every pair an alert, neighbors the strongest. Frames 3 and 9 also have nearly
+        // the same pixels, with a low cosine, as a rotated copy has.
+        let mut contents = HashMap::new();
+        let path = |i: u8| format!(r"F:\lib\frame_{i:02}.png");
+        for i in 1..=12u8 {
+            contents.insert([i; 32], meta(&path(i), 1000, Kind::Png, 100, 100));
+        }
+        let mut verdicts = Vec::new();
+        for a in 1..=12u8 {
+            for b in a + 1..=12 {
+                let mut v = verdict(a, b, &path(a), &path(b), PairClass::Variant);
+                v.sscd_cosine = Some(1.0 - f32::from(b - a) / 100.0);
+                if (a, b) == (3, 9) {
+                    v.sscd_cosine = Some(0.5);
+                } else if let Some(m) = &mut v.frame {
+                    m.cell_err = 0.2;
+                }
+                verdicts.push(v);
+            }
+        }
+        verdicts[5].class = PairClass::NearIdentical;
+        let mut out = build_groups(&contents, &[], &verdicts);
+        assert_eq!(out.yellow_alerts.len(), 66);
+        keep_review_sets(&mut out);
+        let n = out.yellow_alerts.len();
+        assert!(n <= 1 + 1 + 11 + 12, "{n} alerts kept");
+        assert_eq!(out.stats.yellow_omitted as usize, 66 - n);
+        assert_eq!(out.stats.yellow_alerts as usize, n);
+        assert!(
+            out.yellow_alerts
+                .iter()
+                .any(|y| y.class == PairClass::NearIdentical)
+        );
+        assert!(out.yellow_alerts.iter().any(|y| y.sscd_cosine == Some(0.5)));
+        for i in 1..=12u8 {
+            assert!(
+                out.yellow_alerts
+                    .iter()
+                    .any(|y| (y.hash_a == [i; 32] || y.hash_b == [i; 32])
+                        && y.sscd_cosine == Some(0.99)),
+                "frame {i} lost its strongest pair"
+            );
+        }
+        assert!(out.yellow_alerts.iter().map(|y| y.id).eq(1..=n as u64));
     }
 }
