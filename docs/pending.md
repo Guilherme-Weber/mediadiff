@@ -17,7 +17,10 @@ Updated: 2026-12-27 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 
 - [x] Qwen3.5-9B is the default VLM preset ([ADR 0004](adr/0004-default-vlm-model.md)).
 - [x] The VLM reviews Variant pairs matched only by geometry when the aspect ratio is the same ([ADR 0005](adr/0005-vlm-reviews-geometry-only-variants.md)).
-- [ ] Repeat that measurement on a new sample (only 15 pairs with the same aspect ratio so far).
-- [ ] Pairs with 16 to 39 matching points: the VLM calls too many of them variants. Rewording the prompt did not help; it needs a better signal, such as how much of the image the matching points cover.
-- [ ] At the next nightly bump in `fuzz/rust-toolchain.toml`, try the fuzz targets again without `-asan-stack=0` and `-sanitizer-coverage-level=3` (`scripts/fuzz.ps1`). On MSVC, coverage level 4 and ASan's stack marks each end exception cleanup in an illegal instruction, so a corrupt JPEG that `catch_unwind` handles looks like a crash in `decode_image`. Until then fuzzing does not check stack variables; heap and global checks stay on.
-- [ ] Run stages 2 to 4 on the full 1.17M-image library and record time and memory.
+- [x] That measurement repeated on 90 new pairs: the rule is confirmed ([ADR 0005](adr/0005-vlm-reviews-geometry-only-variants.md)).
+- [x] Pairs with 16 to 39 matching points must also agree in the pixels of the area they share ([ADR 0006](adr/0006-weak-geometry-needs-matching-pixels.md)).
+- [ ] At the next nightly bump in `fuzz/rust-toolchain.toml`, try the fuzz targets again without `-asan-stack=0` and `-sanitizer-coverage-level=3` (`scripts/fuzz.ps1`). On MSVC, coverage level 4 and ASan's stack marks each end exception cleanup in an illegal instruction, so a corrupt JPEG that `catch_unwind` handles looks like a crash in `decode_image`. Until then fuzzing does not check stack variables; heap and global checks stay on. Retested on 2026-12-27 with `nightly-2026-12-26` (LLVM 23.1.8): `decode_image` still stops on the same input without both options and with either one alone, so both stay. Try again when the nightly moves to a newer LLVM.
+- [x] Stages 2 to 4 on the full 1.17M-image library: 5 h 38 min, 13.4 GiB of memory at most ([full-library-scan.md](full-library-scan.md)).
+- [ ] That scan gives 8.08M yellow alerts, mostly between frames of the same animation or texture set. Group or cap them per set so that a large library can be reviewed.
+- [ ] Verification is 75% of that scan. It decodes each thumbnail about 8 times and leaves most threads idle in the last 20 minutes. Measure a larger `--thumb-cache-mib` and a better split of the last batches.
+- [ ] Remove the `RUSTSEC-2026-0724` exception (`zbus`, Linux-only, not in the Windows build) from `.cargo/audit.toml` once no `zbus` older than 6.9.0 is in `Cargo.lock`. Version 5 comes from `atspi` through `gpui-kit` and has no fix yet.

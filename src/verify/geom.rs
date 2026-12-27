@@ -12,6 +12,9 @@ use crate::simd;
 const KP_MAX_SIDE: u32 = 384;
 /// Minimum RANSAC inlier count required for a confirmed geometric match.
 pub const MIN_GEOM_INLIERS: u32 = 16;
+/// Inliers from which a match alone rules out `Unrelated`, and proves a crop when the two images
+/// have different aspect ratios.
+pub const STRONG_GEOM_INLIERS: u32 = 40;
 /// Minimum 2D spatial span (`max(min_span_a, min_span_b)`) rejecting 1D corner logos/watermarks.
 const MIN_GEOM_SPAN_2D: f32 = 0.18;
 /// Minimum diagonal spread in both images (`min(diag_a, diag_b)`).
@@ -44,6 +47,12 @@ pub struct GeomMatch {
     pub diag_span: f32,
     /// Estimated isotropic scale ratio `scale_b / scale_a`.
     pub scale: f32,
+    /// Translation of the model: `b = scale * a + (dx, dy)` in normalized coordinates.
+    pub dx: f32,
+    pub dy: f32,
+    /// Share of the common area that shows the same picture ([`overlap_same`]), measured only for
+    /// weak matches.
+    pub same: Option<f32>,
 }
 
 impl GeomMatch {
@@ -54,6 +63,12 @@ impl GeomMatch {
         self.inliers >= MIN_GEOM_INLIERS
             && self.min_span >= MIN_GEOM_SPAN_2D
             && self.diag_span >= MIN_GEOM_DIAG
+    }
+
+    /// The points match but the area around them shows two different pictures.
+    #[must_use]
+    pub fn differs(self) -> bool {
+        self.same.is_some_and(|s| s < MIN_OVERLAP_SAME)
     }
 }
 
@@ -492,8 +507,34 @@ pub fn match_keypoints(a: &KeypointSet, b: &KeypointSet) -> Option<GeomMatch> {
             min_span: 0.0,
             diag_span: 0.0,
             scale: s,
+            dx: tx,
+            dy: ty,
+            same: None,
         });
     }
+
+    // Least-squares refit on the inliers: a two-point model is only good to the tolerance.
+    let inl: Vec<usize> = (0..nm)
+        .filter(|&k| {
+            (s * ma[k].0 + tx - mb[k].0).powi(2) + (s * ma[k].1 + ty - mb[k].1).powi(2) < tol_sq
+        })
+        .collect();
+    let n = inl.len() as f32;
+    let mean = |v: &[(f32, f32)]| {
+        let (x, y) = inl
+            .iter()
+            .fold((0.0, 0.0), |c, &k| (c.0 + v[k].0, c.1 + v[k].1));
+        (x / n, y / n)
+    };
+    let (ca, cb) = (mean(&ma), mean(&mb));
+    let (mut num, mut den) = (0.0f32, 1e-9f32);
+    for &k in &inl {
+        let (ax, ay) = (ma[k].0 - ca.0, ma[k].1 - ca.1);
+        num += ax * (mb[k].0 - cb.0) + ay * (mb[k].1 - cb.1);
+        den += ax * ax + ay * ay;
+    }
+    let fit = if num > 0.0 { num / den } else { s };
+    let (fdx, fdy) = (cb.0 - fit * ca.0, cb.1 - fit * ca.1);
 
     let mut min_xa = f32::INFINITY;
     let mut max_xa = f32::NEG_INFINITY;
@@ -530,8 +571,97 @@ pub fn match_keypoints(a: &KeypointSet, b: &KeypointSet) -> Option<GeomMatch> {
         inliers: best_inl,
         min_span,
         diag_span,
-        scale: s,
+        scale: fit,
+        dx: fdx,
+        dy: fdy,
+        same: None,
     })
+}
+
+/// Below this share the area two images have in common mostly shows different pictures (ADR 0006).
+pub const MIN_OVERLAP_SAME: f32 = 0.35;
+
+/// Registers `a` onto `b` with the model of `m` and correlates the area they share cell by cell.
+/// Returns the share of textured cells that show the same thing, the lower of the whole area and
+/// its central half, so a common frame around two pictures scores low. `None` without texture.
+#[must_use]
+pub fn overlap_same(a: &RgbaImage, b: &RgbaImage, m: &GeomMatch) -> Option<f32> {
+    const CELLS: usize = 12;
+    const PX: usize = 14;
+    const SIDE: usize = CELLS * PX;
+    const SHIFT: i32 = 3;
+    let (la, wa, ha) = rgba_to_luma(a)?;
+    let (lb, wb, hb) = rgba_to_luma(b)?;
+    let (sa, sb) = (wa.max(ha) as f32, wb.max(hb) as f32);
+    let (x0, y0) = (m.dx.max(0.0), m.dy.max(0.0));
+    let x1 = (m.scale * wa as f32 / sa + m.dx).min(wb as f32 / sb);
+    let y1 = (m.scale * ha as f32 / sa + m.dy).min(hb as f32 / sb);
+    if x1 - x0 < 0.05 || y1 - y0 < 0.05 {
+        return None;
+    }
+    let sample = |l: &[f32], w: usize, h: usize, x: f32, y: f32| {
+        let x = (x - 0.5).clamp(0.0, (w - 1) as f32);
+        let y = (y - 0.5).clamp(0.0, (h - 1) as f32);
+        let (ix, iy) = (x as usize, y as usize);
+        let (jx, jy) = ((ix + 1).min(w - 1), (iy + 1).min(h - 1));
+        let (fx, fy) = (x - ix as f32, y - iy as f32);
+        let top = l[iy * w + ix] * (1.0 - fx) + l[iy * w + jx] * fx;
+        let bot = l[jy * w + ix] * (1.0 - fx) + l[jy * w + jx] * fx;
+        top * (1.0 - fy) + bot * fy
+    };
+    let (mut ga, mut gb) = (vec![0.0f32; SIDE * SIDE], vec![0.0f32; SIDE * SIDE]);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let bx = x0 + (x as f32 + 0.5) * (x1 - x0) / SIDE as f32;
+            let by = y0 + (y as f32 + 0.5) * (y1 - y0) / SIDE as f32;
+            let (ax, ay) = ((bx - m.dx) / m.scale, (by - m.dy) / m.scale);
+            gb[y * SIDE + x] = sample(&lb, wb, hb, bx * sb, by * sb);
+            ga[y * SIDE + x] = sample(&la, wa, ha, ax * sa, ay * sa);
+        }
+    }
+    // Per cell: does it have texture, and its best correlation within a small shift.
+    let cell = |cx: usize, cy: usize| {
+        let (mut best, mut textured) = (-1.0f32, false);
+        for dy in -SHIFT..=SHIFT {
+            for dx in -SHIFT..=SHIFT {
+                let (mut n, mut ma, mut mb) = (0.0f32, 0.0f32, 0.0f32);
+                let (mut aa, mut bb, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+                for y in cy * PX..(cy + 1) * PX {
+                    for x in cx * PX..(cx + 1) * PX {
+                        let (u, v) = (x as i32 + dx, y as i32 + dy);
+                        if u < 0 || v < 0 || u >= SIDE as i32 || v >= SIDE as i32 {
+                            continue;
+                        }
+                        let (p, q) = (ga[y * SIDE + x], gb[v as usize * SIDE + u as usize]);
+                        n += 1.0;
+                        ma += p;
+                        mb += q;
+                        aa += p * p;
+                        bb += q * q;
+                        ab += p * q;
+                    }
+                }
+                let va = (aa / n - (ma / n).powi(2)).max(0.0);
+                let vb = (bb / n - (mb / n).powi(2)).max(0.0);
+                if dx == 0 && dy == 0 {
+                    textured = va.max(vb) > 0.0009;
+                }
+                if va.min(vb) > 1e-5 {
+                    best = best.max((ab / n - ma * mb / (n * n)) / (va * vb).sqrt());
+                }
+            }
+        }
+        textured.then_some(best >= 0.6)
+    };
+    let share = |r: std::ops::Range<usize>| {
+        let v: Vec<bool> = r
+            .clone()
+            .flat_map(|cy| r.clone().filter_map(move |cx| cell(cx, cy)))
+            .collect();
+        (!v.is_empty()).then(|| v.iter().filter(|&&c| c).count() as f32 / v.len() as f32)
+    };
+    let all = share(0..CELLS)?;
+    Some(share(CELLS / 4..CELLS - CELLS / 4).map_or(all, |mid| mid.min(all)))
 }
 
 /// Convenience helper extracting keypoints for both thumbnails and matching them directly.
@@ -545,6 +675,79 @@ pub fn verify_geometry(a: &RgbaImage, b: &RgbaImage) -> Option<GeomMatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 240x240: a detailed frame drawn from `frame`, around a blocky picture drawn from `inside`.
+    fn framed(frame: u64, inside: u64) -> RgbaImage {
+        let noise = [frame, inside].map(|mut s| {
+            (0..900)
+                .map(|_| (next_u64(&mut s) % 200) as u8 + 28)
+                .collect::<Vec<u8>>()
+        });
+        let edge = |v: usize| !(48..192).contains(&v);
+        let rgba = (0..240 * 240)
+            .flat_map(|i| {
+                let (x, y) = (i % 240, i / 240);
+                let v = noise[usize::from(!edge(x) && !edge(y))][y / 8 * 30 + x / 8];
+                [v, v, v, 255]
+            })
+            .collect();
+        RgbaImage {
+            width: 240,
+            height: 240,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn overlap_same_tells_a_shared_frame_from_the_same_picture() {
+        let here = GeomMatch {
+            inliers: 30,
+            min_span: 0.9,
+            diag_span: 1.2,
+            scale: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            same: None,
+        };
+        let a = framed(1, 2);
+        let measure = |b: &RgbaImage, g: GeomMatch| GeomMatch {
+            same: overlap_same(&a, b, &g),
+            ..g
+        };
+        let edited = measure(&framed(3, 2), here);
+        assert!(!edited.differs(), "same picture, other frame: {edited:?}");
+        let template = measure(&framed(1, 5), here);
+        assert!(
+            template.differs(),
+            "same frame, other picture: {template:?}"
+        );
+
+        // A crop from (40, 40) with half the side, registered by its model.
+        let mut crop = Vec::new();
+        for y in 40..160 {
+            crop.extend_from_slice(&a.rgba[(y * 240 + 40) * 4..(y * 240 + 160) * 4]);
+        }
+        let crop = RgbaImage {
+            width: 120,
+            height: 120,
+            rgba: crop,
+        };
+        let model = GeomMatch {
+            scale: 2.0,
+            dx: -1.0 / 3.0,
+            dy: -1.0 / 3.0,
+            ..here
+        };
+        assert!(measure(&crop, model).same.is_some_and(|s| s > 0.9));
+
+        // No texture to compare: the points decide alone.
+        let flat = RgbaImage {
+            width: 240,
+            height: 240,
+            rgba: vec![90; 240 * 240 * 4],
+        };
+        assert_eq!(overlap_same(&flat, &flat, &here), None);
+    }
 
     #[test]
     fn nearest_has_the_bits_of_the_scalar_loop() {

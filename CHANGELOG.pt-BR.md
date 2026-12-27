@@ -5,6 +5,10 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ## [Não lançado]
 
+### Alterado
+
+- **Menos imagens diferentes em Variante por causa de uma moldura, um logo ou um menu em comum ([ADR 0006](docs/adr/0006-weak-geometry-needs-matching-pixels.md)).** Uma correspondência com poucos pontos agora também compara a área que as duas imagens têm em comum e vai para Semelhante quando a maior parte dela é diferente. Em 80 pares novos rotulados desse tipo, os corretos foram de 24 para 44 sem a revisão por IA e de 47 para 52 com ela, sem perder nenhuma variante. Vale para varreduras novas; as sessões salvas não mudam.
+
 ### Corrigido
 
 - **O resumo da revisão por IA podia contar mais pares sem relação do que a aba "Ignorado pela IA" mostra (`src/gpui_ui/mod.rs`, `src/workspace.rs`).** Ele contava as respostas do modelo, mesmo quando o app mantém o par em Semelhante. Agora conta a aba em que cada par ficou, e a linha de progresso não substitui mais o resumo quando a revisão termina.

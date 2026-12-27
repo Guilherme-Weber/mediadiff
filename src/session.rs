@@ -229,6 +229,9 @@ pub struct StoredYellowAlert {
     pub frame_grad_cos: Option<f32>,
     #[serde(default)]
     pub geom_inliers: Option<u32>,
+    /// `GeomMatch::same` of a weak match; absent in sessions saved before it existed.
+    #[serde(default)]
+    pub geom_same: Option<f32>,
     #[serde(default)]
     pub ai_class: Option<String>,
     #[serde(default)]
@@ -243,10 +246,6 @@ pub struct StoredYellowAlert {
     pub from_unmerged_green: bool,
     pub reviewed: bool,
 }
-
-/// Inliers from which a geometric match alone rules out `Unrelated`, and proves a crop when the two
-/// images have different aspect ratios.
-const STRONG_GEOM_INLIERS: u32 = 40;
 
 impl StoredYellowAlert {
     /// Classifies this alert into one of the three Yellow review categories:
@@ -280,7 +279,9 @@ impl StoredYellowAlert {
             let pixel_aligned = self.cell_err.is_some_and(|ce| ce <= 0.20)
                 || self.frame_grad_cos.is_some_and(|gc| gc >= 0.50);
             let crop_like = self.cell_err.is_none()
-                && self.geom_inliers.is_some_and(|n| n >= STRONG_GEOM_INLIERS);
+                && self
+                    .geom_inliers
+                    .is_some_and(|n| n >= crate::verify::geom::STRONG_GEOM_INLIERS);
             return !pixel_aligned && !crop_like;
         }
         self.geom_inliers.is_none()
@@ -294,14 +295,21 @@ impl StoredYellowAlert {
     /// move it to `Similar` but never to `Unrelated`, which leaves the active review.
     #[must_use]
     pub fn is_strong_geom_only_variant(&self) -> bool {
-        self.geom_inliers.is_some_and(|n| n >= STRONG_GEOM_INLIERS)
+        self.geom_inliers
+            .is_some_and(|n| n >= crate::verify::geom::STRONG_GEOM_INLIERS)
             && self.is_borderline_geom_variant()
+    }
+
+    /// The matching points sit on two different pictures (ADR 0006).
+    fn geom_differs(&self) -> bool {
+        self.geom_same
+            .is_some_and(|s| s < crate::verify::geom::MIN_OVERLAP_SAME)
     }
 
     #[must_use]
     pub fn category(&self) -> YellowCategory {
         let base = self.base_category();
-        // Authority boundary (ADR 0003, ADR 0005): AI never overrides `NearIdentical`, pixel-aligned
+        // Authority boundary (ADR 0003, 0005 and 0006): AI never overrides `NearIdentical`, pixel-aligned
         // `Variant`, or confirmed crops. It refines `Similar` pairs and `Variant` pairs without
         // pixel alignment.
         let refinable = base == YellowCategory::Similar || self.is_borderline_geom_variant();
@@ -315,6 +323,7 @@ impl StoredYellowAlert {
                 .is_some_and(|c| c >= crate::ai::AI_RECLASSIFY_MIN_CONFIDENCE)
         {
             return match ai_cls {
+                crate::ai::AiClass::SameArtworkVariant if self.geom_differs() => base,
                 crate::ai::AiClass::SameArtworkVariant => YellowCategory::Variant,
                 crate::ai::AiClass::Unrelated if self.is_strong_geom_only_variant() => {
                     YellowCategory::Similar
@@ -332,9 +341,10 @@ impl StoredYellowAlert {
     #[must_use]
     pub fn base_category(&self) -> YellowCategory {
         let has_geom_signals = self.frame_grad_cos.is_some() || self.geom_inliers.is_some();
-        let geom_confirmed = self
-            .geom_inliers
-            .is_some_and(|n| n >= crate::verify::geom::MIN_GEOM_INLIERS);
+        let geom_confirmed = !self.geom_differs()
+            && self
+                .geom_inliers
+                .is_some_and(|n| n >= crate::verify::geom::MIN_GEOM_INLIERS);
         let high_sscd = if has_geom_signals {
             self.sscd_cosine
                 .is_some_and(|c| c >= crate::verify::DEFAULT_VARIANT_SSCD_FALLBACK)
@@ -1153,6 +1163,7 @@ fn stored_from_yellow(y: &YellowAlert) -> StoredYellowAlert {
         tone_cell_err: y.frame.map(|f| f.tone_cell_err),
         frame_grad_cos: y.frame.map(|f| f.grad_cos),
         geom_inliers: y.geom.filter(|g| g.is_confirmed()).map(|g| g.inliers),
+        geom_same: y.geom.and_then(|g| g.same),
         ai_class: None,
         ai_confidence: None,
         ai_reason: None,
@@ -1467,6 +1478,36 @@ mod tests {
     use crate::features::GreenAttrs;
     use crate::format::Kind;
     use crate::groups::{GreenGroupKind, GreenRelation};
+
+    #[test]
+    fn a_weak_match_over_two_different_pictures_is_similar_and_the_vlm_cannot_promote_it() {
+        let alert = |same: Option<f32>, ai: Option<&str>| {
+            serde_json::from_value::<StoredYellowAlert>(serde_json::json!({
+                "id": 1, "class": "similar", "hash_a_hex": "", "hash_b_hex": "",
+                "rep_a": "a", "rep_b": "b", "orient": 0, "blocking_attrs": [],
+                // Different aspect ratios: 0.80 would be a Variant if the geometry were ignored.
+                "sscd_cosine": 0.80, "phash_best8": 40, "geom_inliers": 25, "geom_same": same,
+                "ai_class": ai, "ai_confidence": 0.95,
+                "reasons": [], "from_unmerged_green": false, "reviewed": false,
+            }))
+            .unwrap()
+        };
+        let variant = Some("same_artwork_variant");
+        // Measured above the cut, or a session saved before the measure existed.
+        for same in [Some(0.35), None] {
+            assert_eq!(alert(same, None).category(), YellowCategory::Variant);
+            assert!(alert(same, None).is_borderline_geom_variant());
+        }
+        assert_eq!(alert(Some(0.34), None).category(), YellowCategory::Similar);
+        assert_eq!(
+            alert(Some(0.34), variant).category(),
+            YellowCategory::Similar
+        );
+        assert_eq!(
+            alert(Some(0.34), Some("unrelated")).category(),
+            YellowCategory::Unrelated
+        );
+    }
 
     fn sample_group(
         id: u64,

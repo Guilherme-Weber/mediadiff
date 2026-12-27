@@ -1,6 +1,6 @@
 # ADR 0005: The VLM may review Variants matched only by geometry, except crops
 
-- **Status:** Accepted
+- **Status:** Accepted, confirmed on a new sample on 2026-12-27; point 4 is narrowed by [ADR 0006](0006-weak-geometry-needs-matching-pixels.md)
 - **Date:** 2026-12-22
 - **Supersedes:** the 40-inlier lock in the authority boundary of [ADR 0003](0003-local-vlm-review.md) (decision 2). The rest of that boundary stands.
 
@@ -38,7 +38,21 @@ With the same ratio, a match whose pixels do not line up is often a shared templ
 - In a real scan of 78,117 images the VLM gets 8,597 more pairs on top of 71,927 (12%), about 3 hours
   at 1.2 s per pair.
 - The split by aspect ratio was found in the same pairs that measure it, and one group has only 15.
-  It needs a new sample.
+  It needed a new sample, below.
+
+## New sample (2026-12-27)
+
+90 pairs drawn from the [full-library scan](../full-library-scan.md), at most one per pair of
+folders, labeled by the author of the review before seeing any model answer. A pair where Variant and Similar are both
+acceptable counts as right either way.
+
+| Pairs with 40 or more points, no pixel alignment | Pairs | Locked | Reviewed by Qwen3.5-9B |
+| --- | ---: | ---: | ---: |
+| Different aspect ratio | 20 | 16 right | 17 right, no variant lost |
+| Same aspect ratio | 70 | 41 right | **57 right**, 1 of 21 variants lost |
+
+The rule stays. With the same ratio the review is a clear gain. With different ratios one pair of
+difference is no reason to send them all to the VLM.
 
 ## Rejected alternatives
 
