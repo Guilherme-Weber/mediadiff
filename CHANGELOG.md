@@ -3,7 +3,7 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
-## [Unreleased]
+## [1.4.2] - 2026-12-27
 
 ### Changed
 
@@ -11,6 +11,7 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
 ### Fixed
 
+- **Two versions of a picture with a small difference could be in the same Identical group ([ADR 0007](docs/adr/0007-green-checks-the-worst-pixel.md)).** A re-encoded copy was accepted by the average of each area, where another mouth, eyebrow, or small mark faded out, and the outer 2 pixels were not compared at all. The worst pixel now counts too, border included, and such a pair goes to Variant. In 32 labeled pairs of this kind from a real library, none stays in Identical; on a new test corpus 8 of 1,894 true copies move to Variant. **Scan again before using bulk actions on Re-encoded groups:** saved sessions keep the old groups.
 - **The AI review summary could count more unrelated pairs than the "Ignored by AI" tab shows (`src/gpui_ui/mod.rs`, `src/workspace.rs`).** It counted the model's answers, also when the app keeps the pair in Similar. It now counts the tab where each pair ended up, and the progress line no longer replaces the summary when the review ends.
 
 ## [1.4.1] - 2026-12-23

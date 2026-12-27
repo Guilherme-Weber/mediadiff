@@ -3,7 +3,7 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
-## [Não lançado]
+## [1.4.2] - 2026-12-27
 
 ### Alterado
 
@@ -11,6 +11,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 
 ### Corrigido
 
+- **Duas versões de uma imagem com uma diferença pequena podiam ficar no mesmo grupo de Iguais ([ADR 0007](docs/adr/0007-green-checks-the-worst-pixel.md)).** Uma cópia recodificada era aceita pela média de cada área, na qual outra boca, sobrancelha ou marca pequena sumia, e os 2 pixels da borda nem eram comparados. Agora o ponto mais diferente também conta, inclusive na borda, e um par assim vai para Variante. Em 32 pares rotulados desse tipo, de uma biblioteca real, nenhum continua em Iguais; em um corpus de teste novo, 8 de 1.894 cópias verdadeiras passam para Variante. **Faça uma nova varredura antes de usar ações em massa em grupos Recodificados:** as sessões salvas mantêm os grupos antigos.
 - **O resumo da revisão por IA podia contar mais pares sem relação do que a aba "Ignorado pela IA" mostra (`src/gpui_ui/mod.rs`, `src/workspace.rs`).** Ele contava as respostas do modelo, mesmo quando o app mantém o par em Semelhante. Agora conta a aba em que cada par ficou, e a linha de progresso não substitui mais o resumo quando a revisão termina.
 
 ## [1.4.1] - 2026-12-23
