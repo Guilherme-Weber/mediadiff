@@ -3,6 +3,12 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- **The AI review summary could count more unrelated pairs than the "Ignored by AI" tab shows (`src/gpui_ui/mod.rs`, `src/workspace.rs`).** It counted the model's answers, also when the app keeps the pair in Similar. It now counts the tab where each pair ended up, and the progress line no longer replaces the summary when the review ends.
+
 ## [1.4.1] - 2026-12-23
 
 ### Fixed

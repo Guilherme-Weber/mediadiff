@@ -1657,6 +1657,24 @@ impl ReviewWorkspace {
         Ok(changed)
     }
 
+    /// Where the VLM-reviewed alerts among `ids` ended up: `[Unrelated, Variant, Similar]`. Counts the
+    /// effective category, as the tabs do, because the app does not follow every VLM answer.
+    #[must_use]
+    pub fn ai_outcome_counts(&self, ids: &HashSet<u64>) -> [usize; 3] {
+        let mut counts = [0; 3];
+        for al in &self.yellow_alerts {
+            if al.ai_reason.is_some() && ids.contains(&al.id) {
+                match al.category() {
+                    YellowCategory::Unrelated => counts[0] += 1,
+                    YellowCategory::Variant => counts[1] += 1,
+                    YellowCategory::Similar => counts[2] += 1,
+                    YellowCategory::NearIdentical => {}
+                }
+            }
+        }
+        counts
+    }
+
     /// Rebuilds [`Self::yellow_groups`] after AI re-classification while preserving every
     /// pending `Keep`/`Discard` decision mapped by physical `path_key`.
     pub fn rebuild_yellow_groups_preserving_decisions(&mut self) {
@@ -3870,6 +3888,12 @@ mod tests {
                 )
             )
             .unwrap()
+        );
+
+        // Three `Unrelated` answers for alerts 1, 4 and 9, but only alert 1 left the active review.
+        assert_eq!(
+            ws.ai_outcome_counts(&HashSet::from([1, 2, 3, 4, 9])),
+            [1, 1, 3]
         );
 
         ws.rebuild_yellow_groups_preserving_decisions();

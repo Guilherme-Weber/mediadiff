@@ -3,6 +3,12 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Corrigido
+
+- **O resumo da revisão por IA podia contar mais pares sem relação do que a aba "Ignorado pela IA" mostra (`src/gpui_ui/mod.rs`, `src/workspace.rs`).** Ele contava as respostas do modelo, mesmo quando o app mantém o par em Semelhante. Agora conta a aba em que cada par ficou, e a linha de progresso não substitui mais o resumo quando a revisão termina.
+
 ## [1.4.1] - 2026-12-23
 
 ### Corrigido
