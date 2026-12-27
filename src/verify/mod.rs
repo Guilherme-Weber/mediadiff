@@ -44,6 +44,11 @@ pub const DEFAULT_GREEN_CELL_ERR: f32 = 0.0206;
 /// `0.0035` and `0.005` each added a false green on held-out images (`docs/review-2026-12.md`).
 pub const DEFAULT_GREEN_CELL_BIAS: f32 = 0.00276;
 
+/// Worst single pixel (Oklab error at up to 512 px) from which a pair is not `Green`: a mouth, an
+/// eyebrow or a small mark fades in the cell means above. Set on 137 labeled pairs of a real library
+/// (`docs/adr/0007-green-checks-the-worst-pixel.md`).
+pub const DEFAULT_GREEN_PIXEL_MAX: f32 = 0.16;
+
 /// Shorter-side pixel threshold below which the native tiny-image branch applies.
 pub const TINY_MAX_SIDE: u32 = 64;
 
@@ -134,6 +139,7 @@ impl CropMode {
 pub struct VerifyOptions {
     pub green_cell_err_max: f32,
     pub green_cell_bias_max: f32,
+    pub green_pixel_max: f32,
     pub tiny_max_side: u32,
     pub tiny_green_max: f32,
     pub tiny_green_mean: f32,
@@ -155,6 +161,7 @@ impl Default for VerifyOptions {
         Self {
             green_cell_err_max: DEFAULT_GREEN_CELL_ERR,
             green_cell_bias_max: DEFAULT_GREEN_CELL_BIAS,
+            green_pixel_max: DEFAULT_GREEN_PIXEL_MAX,
             tiny_max_side: TINY_MAX_SIDE,
             tiny_green_max: DEFAULT_TINY_GREEN_MAX,
             tiny_green_mean: DEFAULT_TINY_GREEN_MEAN,
@@ -239,6 +246,7 @@ impl PairClass {
 pub struct FrameMetrics {
     pub mean: f32,
     pub p99: f32,
+    /// Worst pixel, including the border that the other metrics leave out to allow for the shift.
     pub max: f32,
     pub cell_err: f32,
     pub cell_bias: f32,
@@ -1189,7 +1197,24 @@ fn compare_frame_impl(
         }
     }
 
-    let max_err = combined_err.iter().copied().fold(0.0f32, f32::max);
+    let mut max_err = combined_err.iter().copied().fold(0.0f32, f32::max);
+    // The border of `m` pixels, where the winning shift stays inside B.
+    for y in 0..hu {
+        let Some(by) = y.checked_add_signed(dy).filter(|&v| v < hu) else {
+            continue;
+        };
+        let inner = (m..hu - m).contains(&y);
+        for x in (0..wu).filter(|x| !inner || !(m..wu - m).contains(x)) {
+            let Some(bx) = x.checked_add_signed(dx).filter(|&v| v < wu) else {
+                continue;
+            };
+            let (pa, pb) = (y * wu + x, by * wu + bx);
+            for (xa, yb) in la.iter().zip(&lb) {
+                let e: f32 = (0..3).map(|c| (yb.0[c][pb] - xa.0[c][pa]).powi(2)).sum();
+                max_err = max_err.max(e.sqrt());
+            }
+        }
+    }
     let p99 = percentile(&mut combined_err, 99.0);
     let (tone_mean, tone_p99, tone_max, tone_cell_err) = if tiny {
         (best_mean as f32, p99, max_err, worst_cell_err)
@@ -1265,7 +1290,11 @@ pub(crate) fn classify_near_identical(m: &FrameMetrics) -> Option<NearIdenticalK
         && m.max >= 0.10
         && mp >= 2.5
         && gb_r <= 0.25;
-    if micro_spike || micro_cell {
+    // Green in every other way: the one visible change is the reason it is here.
+    let green_but_one_spot = m.max >= DEFAULT_GREEN_PIXEL_MAX
+        && m.cell_err <= DEFAULT_GREEN_CELL_ERR
+        && m.cell_bias <= DEFAULT_GREEN_CELL_BIAS;
+    if micro_spike || micro_cell || green_but_one_spot {
         return None;
     }
 
@@ -1472,7 +1501,9 @@ pub(crate) fn verify_pair_cached(
         let green_ok = if tiny {
             m.max <= opts.tiny_green_max && m.mean <= opts.tiny_green_mean
         } else {
-            m.cell_err <= opts.green_cell_err_max && m.cell_bias <= opts.green_cell_bias_max
+            m.cell_err <= opts.green_cell_err_max
+                && m.cell_bias <= opts.green_cell_bias_max
+                && m.max < opts.green_pixel_max
         };
         if green_ok && all_frames_verified {
             reasons.push(if tiny {
@@ -1862,6 +1893,46 @@ mod tests {
             m_patch.cell_err > DEFAULT_GREEN_CELL_ERR,
             "bottom-right border patch must blow up worst cell: {m_patch:?}"
         );
+    }
+
+    #[test]
+    fn a_small_strong_change_is_a_variant_wherever_it_is() {
+        let base = make_pattern(512, 384);
+        let feat = features_from(&base, GreenAttrs::default());
+        // A thin line that moved, inside the frame and in the border that the shift leaves out.
+        for (x0, y0) in [(250, 180), (300, 0)] {
+            let mut b = base.clone();
+            for x in x0..x0 + 6 {
+                let i = (y0 * 512 + x) * 4;
+                for c in &mut b.rgba[i..i + 3] {
+                    *c = if x % 2 == 0 {
+                        c.saturating_add(90)
+                    } else {
+                        c.saturating_sub(90)
+                    };
+                }
+            }
+            let m = compare_frame(&base, &b, false, false);
+            assert!(m.cell_err <= DEFAULT_GREEN_CELL_ERR && m.cell_bias <= DEFAULT_GREEN_CELL_BIAS);
+            let v = verify_pair(
+                &PairInput {
+                    hash_a: [1; 32],
+                    hash_b: [2; 32],
+                    rep_a: Arc::from(Path::new(r"F:\a.png")),
+                    rep_b: Arc::from(Path::new(r"F:\b.png")),
+                    feat_a: &feat,
+                    feat_b: &features_from(&b, GreenAttrs::default()),
+                    thumbs_a: Some(std::slice::from_ref(&base)),
+                    thumbs_b: Some(std::slice::from_ref(&b)),
+                    sscd_cosine: Some(0.99),
+                    sscd_csls: None,
+                    native_same_pixels: false,
+                },
+                &VerifyOptions::default(),
+            );
+            assert_eq!(v.certainty, Certainty::Yellow, "mark at {x0},{y0}: {m:?}");
+            assert_eq!(v.class, PairClass::Variant, "mark at {x0},{y0}: {m:?}");
+        }
     }
 
     #[test]

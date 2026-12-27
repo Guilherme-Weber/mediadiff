@@ -16,7 +16,7 @@ Each sidebar tab is one queue, with its count. The command line and the reports 
 - **Identical:** confirmed duplicates eligible for bulk actions, sorted by certainty first (`Exact`, then `Same pixels`, then `Re-encoded`) and then by reclaimable space:
   - **Exact:** byte-for-byte identical files (`BLAKE3` match) in different paths.
   - **Same pixels:** different file bytes, identical decoded native RGBA pixels after EXIF orientation, and matching green-blocking attributes (for example, PNG vs BMP or metadata-stripped JPEG).
-  - **Re-encoded:** visually identical images that pass Oklab micro-aligned verification (`cell_err <= 0.0206`, `cell_bias <= 0.00276`) with matching attributes.
+  - **Re-encoded:** visually identical images that pass Oklab micro-aligned verification (`cell_err <= 0.0206`, `cell_bias <= 0.00276`, worst pixel below `0.16`) with matching attributes. A small strong change, such as another expression on the same drawing, sends the pair to **Variant**.
 - **Near-identical:** no visible difference or almost none, but not proven enough for **Identical**, or blocked by an attribute (different frame count, alpha, bit depth above 8-bit, HDR, or non-sRGB color profile).
 - **Variant:** the same picture edited: cropped, rotated, mirrored, recolored, watermarked, or with a local change.
 - **Similar:** related images, such as a burst, another pose, or the same scene.
