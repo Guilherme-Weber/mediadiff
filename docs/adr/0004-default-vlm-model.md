@@ -26,8 +26,8 @@ two leading candidates disagree.
    of `unsloth/Qwen3.5-9B-GGUF` and to SHA-256 digests. Prompts, input size and the authority
    boundary of ADR 0003 do not change.
 2. Quick Setup offers only this model. Both `MiniCPM-V 4.5` presets are removed: Q6_K uses the same
-   memory with worse answers, and Q4_K_M was never measured on the new pairs. A GPU with less than
-   12 GB can still use a smaller GGUF put in `vlm\models\`, Ollama, or LM Studio.
+   memory with worse answers, and Q4_K_M was never measured on the new pairs. GPUs with
+   less than 12 GB are not a target (2026-12-27): no smaller preset is planned.
 3. The model installed by Quick Setup is saved, so other models can share the folder.
 
 ## Rejected alternatives
