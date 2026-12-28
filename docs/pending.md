@@ -24,5 +24,5 @@ Updated: 2026-12-27 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 - [x] Green accepted pictures with a small local difference; it now checks the worst pixel, border included ([ADR 0007](adr/0007-green-checks-the-worst-pixel.md)).
 - [x] That scan gave 8.08M yellow alerts, shown as 3.73M groups; the scan now keeps review sets: 1.13M alerts, 284k groups ([ADR 0008](adr/0008-yellow-review-sets.md)).
 - [ ] 284k groups are still too many to go through one by one: order or fold them by folder.
-- [ ] Verification is 75% of that scan. It decodes each thumbnail about 8 times and leaves most threads idle in the last 20 minutes. Measure a larger `--thumb-cache-mib` and a better split of the last batches.
+- [x] Verification was 75% of that scan: each thumbnail was decoded about 8 times and threads waited for each other. It is now 1.5 to 2.5 times as fast with the same verdicts ([ADR 0009](adr/0009-verification-order-and-allocator.md)); the full library was not scanned again.
 - [ ] Remove the `RUSTSEC-2026-0724` exception (`zbus`, Linux-only, not in the Windows build) from `.cargo/audit.toml` once no `zbus` older than 6.9.0 is in `Cargo.lock`. Version 5 comes from `atspi` through `gpui-kit` and has no fix yet.

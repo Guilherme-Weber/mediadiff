@@ -96,8 +96,9 @@ pub const DEFAULT_VARIANT_SSCD_MIN: f32 = 0.78;
 /// Longest side of the grayscale reference image used for FFT/NCC crop search.
 const CROP_SEARCH_MAX_SIDE: u32 = 160;
 
-/// Default RAM budget for decoded thumbnails held during batched Stage 4 verification (512 MiB).
-pub const DEFAULT_THUMB_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// Default RAM budget for decoded thumbnails, and what is computed from them, held during batched
+/// Stage 4 verification (2 GiB).
+pub const DEFAULT_THUMB_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Controls when FFT/NCC crop registration runs during verification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -899,8 +900,12 @@ fn worst_cell_mean(err: &[f32], bw: usize, bh: usize, cell: usize) -> f32 {
     max_err as f32
 }
 
-/// Linear-interpolated percentile (matches `numpy.percentile(..., q)`). Reorders `buf`.
-fn percentile(buf: &mut [f32], q: f64) -> f32 {
+/// Linear-interpolated percentile (matches `numpy.percentile(..., q)`) of values `>= 0`.
+/// Changes `buf`.
+fn percentile(buf: &mut Vec<f32>, q: f64) -> f32 {
+    // The bits of floats >= 0 sort like the floats: count them by exponent and top mantissa bits.
+    const SHIFT: u32 = 19;
+
     if buf.is_empty() {
         return 0.0;
     }
@@ -908,6 +913,18 @@ fn percentile(buf: &mut [f32], q: f64) -> f32 {
     let lo = idx_f.floor() as usize;
     let hi = (lo + 1).min(buf.len() - 1);
     let frac = (idx_f - lo as f64) as f32;
+    // Drop everything below the bin that holds the value: a high percentile leaves few to sort.
+    let mut bins = [0u32; 1 << (32 - SHIFT)];
+    for v in buf.iter() {
+        bins[(v.to_bits() >> SHIFT) as usize] += 1;
+    }
+    let (mut bin, mut below) = (0u32, 0usize);
+    while below + bins[bin as usize] as usize <= lo {
+        below += bins[bin as usize] as usize;
+        bin += 1;
+    }
+    buf.retain(|v| v.to_bits() >> SHIFT >= bin);
+    let (lo, hi) = (lo - below, hi - below);
     buf.select_nth_unstable_by(lo, f32::total_cmp);
     let v_lo = buf[lo];
     if hi == lo {
@@ -922,7 +939,7 @@ fn percentile(buf: &mut [f32], q: f64) -> f32 {
 /// `scripts/corpus-eval.py::compare_frame`).
 #[must_use]
 pub fn compare_frame(a: &RgbaImage, b: &RgbaImage, alpha: bool, tiny: bool) -> FrameMetrics {
-    compare_frame_cached(a, b, alpha, tiny, &mut None)
+    compare_frame_cached(a, b, alpha, tiny, &mut None, [None; 2])
 }
 
 fn compare_frame_cached(
@@ -931,11 +948,38 @@ fn compare_frame_cached(
     alpha: bool,
     tiny: bool,
     lab_a: &mut LabCache,
+    caches: [Option<&ImageCache>; 2],
 ) -> FrameMetrics {
-    simd::dispatch(|| compare_frame_impl(a, b, alpha, tiny, lab_a))
+    simd::dispatch(|| compare_frame_impl(a, b, alpha, tiny, lab_a, caches))
 }
 
-/// Oklab layers of image A at the last size it was compared at, reused by the next pairs of A.
+/// What pairs of the same image share, computed once from its first thumbnail when first needed.
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    keypoints: OnceLock<KeypointSet>,
+    /// Oklab layers at the size of the thumbnail, for the `alpha` flag of the first pair.
+    lab: OnceLock<(bool, Vec<LabLayer>)>,
+}
+
+impl ImageCache {
+    /// Upper bound of its memory for a thumbnail of `pixels`.
+    pub(crate) const fn max_bytes(pixels: usize, alpha: bool) -> usize {
+        const KEYPOINTS: usize = 485 * size_of::<geom::Keypoint>();
+        let layers = if alpha { 2 } else { 1 };
+        pixels
+            .saturating_mul(layers * 3 * size_of::<f32>())
+            .saturating_add(KEYPOINTS)
+    }
+
+    fn lab(&self, img: &RgbaImage, alpha: bool) -> Option<&[LabLayer]> {
+        let (of, layers) = self
+            .lab
+            .get_or_init(|| (alpha, simd::dispatch(|| lab_layers(img, alpha))));
+        (*of == alpha).then_some(layers)
+    }
+}
+
+/// Oklab layers of image A at the last smaller size it was compared at, reused by the next pairs of A.
 pub(crate) type LabCache = Option<((u32, u32, bool), Vec<LabLayer>)>;
 
 #[inline(always)]
@@ -945,6 +989,7 @@ fn compare_frame_impl(
     alpha: bool,
     tiny: bool,
     lab_a: &mut LabCache,
+    caches: [Option<&ImageCache>; 2],
 ) -> FrameMetrics {
     let valid = |img: &RgbaImage| -> bool {
         img.width > 0
@@ -980,11 +1025,26 @@ fn compare_frame_impl(
         w /= 2;
         h /= 2;
     }
-    if lab_a.as_ref().is_none_or(|(k, _)| *k != (w, h, alpha)) {
-        *lab_a = Some(((w, h, alpha), lab_layers(&resized(a, w, h, alpha), alpha)));
-    }
-    let la: &[LabLayer] = lab_a.as_ref().map_or(&[], |(_, l)| l);
-    let lb = lab_layers(&resized(b, w, h, alpha), alpha);
+    let [cached_a, cached_b] = [(a, caches[0]), (b, caches[1])].map(|(img, cache)| {
+        cache
+            .filter(|_| (img.width, img.height) == (w, h))
+            .and_then(|c| c.lab(img, alpha))
+    });
+    let la: &[LabLayer] = if let Some(l) = cached_a {
+        l
+    } else {
+        if lab_a.as_ref().is_none_or(|(k, _)| *k != (w, h, alpha)) {
+            *lab_a = Some(((w, h, alpha), lab_layers(&resized(a, w, h, alpha), alpha)));
+        }
+        lab_a.as_ref().map_or(&[], |(_, l)| l)
+    };
+    let owned_b;
+    let lb: &[LabLayer] = if let Some(l) = cached_b {
+        l
+    } else {
+        owned_b = lab_layers(&resized(b, w, h, alpha), alpha);
+        &owned_b
+    };
 
     let wu = w as usize;
     let hu = h as usize;
@@ -1021,7 +1081,7 @@ fn compare_frame_impl(
         for (&(dx, dy), row) in shifts.iter().zip(rows.chunks_exact_mut(bw)) {
             let a_at = ay * wu + m;
             let b_at = (ay as isize + dy) as usize * wu + (m as isize + dx) as usize;
-            for (li, (xa, yb)) in la.iter().zip(&lb).enumerate() {
+            for (li, (xa, yb)) in la.iter().zip(lb).enumerate() {
                 let (pa, pb) = (xa.row(a_at, bw), yb.row(b_at, bw));
                 if li == 0 {
                     row_distance(pa, pb, row);
@@ -1082,7 +1142,7 @@ fn compare_frame_impl(
         )
     };
 
-    for (xa, yb) in la.iter().zip(&lb) {
+    for (xa, yb) in la.iter().zip(lb) {
         let mut sum_a = [0.0f64; 3];
         let mut sum_b = [0.0f64; 3];
         let mut sum_aa = [0.0f64; 3];
@@ -1209,7 +1269,7 @@ fn compare_frame_impl(
                 continue;
             };
             let (pa, pb) = (y * wu + x, by * wu + bx);
-            for (xa, yb) in la.iter().zip(&lb) {
+            for (xa, yb) in la.iter().zip(lb) {
                 let e: f32 = (0..3).map(|c| (yb.0[c][pb] - xa.0[c][pa]).powi(2)).sum();
                 max_err = max_err.max(e.sqrt());
             }
@@ -1355,14 +1415,14 @@ pub fn verify_pair(input: &PairInput<'_>, opts: &VerifyOptions) -> PairVerdict {
     verify_pair_cached(input, None, None, &mut None, opts)
 }
 
-/// Internal entry point used by [`verify_candidates`] to share lazily extracted [`KeypointSet`]s
-/// across pairs inside a thumbnail batch, and the Oklab layers of image A (`lab_a`: `None` before
+/// Internal entry point used by [`verify_candidates`] to share the [`ImageCache`] of each image
+/// across pairs inside a thumbnail batch, and the resized Oklab layers of image A (`lab_a`: `None` before
 /// the first pair of that image) across its consecutive pairs.
 #[must_use]
 pub(crate) fn verify_pair_cached(
     input: &PairInput<'_>,
-    kp_a: Option<&OnceLock<KeypointSet>>,
-    kp_b: Option<&OnceLock<KeypointSet>>,
+    cache_a: Option<&ImageCache>,
+    cache_b: Option<&ImageCache>,
     lab_a: &mut LabCache,
     opts: &VerifyOptions,
 ) -> PairVerdict {
@@ -1440,7 +1500,8 @@ pub(crate) fn verify_pair_cached(
         && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
     {
         let tb0_rot = oriented(tb0, orient);
-        let mut m = compare_frame_cached(ta0, &tb0_rot, alpha, tiny, lab_a);
+        let caches = [cache_a, cache_b.filter(|_| orient == 0)];
+        let mut m = compare_frame_cached(ta0, &tb0_rot, alpha, tiny, lab_a, caches);
         if fa.attrs.frames > 1
             && fb.attrs.frames > 1
             && ta_list.len() == tb_list.len()
@@ -1467,7 +1528,7 @@ pub(crate) fn verify_pair_cached(
             && let (Some(ta_list), Some(tb_list)) = (input.thumbs_a, input.thumbs_b)
             && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
         {
-            let mut m = compare_frame_cached(ta0, tb0, alpha, tiny, lab_a);
+            let mut m = compare_frame_cached(ta0, tb0, alpha, tiny, lab_a, [cache_a, cache_b]);
             if fa.attrs.frames > 1
                 && fb.attrs.frames > 1
                 && ta_list.len() == tb_list.len()
@@ -1662,17 +1723,17 @@ pub(crate) fn verify_pair_cached(
             && let (Some(ta0), Some(tb0)) = (ta_list.first(), tb_list.first())
         {
             let owned_a;
-            let ka: &KeypointSet = if let Some(cell) = kp_a {
-                cell.get_or_init(|| geom::extract_keypoints(ta0))
+            let ka: &KeypointSet = if let Some(c) = cache_a {
+                c.keypoints.get_or_init(|| geom::extract_keypoints(ta0))
             } else {
                 owned_a = geom::extract_keypoints(ta0);
                 &owned_a
             };
             let owned_b;
             let kb: &KeypointSet = if orient == 0
-                && let Some(cell) = kp_b
+                && let Some(c) = cache_b
             {
-                cell.get_or_init(|| geom::extract_keypoints(tb0))
+                c.keypoints.get_or_init(|| geom::extract_keypoints(tb0))
             } else {
                 let tb0_rot = oriented(tb0, orient);
                 owned_b = geom::extract_keypoints(&tb0_rot);
@@ -1819,6 +1880,130 @@ mod tests {
             let x = f32::from_bits(bits);
             assert_eq!(cbrt(x), f64::from(x).cbrt() as f32, "cbrt({x:e})");
         }
+    }
+
+    #[test]
+    fn percentile_matches_a_full_sort() {
+        let mut state = 0x9e37_79b9_u32;
+        for n in [1usize, 2, 7, 100, 5_000] {
+            // Zeros, repeated values and several orders of magnitude.
+            let values: Vec<f32> = (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = (state >> 20) as f32 / 4096.0;
+                    if v < 0.2 { 0.0 } else { v * v * v }
+                })
+                .collect();
+            let mut sorted = values.clone();
+            sorted.sort_unstable_by(f32::total_cmp);
+            for q in [0.0, 50.0, 99.0, 100.0] {
+                let at = (q / 100.0) * (n - 1) as f64;
+                let (lo, hi) = (at.floor() as usize, (at.floor() as usize + 1).min(n - 1));
+                let frac = (at - lo as f64) as f32;
+                let want = sorted[lo] + (sorted[hi] - sorted[lo]) * frac;
+                assert_eq!(percentile(&mut values.clone(), q), want, "n {n} q {q}");
+            }
+        }
+    }
+
+    /// Ten 512 px images, each paired with the next two: with the smallest budget only a few fit
+    /// in a batch, but the ones the next batch needs stay in memory and are not decoded again.
+    #[test]
+    fn small_batches_decode_each_image_once_and_change_no_verdict() {
+        use crate::knn::CandidateSources;
+        use std::sync::atomic::AtomicBool;
+
+        let mut fs = crate::scan::MemFs::default();
+        let mut images = Vec::new();
+        for i in 0..10u8 {
+            let mut img = make_pattern(512, 512);
+            for px in img
+                .rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .take(9_000 * usize::from(i))
+            {
+                px[0] = px[0].wrapping_add(90);
+            }
+            let mut png = Vec::new();
+            image::ImageEncoder::write_image(
+                image::codecs::png::PngEncoder::new(&mut png),
+                &img.rgba,
+                512,
+                512,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+            // The hash order is not the path order.
+            let path = std::path::PathBuf::from(format!(r"C:\lib\{i}.png"));
+            fs.put(&path, &png, 0, None);
+            images.push((
+                [i.wrapping_mul(77); 32],
+                path,
+                features_from(&img, GreenAttrs::default()),
+            ));
+        }
+        let reps: std::collections::HashMap<[u8; 32], VerifyRep<'_>> = images
+            .iter()
+            .map(|(h, path, features)| {
+                (
+                    *h,
+                    VerifyRep {
+                        path,
+                        kind: Kind::Png,
+                        features,
+                    },
+                )
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        for i in 0..images.len() {
+            for j in (i + 1..images.len()).take(2) {
+                let (a, b) = if images[i].0 < images[j].0 {
+                    (i, j)
+                } else {
+                    (j, i)
+                };
+                candidates.push(crate::knn::CandidatePair {
+                    hash_a: images[a].0,
+                    hash_b: images[b].0,
+                    rep_a: Arc::from(images[a].1.as_path()),
+                    rep_b: Arc::from(images[b].1.as_path()),
+                    sscd_cosine: Some(0.9),
+                    sscd_csls: None,
+                    phash_best8: 10,
+                    phash_orient: 0,
+                    sources: CandidateSources {
+                        from_sscd: true,
+                        from_phash: false,
+                    },
+                });
+            }
+        }
+        let run = |thumb_budget_bytes: usize| {
+            verify_candidates(
+                &fs,
+                &candidates,
+                &reps,
+                &VerifyContext {
+                    opts: &VerifyOptions {
+                        thumb_budget_bytes,
+                        ..VerifyOptions::default()
+                    },
+                    read_opts: &crate::read::ReadOptions::default(),
+                    decode_threads: 2,
+                    cancel: &AtomicBool::new(false),
+                    progress: None,
+                },
+            )
+        };
+        let (small, large) = (run(0), run(DEFAULT_THUMB_BUDGET_BYTES));
+        assert_eq!(small.verdicts.len(), candidates.len());
+        assert!(small.verdicts.iter().all(|v| v.frame.is_some()));
+        assert_eq!(small.verdicts, large.verdicts);
+        assert_eq!(large.stats.thumbs_decoded, 10);
+        assert_eq!(small.stats.thumbs_decoded, 10);
     }
 
     #[test]

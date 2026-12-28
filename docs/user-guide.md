@@ -75,7 +75,7 @@ mediadiff update [--check]
 | `--no-embed` | off | Stop after Stage 2 decoding and perceptual hashes. |
 | `--no-verify` | off | Stop after Stage 3 candidate search. |
 | `--crop-mode <off\|auto\|always>` | `off` | Batch FFT/NCC crop registration during Stage 4. |
-| `--thumb-cache-mib <n>` | `512` | RAM budget for Stage 4 thumbnails (`>= 1`). |
+| `--thumb-cache-mib <n>` | `2048` | RAM budget for Stage 4 thumbnails and what is computed from them (`>= 1`). |
 | `--all-alerts` | off | Keep every Yellow pair, also those that only link two images already on review. On a large library this can be millions. |
 | `--model <file>` | auto-discover | Explicit path to `sscd_disc_mixup.onnx`. |
 | `--ep <auto\|dml\|cuda\|cpu>` | `auto` | Execution provider for SSCD embeddings. |

@@ -1,10 +1,10 @@
-//! Batched, disk-friendly Stage 4 candidate verification driver with connected-component
-//! thumbnail clustering.
+//! Batched Stage 4 candidate verification driver: linked images together, thumbnails kept between
+//! batches.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -18,13 +18,14 @@ use crate::read::{self, Opener, ReadOptions};
 use crate::scan::FsView;
 
 use super::{
-    CropMode, FRAME_AR_LOG_TOL, KeypointSet, LabCache, PairClass, PairInput, PairVerdict,
+    CropMode, FRAME_AR_LOG_TOL, ImageCache, LabCache, PairClass, PairInput, PairVerdict,
     VerifyOptions, VerifyOutcome, VerifyRep, aspect_log_diff, choose_orientation, verify_pair,
     verify_pair_cached,
 };
 
 // ---- Batched disk-friendly verification driver ---------------------------------------------
 
+/// Memory of the thumbnails of an image and of its [`ImageCache`].
 fn estimate_thumb_bytes(f: &ImageFeatures) -> usize {
     let (tw, th) = decode::fit_max_side(f.width, f.height, decode::THUMB_MAX_SIDE);
     let frames = if f.attrs.frames > 2 {
@@ -34,11 +35,10 @@ fn estimate_thumb_bytes(f: &ImageFeatures) -> usize {
     } else {
         1usize
     };
-    (tw as usize)
-        .saturating_mul(th as usize)
-        .saturating_mul(4)
-        .saturating_mul(frames)
-        .max(4096)
+    let pixels = (tw as usize).saturating_mul(th as usize);
+    pixels
+        .saturating_mul(4 * frames)
+        .saturating_add(ImageCache::max_bytes(pixels, f.attrs.alpha_used))
 }
 
 /// Execution context for [`verify_candidates`].
@@ -155,9 +155,7 @@ pub fn verify_candidates<F: FsView + Opener>(
         }
     }
 
-    // Order thumbnail-requiring pairs by connected component so clusters of related images land in
-    // the same memory-bounded batch (drastically reducing redundant thumbnail decodes across batches).
-    cluster_pairs_by_component(&mut thumb_indices, candidates);
+    sort_pairs_by_links(&mut thumb_indices, candidates, reps);
 
     // 2. Partition `thumb_indices` into memory-bounded batches whose unique thumbnails fit inside
     //    `opts.thumb_budget_bytes`.
@@ -221,15 +219,22 @@ pub fn verify_candidates<F: FsView + Opener>(
         decode_threads.clamp(1, 64)
     };
 
-    for (batch_pairs, batch_hashes) in batches {
+    // Thumbnails, and what was computed from them, of the images that the next batch needs again.
+    let mut thumbs_map: HashMap<[u8; 32], Vec<RgbaImage>> = HashMap::new();
+    let mut image_cache: HashMap<[u8; 32], ImageCache> = HashMap::new();
+
+    for (mut batch_pairs, batch_hashes) in batches {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
             outcome.stats.elapsed = t0.elapsed();
             return outcome;
         }
+        thumbs_map.retain(|h, _| batch_hashes.binary_search(h).is_ok());
+        image_cache.retain(|h, _| thumbs_map.contains_key(h));
         // Sort files by path key so HDD reads happen in disk/listing order.
         let mut to_read: Vec<([u8; 32], Kind, PathBuf)> = batch_hashes
             .into_iter()
+            .filter(|h| !thumbs_map.contains_key(h))
             .filter_map(|h| reps.get(&h).map(|r| (h, r.kind, r.path.to_path_buf())))
             .collect();
         to_read.sort_by_cached_key(|(_, _, p)| path_key(p));
@@ -237,9 +242,6 @@ pub fn verify_candidates<F: FsView + Opener>(
         let paths: Vec<&Path> = to_read.iter().map(|(_, _, p)| p.as_path()).collect();
         let mut ropts = *read_opts;
         ropts.keep_bytes = true;
-
-        let mut thumbs_map: HashMap<[u8; 32], Vec<RgbaImage>> =
-            HashMap::with_capacity(to_read.len());
 
         struct ThumbJob {
             hash: [u8; 32],
@@ -323,10 +325,9 @@ pub fn verify_candidates<F: FsView + Opener>(
             return outcome;
         }
 
-        // Lazily extract keypoints at most once per unique image in this batch (only for pairs
-        // that fall through to geometric RANSAC).
-        let kp_cache: HashMap<[u8; 32], OnceLock<KeypointSet>> =
-            thumbs_map.keys().map(|&h| (h, OnceLock::new())).collect();
+        for &h in thumbs_map.keys() {
+            image_cache.entry(h).or_default();
+        }
 
         // Parallel verification of every pair in this batch.
         let verify_one = |ci: usize, lab_a: &mut LabCache| {
@@ -359,8 +360,8 @@ pub fn verify_candidates<F: FsView + Opener>(
                     sscd_csls: cand.sscd_csls,
                     native_same_pixels,
                 },
-                kp_cache.get(&cand.hash_a),
-                kp_cache.get(&cand.hash_b),
+                image_cache.get(&cand.hash_a),
+                image_cache.get(&cand.hash_b),
                 lab_a,
                 opts,
             );
@@ -369,6 +370,7 @@ pub fn verify_candidates<F: FsView + Opener>(
             }
             Some(v)
         };
+        batch_pairs.sort_unstable_by_key(|&ci| (candidates[ci].hash_a, candidates[ci].hash_b));
         // Pairs are sorted by image A: a run of pairs with the same A converts it to Oklab once
         // (long runs are split so that threads share them).
         const MAX_RUN: usize = 16;
@@ -425,45 +427,65 @@ pub fn verify_candidates<F: FsView + Opener>(
     outcome
 }
 
-/// Groups candidate indices by connected components of their `(hash_a, hash_b)` graph so pairs
-/// sharing images pack into the same thumbnail batch. Deterministic regardless of input order.
-fn cluster_pairs_by_component(thumb_indices: &mut [usize], candidates: &[CandidatePair]) {
-    if thumb_indices.len() < 2 {
-        return;
-    }
-    let mut nodes: Vec<[u8; 32]> = Vec::with_capacity(thumb_indices.len() * 2);
-    for &ci in thumb_indices.iter() {
-        nodes.push(candidates[ci].hash_a);
-        nodes.push(candidates[ci].hash_b);
-    }
-    nodes.sort_unstable();
-    nodes.dedup();
-    let idx_of: HashMap<[u8; 32], usize> = nodes.iter().enumerate().map(|(i, &h)| (h, i)).collect();
-    let mut parent: Vec<usize> = (0..nodes.len()).collect();
-    let find = |parent: &mut [usize], mut x: usize| -> usize {
-        while parent[x] != x {
-            let p = parent[x];
-            parent[x] = parent[p];
-            x = p;
+/// Sorts pairs so that the pairs of an image are close together: images are numbered by walking the
+/// links between them (breadth first, from the first path of each connected set), and pairs follow
+/// their later image. Sets come in path order, so small ones are read in listing order.
+/// Deterministic regardless of input order.
+fn sort_pairs_by_links(
+    thumb_indices: &mut [usize],
+    candidates: &[CandidatePair],
+    reps: &HashMap<[u8; 32], VerifyRep<'_>>,
+) {
+    let mut images: Vec<(String, [u8; 32])> = thumb_indices
+        .iter()
+        .flat_map(|&ci| [candidates[ci].hash_a, candidates[ci].hash_b])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|h| {
+            (
+                reps.get(&h).map_or_else(String::new, |r| path_key(r.path)),
+                h,
+            )
+        })
+        .collect();
+    images.sort_unstable();
+    let by_path: HashMap<[u8; 32], usize> = images
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, h))| (h, i))
+        .collect();
+    let ends = |ci: usize| [candidates[ci].hash_a, candidates[ci].hash_b].map(|h| by_path[&h]);
+    let mut links: Vec<(usize, usize)> = thumb_indices
+        .iter()
+        .flat_map(|&ci| {
+            let [a, b] = ends(ci);
+            [(a, b), (b, a)]
+        })
+        .collect();
+    links.sort_unstable();
+
+    let mut number = vec![None; images.len()];
+    let mut walk = Vec::with_capacity(images.len());
+    for start in 0..images.len() {
+        if number[start].is_some() {
+            continue;
         }
-        x
-    };
-    for &ci in thumb_indices.iter() {
-        let ra = find(&mut parent, idx_of[&candidates[ci].hash_a]);
-        let rb = find(&mut parent, idx_of[&candidates[ci].hash_b]);
-        if ra != rb {
-            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-            parent[hi] = lo;
+        let mut next = walk.len();
+        number[start] = Some(next);
+        walk.push(start);
+        while let Some(&image) = walk.get(next) {
+            next += 1;
+            let from = links.partition_point(|l| l.0 < image);
+            for &(_, other) in links[from..].iter().take_while(|l| l.0 == image) {
+                if number[other].is_none() {
+                    number[other] = Some(walk.len());
+                    walk.push(other);
+                }
+            }
         }
-    }
-    let mut comp_size: Vec<usize> = vec![0; nodes.len()];
-    for i in 0..nodes.len() {
-        let r = find(&mut parent, i);
-        comp_size[r] += 1;
     }
     thumb_indices.sort_by_cached_key(|&ci| {
-        let c = &candidates[ci];
-        let r = find(&mut parent, idx_of[&c.hash_a]);
-        (std::cmp::Reverse(comp_size[r]), r, c.hash_a, c.hash_b)
+        let [a, b] = ends(ci).map(|i| number[i]);
+        (a.max(b), a.min(b))
     });
 }

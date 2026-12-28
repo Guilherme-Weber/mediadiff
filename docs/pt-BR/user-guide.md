@@ -75,7 +75,7 @@ mediadiff update [--check]
 | `--no-embed` | desligado | Para após decodificação e hashes perceptuais (Etapa 2). |
 | `--no-verify` | desligado | Para após busca de candidatos (Etapa 3). |
 | `--crop-mode <off\|auto\|always>` | `off` | Registro de recorte FFT/NCC em lote na Etapa 4. |
-| `--thumb-cache-mib <n>` | `512` | Teto de RAM para miniaturas na Etapa 4 (`>= 1`). |
+| `--thumb-cache-mib <n>` | `2048` | Teto de RAM para as miniaturas da Etapa 4 e o que é calculado a partir delas (`>= 1`). |
 | `--all-alerts` | desligado | Guarda todos os pares amarelos, inclusive os que só ligam duas imagens que já estão em revisão. Em uma biblioteca grande podem ser milhões. |
 | `--model <arquivo>` | autodescoberta | Caminho explícito para `sscd_disc_mixup.onnx`. |
 | `--ep <auto\|dml\|cuda\|cpu>` | `auto` | Provedor de execução para embeddings SSCD. |

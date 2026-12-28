@@ -27,6 +27,11 @@ use mediadiff::verify::{CropMode, VerifyOptions};
 #[cfg(feature = "ui")]
 use mediadiff::workspace::UiOptions;
 
+/// The Windows heap serializes blocks of 16 KiB and up: decoding and verification threads spent more
+/// time waiting for each other than working.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
@@ -51,7 +56,7 @@ Scan options:
   --no-embed             Skip Stage 3/4 (Stage 1 + 2 only)
   --no-verify            Skip Stage 4 layered verification and grouping (Stage 1–3 only)
   --crop-mode <off|auto|always> FFT/NCC crop registration mode (default: off)
-  --thumb-cache-mib <n>  Thumbnail RAM budget during verification, in MiB (default 512)
+  --thumb-cache-mib <n>  Thumbnail RAM budget during verification, in MiB (default 2048)
   --all-alerts           Keep every yellow alert, also between images already on review
   --model <file>         Path to sscd_disc_mixup.onnx (auto-discovered if omitted)
   --ep <auto|dml|cuda|cpu>      Execution provider for SSCD embeddings (default: auto)
@@ -144,7 +149,7 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, 
         no_embed: false,
         no_verify: false,
         crop_mode: CropMode::Off,
-        thumb_cache_mib: 512,
+        thumb_cache_mib: 2048,
         all_alerts: false,
         model: None,
         ep: EpPreference::Auto,
