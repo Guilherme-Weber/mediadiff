@@ -29,7 +29,7 @@ was in use before the scan. The cache takes 4.1 GiB on disk and the review sessi
 - **Verification is three quarters of the time.** It decoded 6.9M thumbnails for 0.9M images, about 8
   times each, because the candidates do not fit the 512 MiB thumbnail budget. It used about 10 of
   the 16 threads for most of the run, then 2 to 4 in the last 20 minutes, which verified under 1%
-  of the pairs.
+  of the pairs. Each image is decoded far fewer times since then ([ADR 0009](adr/0009-verification-order-and-allocator.md)).
 - **The alerts come from sets of near-equal frames.** 57% of the alert entries point into one folder
   of game frames and 18% into one of game textures, and 94% of the pairs are inside one folder tree.
   A median image has 14 alerts and the worst 801: each frame of an animation is reported against

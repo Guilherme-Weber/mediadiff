@@ -34,7 +34,7 @@ Date: 2026-12-15. Implemented across `src/verify.rs` and `src/groups.rs`, and in
        alerts and never promotes a pair to `Green`.
   - **Batched disk-friendly verification driver (`verify_candidates`)**: pre-screens candidates by
     header/hash, partitions thumbnail-requiring pairs into memory-bounded batches (`--thumb-cache-mib`,
-    default 512 MiB), reads files in listing order via `FsView + Opener`, decodes thumbnails on a
+    default 512 MiB, 2 GiB since [ADR 0009](adr/0009-verification-order-and-allocator.md)), reads files in listing order via `FsView + Opener`, decodes thumbnails on a
     bounded worker pool, and verifies pairs in parallel with Rayon.
 - **Deterministic non-chaining grouping (`src/groups.rs`)**:
   - **Equivalence classes**: `Exact` bytes and `SamePixels` (Stage 2 + Stage 4 lazy) merge via
@@ -77,7 +77,8 @@ cache, CUDA kNN):
   lifting green recall to match Spike d Python (**48.65%** all / **47.05%** test; `exif_orientation_6`
   61.5% -> **83.3%**, `jpeg_q95` 57.6% -> **64.4%**, `telegram` 38.6% -> **45.0%**, `down_75` 32.0%
   -> **42.6%**) and reclaiming **1,930.4 MiB** across **2,265** extra copies.
-- **Component-clustered 512 MiB batching (`cluster_pairs_by_component`)**: reduced redundant
+- **Component-clustered 512 MiB batching (`cluster_pairs_by_component`, replaced by the link order of
+  [ADR 0009](adr/0009-verification-order-and-allocator.md))**: reduced redundant
   thumbnail decodes at the default 512 MiB budget by **9.2x** (`63,641` -> **6,919**), cutting
   default Stage 4 verification wall time from **267.3 s** to **146.8 s**.
 - **Breakdown (post-audit, `--crop-mode off`, 67,306 candidates)**: 3,764 green (133 `same_pixels`
@@ -125,7 +126,7 @@ exact Spike d labels and `s0066` exclusion):
 - **Strict crop coverage bound & `is_same_px` guard (`src/verify.rs`)**: `crop_confirmed` requires
   `cover < 0.96` so full-frame re-encodes/edits are not labeled as crops, and `is_same_px` ensures
   attribute-blocked same-pixel pairs always land in `Yellow / Edited`.
-- **Connected-component batch clustering (`cluster_pairs_by_component`)**: orders thumbnail-requiring
+- **Connected-component batch clustering (`cluster_pairs_by_component`, since replaced)**: orders thumbnail-requiring
   candidates by connected component `(Reverse(comp_size), root, hash_a, hash_b)` so duplicate
   clusters stay inside a single 512 MiB thumbnail batch (`63,641` -> `6,919` decodes).
 - **Buffer bounds hardening (`src/verify.rs`)**: `orient_rgba`, `box_resize_rgba`, and `lab_layers`

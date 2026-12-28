@@ -28,6 +28,7 @@ gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre"
 half = "2.7.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
 lexopt = "0.3.2"
+mimalloc = "0.1.52"
 moxcms = "0.9.2"
 mozjpeg = "0.10.13"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "cuda", "directml"] }

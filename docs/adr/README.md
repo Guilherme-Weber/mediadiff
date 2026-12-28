@@ -12,3 +12,4 @@ Each record captures a measured technical choice, rejected alternatives, and the
 | [0006](0006-weak-geometry-needs-matching-pixels.md) | A weak geometric match must also match in pixels | Accepted | 2026-12-27 |
 | [0007](0007-green-checks-the-worst-pixel.md) | Green also checks the worst pixel, border included | Accepted | 2026-12-27 |
 | [0008](0008-yellow-review-sets.md) | The scan keeps review sets, not every Yellow pair | Accepted | 2026-12-27 |
+| [0009](0009-verification-order-and-allocator.md) | Verification follows the links between images, and the app uses mimalloc | Accepted | 2026-12-28 |

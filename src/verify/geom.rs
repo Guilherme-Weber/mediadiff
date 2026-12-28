@@ -590,6 +590,7 @@ pub fn overlap_same(a: &RgbaImage, b: &RgbaImage, m: &GeomMatch) -> Option<f32> 
     const PX: usize = 14;
     const SIDE: usize = CELLS * PX;
     const SHIFT: i32 = 3;
+    const LANES7: usize = 2 * SHIFT as usize + 1;
     let (la, wa, ha) = rgba_to_luma(a)?;
     let (lb, wb, hb) = rgba_to_luma(b)?;
     let (sa, sb) = (wa.max(ha) as f32, wb.max(hb) as f32);
@@ -619,28 +620,42 @@ pub fn overlap_same(a: &RgbaImage, b: &RgbaImage, m: &GeomMatch) -> Option<f32> 
             ga[y * SIDE + x] = sample(&la, wa, ha, ax * sa, ay * sa);
         }
     }
+    // `gb` with a border of `SHIFT` zeros, and 1 inside / 0 on the border: a pixel shifted out of
+    // the area adds zeros, so that the horizontal shifts of a cell run side by side.
+    const WIDE: usize = SIDE + 2 * SHIFT as usize;
+    let (mut padded, mut inside) = (vec![0.0f32; WIDE * WIDE], vec![0.0f32; WIDE * WIDE]);
+    for (y, row) in gb.as_chunks::<SIDE>().0.iter().enumerate() {
+        let at = (y + SHIFT as usize) * WIDE + SHIFT as usize;
+        padded[at..at + SIDE].copy_from_slice(row);
+        inside[at..at + SIDE].fill(1.0);
+    }
     // Per cell: does it have texture, and its best correlation within a small shift.
     let cell = |cx: usize, cy: usize| {
         let (mut best, mut textured) = (-1.0f32, false);
         for dy in -SHIFT..=SHIFT {
-            for dx in -SHIFT..=SHIFT {
-                let (mut n, mut ma, mut mb) = (0.0f32, 0.0f32, 0.0f32);
-                let (mut aa, mut bb, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+            // [n, a, b, aa, bb, ab] of every horizontal shift; the 8th lane is not used.
+            let mut sums = [[0.0f32; 8]; 6];
+            simd::dispatch(|| {
                 for y in cy * PX..(cy + 1) * PX {
+                    let row = (y as i32 + dy + SHIFT) as usize * WIDE;
                     for x in cx * PX..(cx + 1) * PX {
-                        let (u, v) = (x as i32 + dx, y as i32 + dy);
-                        if u < 0 || v < 0 || u >= SIDE as i32 || v >= SIDE as i32 {
-                            continue;
+                        let p = ga[y * SIDE + x];
+                        let (mut q, mut i) = ([0.0f32; 8], [0.0f32; 8]);
+                        q[..LANES7].copy_from_slice(&padded[row + x..row + x + LANES7]);
+                        i[..LANES7].copy_from_slice(&inside[row + x..row + x + LANES7]);
+                        for l in 0..8 {
+                            sums[0][l] += i[l];
+                            sums[1][l] += p * i[l];
+                            sums[2][l] += q[l];
+                            sums[3][l] += p * p * i[l];
+                            sums[4][l] += q[l] * q[l];
+                            sums[5][l] += p * q[l];
                         }
-                        let (p, q) = (ga[y * SIDE + x], gb[v as usize * SIDE + u as usize]);
-                        n += 1.0;
-                        ma += p;
-                        mb += q;
-                        aa += p * p;
-                        bb += q * q;
-                        ab += p * q;
                     }
                 }
+            });
+            for dx in -SHIFT..=SHIFT {
+                let [n, ma, mb, aa, bb, ab] = sums.map(|s| s[(dx + SHIFT) as usize]);
                 let va = (aa / n - (ma / n).powi(2)).max(0.0);
                 let vb = (bb / n - (mb / n).powi(2)).max(0.0);
                 if dx == 0 && dy == 0 {
@@ -653,10 +668,13 @@ pub fn overlap_same(a: &RgbaImage, b: &RgbaImage, m: &GeomMatch) -> Option<f32> 
         }
         textured.then_some(best >= 0.6)
     };
+    let cells: Vec<Option<bool>> = (0..CELLS * CELLS)
+        .map(|i| cell(i % CELLS, i / CELLS))
+        .collect();
     let share = |r: std::ops::Range<usize>| {
         let v: Vec<bool> = r
             .clone()
-            .flat_map(|cy| r.clone().filter_map(move |cx| cell(cx, cy)))
+            .flat_map(|cy| cells[cy * CELLS..][r.clone()].iter().flatten().copied())
             .collect();
         (!v.is_empty()).then(|| v.iter().filter(|&&c| c).count() as f32 / v.len() as f32)
     };
