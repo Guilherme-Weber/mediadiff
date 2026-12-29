@@ -62,3 +62,20 @@ Date: 2026-12-29. Same machine, library (34 more files), options and empty cache
   links. 77 members are now grouped with an image they were not grouped with before. In all but one case, a new
   file, 1.4.1 had already linked the two sides with an alert: when a wrong link leaves a group, its other members
   can join a better one.
+
+### Where the memory peak came from
+
+Memory rose by 2 to 6 GiB for about 10 s dozens of times during verification, each time a batch was read. The 17.4 GiB
+were the largest of these rises. Up to 16 threads each opened an image, and a 64 MP PNG takes about 0.5 GB (the raw
+bytes and an RGBA copy). Only the bytes of the files had a bound.
+
+All images open at the same time now share 2 GiB (`decode::DECODE_BUDGET`), estimated from the header, in the first
+reading too. An RGBA PNG is no longer copied. Verification of saved pairs from this library:
+
+| Set | Peak before | Peak after | Time before | Time after |
+| --- | ---: | ---: | ---: | ---: |
+| 1,275 images of 12 MP or more | 11.3 and 9.9 GiB | **5.2 and 5.9 GiB** | 62.0 and 59.1 s | 61.8 and 63.1 s |
+| 202 images of 32 MP or more | 10.5 and 10.8 GiB | **4.3 and 5.0 GiB** | 20.7 and 21.0 s | 21.3 and 21.0 s |
+
+The verdicts are equal. Whole scans of two ordinary folders (3,547 and 3,947 images, 4 to 5 MP on average) take the same time
+as with 1.5.0 and find the same pairs and groups. The full library was not scanned again with this change.

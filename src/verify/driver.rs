@@ -219,6 +219,8 @@ pub fn verify_candidates<F: FsView + Opener>(
         decode_threads.clamp(1, 64)
     };
 
+    let decode_budget = read::Budget::new(decode::DECODE_BUDGET);
+
     // Thumbnails, and what was computed from them, of the images that the next batch needs again.
     let mut thumbs_map: HashMap<[u8; 32], Vec<RgbaImage>> = HashMap::new();
     let mut image_cache: HashMap<[u8; 32], ImageCache> = HashMap::new();
@@ -257,12 +259,17 @@ pub fn verify_candidates<F: FsView + Opener>(
             for _ in 0..workers {
                 let jrx = jrx.clone();
                 let otx = otx.clone();
+                let decode_budget = &decode_budget;
                 s.spawn(move || {
                     for job in jrx {
                         if cancel.load(Ordering::Relaxed) {
                             drop(job.bytes);
                             break;
                         }
+                        let need = decode::memory_needed(job.kind, &job.bytes, true);
+                        let Some(permit) = decode_budget.acquire(need, cancel) else {
+                            break;
+                        };
                         let (thumbs, native) = match decode::decode_for_verify(
                             job.kind,
                             &job.bytes,
@@ -271,6 +278,7 @@ pub fn verify_candidates<F: FsView + Opener>(
                             Ok((t, nh)) => (Some(t), nh),
                             Err(_) => (None, None),
                         };
+                        drop(permit);
                         drop(job.bytes);
                         if otx.send((job.hash, thumbs, native)).is_err() {
                             break;

@@ -707,6 +707,7 @@ pub fn run<F: FsView + Opener>(
         }
     };
 
+    let decode_budget = read::Budget::new(decode::DECODE_BUDGET);
     std::thread::scope(|s| {
         // The readers, decoders and embedder watch `stop`: user cancel, cache or embed error.
         s.spawn(|| {
@@ -798,6 +799,7 @@ pub fn run<F: FsView + Opener>(
             let (dtx, drx) = crossbeam_channel::bounded::<DecodeJob>(workers * 2);
             let (rtx, rrx) = crossbeam_channel::unbounded::<([u8; 32], Stage2Result)>();
             for _ in 0..workers {
+                let decode_budget = &decode_budget;
                 let drx = drx.clone();
                 let rtx = rtx.clone();
                 let ttx = ten_tx_opt.clone();
@@ -808,7 +810,12 @@ pub fn run<F: FsView + Opener>(
                             drop(job.bytes);
                             break;
                         }
+                        let need = decode::memory_needed(job.kind, &job.bytes, false);
+                        let Some(permit) = decode_budget.acquire(need, stop) else {
+                            break;
+                        };
                         let decoded = decode::decode_image(job.kind, &job.bytes);
+                        drop(permit);
                         // Return the read memory budget permit immediately after decoding.
                         drop(job.bytes);
                         match decoded {
