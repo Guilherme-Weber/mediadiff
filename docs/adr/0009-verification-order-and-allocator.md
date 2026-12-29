@@ -50,7 +50,16 @@ With 2 GiB for both versions, so that every image is decoded once:
 
 The JSON reports of the four runs are equal in every field.
 
-A simulation of the batches on all 8.5M pairs of the library gives 1.58M decodes instead of 6.9M. The library was not scanned again.
+The [full library](../full-library-scan.md) scanned again with the 1.5.0 build (empty cache, 8.54M candidates):
+
+| | 1.4.1 | 1.5.0 |
+| --- | ---: | ---: |
+| Verification | 4 h 12 min | **2 h 07 min** |
+| Whole scan | 5 h 38 min | **3 h 24 min** |
+| Decodes in verification | 6.9M | 1.59M |
+| Peak working set | 13.4 GiB | 17.4 GiB |
+
+The larger budget and the allocator cost memory: the peak is 4 GiB higher. That fits the 32 GB machine it ran on; a 16 GB one was not tried.
 
 ## Rejected
 
