@@ -1,6 +1,6 @@
 # Pending items
 
-Updated: 2026-12-27 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
+Updated: 2026-12-29 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
 
 ## Shipped through `v1.2.0`
 
@@ -23,6 +23,7 @@ Updated: 2026-12-27 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 - [x] Stages 2 to 4 on the full 1.17M-image library: 5 h 38 min, 13.4 GiB of memory at most ([full-library-scan.md](full-library-scan.md)).
 - [x] Green accepted pictures with a small local difference; it now checks the worst pixel, border included ([ADR 0007](adr/0007-green-checks-the-worst-pixel.md)).
 - [x] That scan gave 8.08M yellow alerts, shown as 3.73M groups; the scan now keeps review sets: 1.13M alerts, 284k groups ([ADR 0008](adr/0008-yellow-review-sets.md)).
-- [ ] 284k groups are still too many to go through one by one: order or fold them by folder.
-- [x] Verification was 75% of that scan: each thumbnail was decoded about 8 times and threads waited for each other. It is now 1.5 to 2.5 times as fast with the same verdicts ([ADR 0009](adr/0009-verification-order-and-allocator.md)); the full library was not scanned again.
+- [ ] 286k groups are still too many to go through one by one: order or fold them by folder.
+- [ ] Verification peaked at 17.4 GiB on the full library, 4 GiB above 1.4.1, in one short spike: find what allocates it.
+- [x] Verification was 75% of that scan: each thumbnail was decoded about 8 times and threads waited for each other. It is now 1.5 to 2.5 times as fast with the same verdicts ([ADR 0009](adr/0009-verification-order-and-allocator.md)). The full library went from 5 h 38 min to 3 h 24 min ([full-library-scan.md](full-library-scan.md#again-with-150)).
 - [ ] Remove the `RUSTSEC-2026-0724` exception (`zbus`, Linux-only, not in the Windows build) from `.cargo/audit.toml` once no `zbus` older than 6.9.0 is in `Cargo.lock`. Version 5 comes from `atspi` through `gpui-kit` and has no fix yet.

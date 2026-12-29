@@ -12,7 +12,7 @@ The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 ### Changed
 
 - **Far fewer groups to review in large sets of near-equal images ([ADR 0008](docs/adr/0008-yellow-review-sets.md)).** The scan keeps the review groups and the closest match of every image, and only counts the pairs that link two images already on review. On a library of 1.17M images, the queues go from 3.7M groups to 284k, and no image leaves the review. It applies to new scans.
-- **Visual verification is about twice as fast ([ADR 0009](docs/adr/0009-verification-order-and-allocator.md)).** Linked images are compared together, so each file is read and decoded fewer times, and the threads no longer wait for each other. 355,688 pairs of a real library go from 24 to 10 minutes, with the same result. The default memory for thumbnails (`--thumb-cache-mib`) goes from 512 MiB to 2 GiB.
+- **Visual verification is about twice as fast ([ADR 0009](docs/adr/0009-verification-order-and-allocator.md)).** Linked images are compared together, so each file is read and decoded fewer times, and the threads no longer wait for each other. A full scan of 1.17M images goes from 5 h 38 min to 3 h 24 min. The default memory for thumbnails (`--thumb-cache-mib`) goes from 512 MiB to 2 GiB, and the peak of that scan from 13.4 to 17.4 GiB; `--thumb-cache-mib 512` brings back the old limit.
 
 ### Fixed
 

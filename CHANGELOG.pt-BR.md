@@ -12,7 +12,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 ### Alterado
 
 - **Muito menos grupos para revisar em conjuntos grandes de imagens quase iguais ([ADR 0008](docs/adr/0008-yellow-review-sets.md)).** A varredura guarda os grupos de revisão e a correspondência mais próxima de cada imagem, e só conta os pares que ligam duas imagens que já estão em revisão. Em uma biblioteca de 1,17 milhão de imagens, as filas vão de 3,7 milhões de grupos para 284 mil, e nenhuma imagem sai da revisão. Vale para varreduras novas.
-- **A verificação visual ficou cerca de duas vezes mais rápida ([ADR 0009](docs/adr/0009-verification-order-and-allocator.md)).** Imagens ligadas entre si são comparadas juntas, então cada arquivo é lido e decodificado menos vezes, e as threads não esperam mais umas pelas outras. 355.688 pares de uma biblioteca real vão de 24 para 10 minutos, com o mesmo resultado. A memória padrão para miniaturas (`--thumb-cache-mib`) passa de 512 MiB para 2 GiB.
+- **A verificação visual ficou cerca de duas vezes mais rápida ([ADR 0009](docs/adr/0009-verification-order-and-allocator.md)).** Imagens ligadas entre si são comparadas juntas, então cada arquivo é lido e decodificado menos vezes, e as threads não esperam mais umas pelas outras. Uma varredura completa de 1,17 milhão de imagens vai de 5 h 38 min para 3 h 24 min. A memória padrão para miniaturas (`--thumb-cache-mib`) passa de 512 MiB para 2 GiB, e o pico dessa varredura, de 13,4 para 17,4 GiB; `--thumb-cache-mib 512` traz de volta o limite antigo.
 
 ### Corrigido
 
