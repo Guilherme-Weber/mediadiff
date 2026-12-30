@@ -17,4 +17,9 @@ ignore = [
     # and the Windows build has neither (`cargo tree -i zbus@<version> --target x86_64-pc-windows-msvc`
     # is empty). Fixed in 6.9.0; no fix for 5.x. Remove once no zbus older than 6.9.0 is locked.
     "RUSTSEC-2026-0724",
+    # Same case (medium, Linux only, absent from the Windows build): zbus 5.19.0 and 6.6.0, and
+    # zvariant 5.15.1. Fixed in zbus 5.19.2 and 6.10.0 and zvariant 5.15.2, all of 2026-12-29: update
+    # and remove these two once those versions are 7 days old (2027-01-05).
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
 ]
