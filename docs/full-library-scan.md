@@ -1,6 +1,6 @@
 # Stages 1 to 4 on the full library
 
-Date: 2026-12-27, repeated with 1.5.0 on 2026-12-29 ([below](#again-with-150)). `mediadiff scan` 1.4.1 with an empty cache and default options, read-only, over the
+Date: 2026-12-27, repeated with 1.5.0 on 2026-12-29 ([below](#again-with-150)) and with 1.5.1 on 2026-12-30 ([below](#again-with-151)). `mediadiff scan` 1.4.1 with an empty cache and default options, read-only, over the
 1.32M-file library of [stage1-scan](stage1-scan.md) (Storage Space of 5 HDDs). Ryzen 7 5700X3D,
 RTX 5070 Ti, 32 GB RAM. Memory was sampled every 10 s.
 
@@ -78,4 +78,35 @@ reading too. An RGBA PNG is no longer copied. Verification of saved pairs from t
 | 202 images of 32 MP or more | 10.5 and 10.8 GiB | **4.3 and 5.0 GiB** | 20.7 and 21.0 s | 21.3 and 21.0 s |
 
 The verdicts are equal. Whole scans of two ordinary folders (3,547 and 3,947 images, 4 to 5 MP on average) take the same time
-as with 1.5.0 and find the same pairs and groups. The full library was not scanned again with this change.
+as with 1.5.0 and find the same pairs and groups.
+
+## Again with 1.5.1
+
+Date: 2026-12-30. Same machine, library (5 more files), options and empty cache, with the installed 1.5.1.
+
+| Step | 1.5.0 | 1.5.1 | Peak working set, 1.5.0 | Peak working set, 1.5.1 |
+| --- | ---: | ---: | ---: | ---: |
+| Reading, decoding, embedding | 3,553 s | 3,570 s | 10.1 GiB | **7.2 GiB** |
+| Neighbor search and pHash candidates | 1,008 s | 1,006 s | 7.4 GiB | 7.6 GiB |
+| Verifying 8.54M candidates | 7,616 s | 7,510 s | 17.4 GiB | **13.6 GiB** |
+| Grouping (its time is part of the verification) | | about 20 s | 16.1 GiB | **20.0 GiB** |
+| **Total** | 12,253 s | **12,164 s (3 h 23 min)** | 17.4 GiB | 20.0 GiB |
+
+- **The result is the same.** The 158,182 green groups are equal member by member. 1,146,783 of the 1.15M yellow alerts
+  are the same pairs; 146 left and 152 came, most likely from the new files and the last digit of the cosine, which
+  changes between runs and decides ties.
+- **The 2 GiB limit works**: reading and verification peak 3 to 4 GiB lower, in the same time.
+- **The peak of the scan was somewhere else.** For about 10 s after the last pair, grouping copied all 8.4M alerts, and only
+  then dropped the 7.0M that no review set needs. 1.5.0 did the same: a sample every 10 s can miss the top, so
+  its 16.1 GiB is a lower bound.
+
+Grouping now works on references and copies only the alerts it reports. On the 8.08M alerts of the 1.4.1 scan, alone in a
+process, with an equal result (also with `--all-alerts`):
+
+| | Before | After |
+| --- | ---: | ---: |
+| Memory added by grouping | 8.1 GiB | **0.9 GiB** |
+| Time | 21.0 s | 16.0 s |
+
+The verdicts are also sorted in place, without a buffer of half their size (about 1.2 GiB). The full library was not
+scanned again with these two changes.
