@@ -1,6 +1,6 @@
 # Pending items
 
-Updated: 2026-12-29 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
+Updated: 2026-12-30 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md)).
 
 ## Shipped through `v1.2.0`
 
@@ -24,7 +24,8 @@ Updated: 2026-12-29 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 - [x] Green accepted pictures with a small local difference; it now checks the worst pixel, border included ([ADR 0007](adr/0007-green-checks-the-worst-pixel.md)).
 - [x] That scan gave 8.08M yellow alerts, shown as 3.73M groups; the scan now keeps review sets: 1.13M alerts, 284k groups ([ADR 0008](adr/0008-yellow-review-sets.md)).
 - [ ] 286k groups are still too many to go through one by one: order or fold them by folder.
-- [x] Verification peaked at 17.4 GiB on the full library, in short spikes: 16 threads each opened a large image (about 0.5 GB for a 64 MP PNG), and only the bytes of the files were bounded. All open images now share 2 GiB ([full-library-scan.md](full-library-scan.md#where-the-memory-peak-came-from)). Measured on sets of large images; the full library was not scanned again.
+- [x] Verification peaked at 17.4 GiB on the full library, in short spikes: 16 threads each opened a large image (about 0.5 GB for a 64 MP PNG), and only the bytes of the files were bounded. All open images now share 2 GiB ([full-library-scan.md](full-library-scan.md#where-the-memory-peak-came-from)). On the full library, verification now peaks at 13.6 GiB.
+- [x] That scan still peaked at 20.0 GiB for about 10 s: grouping copied all 8.4M alerts before dropping most of them. It now copies only the ones it reports: 0.9 GiB instead of 8.1 ([full-library-scan.md](full-library-scan.md#again-with-151)). The full library was not scanned again with this change.
 - [x] Verification was 75% of that scan: each thumbnail was decoded about 8 times and threads waited for each other. It is now 1.5 to 2.5 times as fast with the same verdicts ([ADR 0009](adr/0009-verification-order-and-allocator.md)). The full library went from 5 h 38 min to 3 h 24 min ([full-library-scan.md](full-library-scan.md#again-with-150)).
 - [x] A session saved before 1.4.2 keeps its wrong Green groups: the app warns, and bulk commands skip its re-encoded groups.
 - [x] The installed app did not find the CUDA libraries of the local AI. With them, the search over the 652,835 embeddings of the full library takes 42 s; DirectML takes 201 s for 200,000.

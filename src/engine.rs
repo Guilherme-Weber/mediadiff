@@ -177,7 +177,7 @@ impl Default for Stage3Options<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stage4Options {
     pub verify: VerifyOptions,
-    /// Report every Yellow alert, also those [`groups::keep_review_sets`] would drop.
+    /// Report every Yellow alert, also those that no review set needs (ADR 0008).
     pub all_alerts: bool,
 }
 
@@ -1252,10 +1252,12 @@ fn run_stage4_verify_and_group<F: FsView + Opener>(
             kinds_by_hash.iter().map(|(&h, &(_, sz))| (h, sz)).collect();
         let contents =
             groups::collect_content_meta(&report.grouping, &features_ref, &kind_only, &size_only);
-        let mut grouped = groups::build_groups(&contents, &report.same_pixels, &v_out.verdicts);
-        if !s4.all_alerts {
-            groups::keep_review_sets(&mut grouped);
-        }
+        let grouped = groups::build_groups(
+            &contents,
+            &report.same_pixels,
+            &v_out.verdicts,
+            s4.all_alerts,
+        );
         report.stats.groups = grouped.stats;
         report.green_groups = grouped.green_groups;
         report.yellow_alerts = grouped.yellow_alerts;

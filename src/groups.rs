@@ -215,7 +215,7 @@ pub struct GroupStats {
     pub yellow_alerts: u64,
     pub yellow_edited: u64,
     pub yellow_similar: u64,
-    /// Alerts dropped by [`keep_review_sets`].
+    /// Alerts dropped by `keep_review_sets`.
     pub yellow_omitted: u64,
 }
 
@@ -259,12 +259,14 @@ impl UnionFind {
 }
 
 /// Builds deterministic, non-chaining [`GreenGroup`]s and separate [`YellowAlert`]s from Stage 1
-/// exact copies, Stage 2 `same_pixels` groups, and Stage 4 verified [`PairVerdict`]s.
+/// exact copies, Stage 2 `same_pixels` groups, and Stage 4 verified [`PairVerdict`]s. Without
+/// `all_alerts`, only the alerts of `keep_review_sets` are reported.
 #[must_use]
 pub fn build_groups(
     contents: &HashMap<[u8; 32], ContentMeta>,
     same_pixels: &[SamePixelsGroup],
     verdicts: &[PairVerdict],
+    all_alerts: bool,
 ) -> GroupOutcome {
     // 0. Canonical list of all distinct content hashes (sorted for full determinism).
     let mut all_hashes: Vec<[u8; 32]> = contents.keys().copied().collect();
@@ -495,7 +497,9 @@ pub fn build_groups(
     //    copies already inside the same GreenGroup never emit duplicate Yellow alerts against
     //    the same third image; prefers the Green group's highest-quality anchor copy.
     type EntityId = (bool, usize);
-    let mut yellow_by_entity_pair: BTreeMap<(EntityId, EntityId), (u8, YellowAlert)> =
+    // Verdicts are borrowed until the alerts to report are known: a full library has millions, and
+    // copying them all took 8 GiB.
+    let mut yellow_by_entity_pair: BTreeMap<(EntityId, EntityId), (u8, &PairVerdict)> =
         BTreeMap::new();
 
     for v in verdicts {
@@ -524,72 +528,30 @@ pub fn build_groups(
         let entity_key = if ea < eb { (ea, eb) } else { (eb, ea) };
         let anchor_score = u8::from(assigned_group[ca].is_none() || is_group_anchor[ca])
             + u8::from(assigned_group[cb].is_none() || is_group_anchor[cb]);
-        let alert = if v.certainty == Certainty::Yellow {
-            Some(YellowAlert {
-                id: 0,
-                class: v.class,
-                hash_a: v.hash_a,
-                hash_b: v.hash_b,
-                rep_a: Arc::clone(&v.rep_a),
-                rep_b: Arc::clone(&v.rep_b),
-                orient: v.orient,
-                blocking_attrs: v.blocking_attrs.clone(),
-                sscd_cosine: v.sscd_cosine,
-                sscd_csls: v.sscd_csls,
-                phash_best8: v.phash_best8,
-                frame: v.frame,
-                crop: v.crop,
-                geom: v.geom,
-                reasons: v.reasons.clone(),
-                from_unmerged_green: false,
-            })
-        } else if v.class == PairClass::Reencoded && !used_green_edges.contains(&class_key) {
-            let mut reasons = v.reasons.clone();
-            reasons.push("non_chained_green_link".into());
-            Some(YellowAlert {
-                id: 0,
-                class: PairClass::Edited,
-                hash_a: v.hash_a,
-                hash_b: v.hash_b,
-                rep_a: Arc::clone(&v.rep_a),
-                rep_b: Arc::clone(&v.rep_b),
-                orient: v.orient,
-                blocking_attrs: v.blocking_attrs.clone(),
-                sscd_cosine: v.sscd_cosine,
-                sscd_csls: v.sscd_csls,
-                phash_best8: v.phash_best8,
-                frame: v.frame,
-                crop: v.crop,
-                geom: v.geom,
-                reasons,
-                from_unmerged_green: true,
-            })
-        } else {
-            None
-        };
-        if let Some(cand) = alert {
+        if v.certainty == Certainty::Yellow
+            || (v.class == PairClass::Reencoded && !used_green_edges.contains(&class_key))
+        {
             yellow_by_entity_pair
                 .entry(entity_key)
-                .and_modify(|(best_score, existing)| {
-                    if anchor_score > *best_score
-                        || (anchor_score == *best_score && better_yellow_alert(&cand, existing))
+                .and_modify(|best| {
+                    if anchor_score > best.0
+                        || (anchor_score == best.0 && better_yellow_alert(v, best.1))
                     {
-                        *best_score = anchor_score;
-                        *existing = cand.clone();
+                        *best = (anchor_score, v);
                     }
                 })
-                .or_insert((anchor_score, cand));
+                .or_insert((anchor_score, v));
         }
     }
-    let mut yellow_alerts: Vec<YellowAlert> = yellow_by_entity_pair
+    let mut alerts: Vec<&PairVerdict> = yellow_by_entity_pair
         .into_values()
-        .map(|(_, alert)| alert)
+        .map(|(_, v)| v)
         .collect();
 
     // Deterministic sort of yellow alerts: Edited before Similar, then descending SSCD cosine.
-    yellow_alerts.sort_by(|a, b| {
-        a.class
-            .cmp(&b.class)
+    alerts.sort_by(|a, b| {
+        alert_class(a)
+            .cmp(&alert_class(b))
             .then_with(|| {
                 let ca = a.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
                 let cb = b.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
@@ -599,12 +561,19 @@ pub fn build_groups(
             .then_with(|| a.hash_a.cmp(&b.hash_a))
             .then_with(|| a.hash_b.cmp(&b.hash_b))
     });
-    for (i, y) in yellow_alerts.iter_mut().enumerate() {
-        y.id = (i + 1) as u64;
+    let found = alerts.len();
+    if !all_alerts {
+        keep_review_sets(&mut alerts);
     }
+    let yellow_alerts: Vec<YellowAlert> = alerts
+        .iter()
+        .enumerate()
+        .map(|(i, v)| yellow_alert((i + 1) as u64, v))
+        .collect();
 
     let mut stats = GroupStats {
         green_groups: green_groups.len() as u64,
+        yellow_omitted: (found - yellow_alerts.len()) as u64,
         ..GroupStats::default()
     };
     for g in &green_groups {
@@ -636,6 +605,40 @@ impl GroupStats {
     }
 }
 
+/// A Green link left out of the groups (it would chain two of them) is reported as Edited.
+fn alert_class(v: &PairVerdict) -> PairClass {
+    match v.class {
+        PairClass::Reencoded => PairClass::Edited,
+        class => class,
+    }
+}
+
+fn yellow_alert(id: u64, v: &PairVerdict) -> YellowAlert {
+    let from_unmerged_green = v.class == PairClass::Reencoded;
+    let mut reasons = v.reasons.clone();
+    if from_unmerged_green {
+        reasons.push("non_chained_green_link".into());
+    }
+    YellowAlert {
+        id,
+        class: alert_class(v),
+        hash_a: v.hash_a,
+        hash_b: v.hash_b,
+        rep_a: Arc::clone(&v.rep_a),
+        rep_b: Arc::clone(&v.rep_b),
+        orient: v.orient,
+        blocking_attrs: v.blocking_attrs.clone(),
+        sscd_cosine: v.sscd_cosine,
+        sscd_csls: v.sscd_csls,
+        phash_best8: v.phash_best8,
+        frame: v.frame,
+        crop: v.crop,
+        geom: v.geom,
+        reasons,
+        from_unmerged_green,
+    }
+}
+
 /// Drops the Variant and Similar alerts that a review does not need (ADR 0008). In a set of
 /// near-equal images almost every pair is an alert. Kept, per queue:
 /// - the pairs that make up the review sets of [`crate::sets::stars`];
@@ -644,26 +647,25 @@ impl GroupStats {
 /// Near-identical alerts, unmerged green links and pairs as close in pixels as a Green one (a rotated
 /// copy, whose cosine is low) always stay. The rest only links two images that are both still on
 /// review, and is counted in [`GroupStats::yellow_omitted`].
-pub fn keep_review_sets(out: &mut GroupOutcome) {
-    let alerts = &out.yellow_alerts;
+fn keep_review_sets(alerts: &mut Vec<&PairVerdict>) {
     let mut keep: Vec<bool> = alerts
         .iter()
         .map(|y| {
             y.class == PairClass::NearIdentical
-                || y.from_unmerged_green
+                || y.class == PairClass::Reencoded
                 || y.frame
                     .is_some_and(|m| m.cell_err <= crate::verify::DEFAULT_GREEN_CELL_ERR)
         })
         .collect();
     for similar in [false, true] {
         let queue: Vec<usize> = (0..alerts.len())
-            .filter(|&i| match alerts[i].class {
+            .filter(|&i| match alert_class(alerts[i]) {
                 PairClass::NearIdentical => false,
                 class => (class == PairClass::Similar) == similar,
             })
             .collect();
         let ids = crate::sets::number(queue.iter().flat_map(|&i| {
-            let y = &alerts[i];
+            let y = alerts[i];
             [(y.hash_a, &*y.rep_a), (y.hash_b, &*y.rep_b)]
         }));
         let pairs: Vec<(u32, u32)> = queue
@@ -683,14 +685,8 @@ pub fn keep_review_sets(out: &mut GroupOutcome) {
             }
         }
     }
-    let before = out.yellow_alerts.len();
     let mut kept = keep.into_iter();
-    out.yellow_alerts.retain(|_| kept.next() == Some(true));
-    for (i, y) in out.yellow_alerts.iter_mut().enumerate() {
-        y.id = (i + 1) as u64;
-    }
-    out.stats.yellow_omitted = (before - out.yellow_alerts.len()) as u64;
-    out.stats.count_yellow(&out.yellow_alerts);
+    alerts.retain(|_| kept.next() == Some(true));
 }
 
 /// Sorts green groups in canonical review order: highest-certainty tier first
@@ -726,11 +722,11 @@ fn better_green_edge(cand: &PairVerdict, prev: &PairVerdict) -> bool {
 }
 
 /// Deterministic total-order comparison for deduplicating yellow alerts per class pair.
-fn better_yellow_alert(cand: &YellowAlert, prev: &YellowAlert) -> bool {
+fn better_yellow_alert(cand: &PairVerdict, prev: &PairVerdict) -> bool {
     let cos_new = cand.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
     let cos_old = prev.sscd_cosine.unwrap_or(f32::NEG_INFINITY);
-    cand.class
-        .cmp(&prev.class)
+    alert_class(cand)
+        .cmp(&alert_class(prev))
         .then_with(|| cos_old.total_cmp(&cos_new))
         .then_with(|| cand.phash_best8.cmp(&prev.phash_best8))
         .then_with(|| cand.hash_a.cmp(&prev.hash_a))
@@ -872,7 +868,7 @@ mod tests {
             verdict(1, 4, r"F:\a.png", r"F:\d_crop.jpg", PairClass::Edited),
         ];
 
-        let out = build_groups(&contents, &[], &verdicts);
+        let out = build_groups(&contents, &[], &verdicts, true);
         assert_eq!(out.green_groups.len(), 1);
         let g = &out.green_groups[0];
         assert_eq!(g.kind, GreenGroupKind::Reencoded);
@@ -910,7 +906,7 @@ mod tests {
             verdict(1, 3, r"F:\a.png", r"F:\c.webp", PairClass::Reencoded),
             verdict(2, 3, r"F:\b.jpg", r"F:\c.webp", PairClass::Edited),
         ];
-        let res = build_groups(&contents, &[], &verdicts);
+        let res = build_groups(&contents, &[], &verdicts, true);
         assert_eq!(res.green_groups.len(), 1);
         assert_eq!(res.green_groups[0].members.len(), 3);
         assert!(res.yellow_alerts.is_empty());
@@ -967,9 +963,9 @@ mod tests {
                 ));
             }
 
-            let out1 = build_groups(&contents, &[], &verdicts);
+            let out1 = build_groups(&contents, &[], &verdicts, true);
             let reversed: Vec<PairVerdict> = verdicts.into_iter().rev().collect();
-            let out2 = build_groups(&contents, &[], &reversed);
+            let out2 = build_groups(&contents, &[], &reversed, true);
             prop_assert_eq!(&out1.green_groups, &out2.green_groups);
             prop_assert_eq!(&out1.yellow_alerts, &out2.yellow_alerts);
 
@@ -1038,7 +1034,7 @@ mod tests {
                 PairClass::Similar,
             ),
         ];
-        let out = build_groups(&contents, &[], &verdicts);
+        let out = build_groups(&contents, &[], &verdicts, true);
         assert_eq!(out.green_groups.len(), 1);
         assert_eq!(out.yellow_alerts.len(), 1);
         assert_eq!(out.yellow_alerts[0].hash_a, [1; 32]);
@@ -1068,9 +1064,9 @@ mod tests {
             }
         }
         verdicts[5].class = PairClass::NearIdentical;
-        let mut out = build_groups(&contents, &[], &verdicts);
+        let out = build_groups(&contents, &[], &verdicts, true);
         assert_eq!(out.yellow_alerts.len(), 66);
-        keep_review_sets(&mut out);
+        let out = build_groups(&contents, &[], &verdicts, false);
         let n = out.yellow_alerts.len();
         assert!(n <= 1 + 1 + 11 + 12, "{n} alerts kept");
         assert_eq!(out.stats.yellow_omitted as usize, 66 - n);
