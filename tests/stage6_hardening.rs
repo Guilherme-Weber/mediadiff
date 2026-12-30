@@ -189,6 +189,7 @@ fn real_disk_scan_session_folder_preview_move_collision_and_undo() {
     }
     let mut sess = ReviewSession::open(&session_path).unwrap();
     assert_eq!(sess.roots().unwrap(), roots);
+    assert!(!sess.has_old_green_rules(&[]).unwrap());
     let reloaded_greens: Vec<GreenGroup> = sess
         .green_groups()
         .unwrap()

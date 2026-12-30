@@ -11,7 +11,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
 };
 
@@ -22,6 +22,35 @@ use crate::paths::path_key;
 use crate::session::{Decision, YellowCategory};
 
 use super::WorkspaceView;
+
+/// Warning of a session whose re-encoded groups may come from a version before 1.4.2.
+fn old_green_rules_note(view: &WorkspaceView, cx: &Context<WorkspaceView>) -> Option<Div> {
+    if !view.ws.old_green_rules {
+        return None;
+    }
+    let mut text = i18n::labels(view.ws.lang).old_green_rules_note.to_owned();
+    let marked = view.cached_old_discards;
+    if marked > 0 {
+        text.push_str(&if view.ws.lang == Lang::PtBr {
+            format!(" Já marcados para descarte neles: {marked}. Confira antes de aplicar.")
+        } else {
+            format!(" Already marked for disposal in them: {marked}. Check before you apply.")
+        });
+    }
+    let theme = cx.theme();
+    Some(
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(theme.muted)
+            .border_1()
+            .border_color(theme.warning)
+            .text_xs()
+            .text_color(theme.warning)
+            .child(text),
+    )
+}
 
 /// Virtualized left list of confirmed Green duplicate groups (tab 0).
 pub fn render_green_list(
@@ -205,11 +234,13 @@ pub fn render_green_list(
         .w(px(340.0))
         .h_full()
         .p_2()
+        .gap_2()
         .rounded_md()
         .bg(card_bg)
         .border_1()
         .border_color(border)
-        .child(body)
+        .children(old_green_rules_note(view, cx))
+        .child(div().flex_1().min_h_0().child(body))
 }
 
 /// Virtualized left list of the open Yellow queue (tab 1).
@@ -548,15 +579,17 @@ pub fn render_folders_page(
         .min_h_0()
         .gap_2()
         .child(
-            div()
+            v_flex()
                 .w(px(440.0))
                 .h_full()
                 .p_2()
+                .gap_2()
                 .rounded_md()
                 .bg(card_bg)
                 .border_1()
                 .border_color(border)
-                .child(left_panel),
+                .children(old_green_rules_note(view, cx))
+                .child(div().flex_1().min_h_0().child(left_panel)),
         )
         .child(
             v_flex()
