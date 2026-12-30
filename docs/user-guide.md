@@ -79,7 +79,7 @@ mediadiff update [--check]
 | `--all-alerts` | off | Keep every Yellow pair, also those that only link two images already on review. On a large library this can be millions. |
 | `--model <file>` | auto-discover | Explicit path to `sscd_disc_mixup.onnx`. |
 | `--ep <auto\|dml\|cuda\|cpu>` | `auto` | Execution provider for SSCD embeddings. |
-| `--knn-ep <auto\|cuda\|dml\|cpu>` | `auto` | Execution provider for exact `f16` neighbor search. |
+| `--knn-ep <auto\|cuda\|dml\|cpu>` | `auto` | Execution provider for exact `f16` neighbor search. CUDA uses the libraries installed with the local AI (CUDA version) or those in `PATH`. |
 | `--embed-min-side <n>` | `64` | Minimum shorter side in px for SSCD (`0` embeds all). |
 | `--top-k <n>` | `32` | Neighbor candidates per image (`>= 1`). |
 | `--min-cosine <f>` | `0.5` | Minimum SSCD cosine similarity (`0.0` to `1.0`). |

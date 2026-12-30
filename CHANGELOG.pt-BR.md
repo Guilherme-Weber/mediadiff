@@ -8,6 +8,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [V
 ### Corrigido
 
 - **Picos de memória menores ao varrer pastas com imagens muito grandes (`src/decode.rs`).** Até 16 imagens eram abertas ao mesmo tempo sem limite para o tamanho somado. Agora elas dividem 2 GiB. Em 1.275 imagens de 12 megapixels ou mais, o pico vai de 11,3 para 5,9 GiB, com o mesmo resultado.
+- **Sessões de revisão anteriores à 1.4.2 ainda podiam enviar uma imagem diferente à Lixeira em uma ação em massa (`src/session.rs`).** Essas versões podiam juntar imagens diferentes em um grupo “Re-codificada”, e a sessão salva mantém os grupos. O app agora avisa quando a sessão pode ser antiga assim, e **Auto: manter melhor** e **Pasta A × Pasta B** ignoram os grupos “Re-codificada” dela. Marcar um arquivo por vez continua funcionando, e uma nova varredura corrige os grupos.
+- **A busca de vizinhos agora usa CUDA no app instalado (`src/ai.rs`, `src/win.rs`).** As bibliotecas CUDA que vêm com a IA local (versão CUDA do `llama-server`) não eram encontradas, e a busca rodava em DirectML. Em 200 mil imagens, ela vai de 201 s para 7 s. Sem essas bibliotecas, nada muda.
 
 ## [1.5.0] - 2026-12-29
 
