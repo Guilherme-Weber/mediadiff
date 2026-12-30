@@ -3,6 +3,12 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Corrigido
+
+- **Picos de memória menores ao varrer pastas com imagens muito grandes (`src/decode.rs`).** Até 16 imagens eram abertas ao mesmo tempo sem limite para o tamanho somado. Agora elas dividem 2 GiB. Em 1.275 imagens de 12 megapixels ou mais, o pico vai de 11,3 para 5,9 GiB, com o mesmo resultado.
+
 ## [1.5.0] - 2026-12-29
 
 ### Adicionado

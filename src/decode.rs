@@ -38,6 +38,9 @@ pub const MAX_ANIM_TOTAL_PIXELS: u64 = 256_000_000;
 /// Maximum frames decoded from an animation (guards against huge-frame-count 1x1 GIF bombs).
 pub const MAX_ANIM_FRAMES: u32 = 4096;
 
+/// Memory of all images being decoded at the same time, as estimated by [`memory_needed`] (2 GiB).
+pub const DECODE_BUDGET: u64 = 2 << 30;
+
 /// Longest side of the analysis thumbnail (matches spike d `scripts/corpus-eval.py`).
 pub const THUMB_MAX_SIDE: u32 = 512;
 
@@ -176,6 +179,25 @@ pub fn decode_for_verify(
             .unwrap_or_else(|| "decoder panicked".to_owned());
         Err(DecodeSkip::corrupt(msg))
     })
+}
+
+/// Upper estimate of the memory that decoding `data` takes at its peak, from its header. Without a
+/// bound on the sum, 16 threads that each open a 64 MP image take several GiB at once.
+/// `full_jpeg`: [`decode_for_verify`], which does not use the reduced JPEG scales.
+#[must_use]
+pub fn memory_needed(kind: Kind, data: &[u8], full_jpeg: bool) -> u64 {
+    let pixels = header::parse(kind, data).pixels().min(MAX_PIXELS);
+    let full = pixels.min(MAX_FULL_DECODE_PIXELS);
+    match kind {
+        // Coefficients of a progressive file, and the RGBA output.
+        Kind::Jpeg => pixels * 3 + if full_jpeg { full * 4 } else { 0 },
+        // Streamed row by row.
+        Kind::Png if pixels > MAX_FULL_DECODE_PIXELS => 0,
+        // Canvas, frame, and composited frame.
+        Kind::Gif => full * 12,
+        // The decoder's own buffer and the RGBA copy.
+        _ => full * 8,
+    }
 }
 
 /// Decodes a single lightweight preview thumbnail (`<= 512 px` longest side, sRGB, EXIF-oriented)
@@ -644,7 +666,7 @@ fn decode_png_with_opts(
     let info = reader
         .next_frame(&mut raw)
         .map_err(|e| DecodeSkip::corrupt(e.to_string()))?;
-    let raw = &raw[..info.buffer_size()];
+    raw.truncate(info.buffer_size());
     let (rgba, alpha_used) = png_bytes_to_rgba(raw, color_type, w, h)?;
     let (native_w, native_h) = hdr.orientation.apply_dims(w, h);
     let img = apply_orientation(
@@ -884,7 +906,7 @@ fn expand_png_row(
 }
 
 fn png_bytes_to_rgba(
-    raw: &[u8],
+    raw: Vec<u8>,
     color_type: png::ColorType,
     w: u32,
     h: u32,
@@ -893,8 +915,12 @@ fn png_bytes_to_rgba(
         .checked_mul(h as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| DecodeSkip::too_large(w, h, MAX_FULL_DECODE_PIXELS))?;
+    if color_type == png::ColorType::Rgba && raw.len() == total {
+        let alpha_used = raw.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+        return Ok((raw, alpha_used));
+    }
     let mut dst = vec![0u8; total];
-    let alpha_used = expand_png_row(raw, color_type, &mut dst)?;
+    let alpha_used = expand_png_row(&raw, color_type, &mut dst)?;
     Ok((dst, alpha_used))
 }
 
@@ -1489,6 +1515,21 @@ mod tests {
         assert!(!db.features.attrs.alpha_used);
         assert_eq!(dp.features.phash8, db.features.phash8);
         assert_eq!(dp.features.dhash8, db.features.dhash8);
+    }
+
+    #[test]
+    fn memory_estimate_follows_the_pixels_of_the_header() {
+        let png = |w: u32, h: u32| {
+            let mut data = encode_png(1, 1, &[0; 4]);
+            data[16..20].copy_from_slice(&w.to_be_bytes());
+            data[20..24].copy_from_slice(&h.to_be_bytes());
+            memory_needed(Kind::Png, &data, true)
+        };
+        assert_eq!(png(1000, 500), 4_000_000);
+        assert_eq!(png(8000, 8000), MAX_FULL_DECODE_PIXELS * 8);
+        assert_eq!(png(8001, 8000), 0, "streamed");
+        assert!(png(8000, 8000) <= DECODE_BUDGET);
+        assert_eq!(memory_needed(Kind::Png, b"not an image", true), 0);
     }
 
     #[test]
