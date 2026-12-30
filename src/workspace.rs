@@ -18,7 +18,7 @@ use crate::comparer::{CompareMode, ImageLru, ZoomState};
 use crate::decode::RgbaImage;
 use crate::embed::{self, EMBED_MIN_SIDE, EpPreference};
 use crate::engine::{Phase, Progress, ScanJobConfig};
-use crate::groups::{self, GreenGroup, GreenRelation};
+use crate::groups::{self, GreenGroup, GreenGroupKind, GreenRelation};
 use crate::header::CopyMetadata;
 use crate::i18n::{self, Lang};
 use crate::knn::{KnnEpPreference, KnnOptions};
@@ -96,6 +96,8 @@ pub struct LoadedSessionData {
     pub disposed_keys: HashSet<String>,
     pub folder_pairs: Vec<FolderPairSummary>,
     pub batches: Vec<SessionBatch>,
+    /// See [`ReviewWorkspace::old_green_rules`].
+    pub old_green_rules: bool,
 }
 
 /// Flattened physical copy entry for displaying a [`GreenGroup`]'s members.
@@ -225,6 +227,9 @@ pub struct ReviewWorkspace {
     pub disposed_keys: HashSet<String>,
     pub folder_pairs: Vec<FolderPairSummary>,
     pub batches: Vec<SessionBatch>,
+    /// The session has re-encoded groups that may come from a version before 1.4.2: bulk commands
+    /// skip them until a new scan.
+    pub old_green_rules: bool,
 
     pub selected_green: Option<usize>,
     /// Index into `filtered_yellow_indices` for the currently active Yellow group.
@@ -273,6 +278,7 @@ impl ReviewWorkspace {
             disposed_keys: HashSet::new(),
             folder_pairs: Vec::new(),
             batches: Vec::new(),
+            old_green_rules: false,
             selected_green: None,
             selected_yellow: None,
             selected_left_member: 0,
@@ -418,6 +424,7 @@ impl ReviewWorkspace {
     fn apply_snapshot_fields(&mut self, data: LoadedSessionData) {
         self.session_path = Some(data.path);
         self.roots = data.roots;
+        self.old_green_rules = data.old_green_rules;
         self.stored_greens = data.stored_greens;
         self.green_groups = data.green_groups;
         self.yellow_alerts = data.yellow_alerts;
@@ -1003,13 +1010,42 @@ impl ReviewWorkspace {
         Ok(true)
     }
 
+    /// The live green groups that a bulk command may mark.
+    fn bulk_green_groups(&self) -> Vec<GreenGroup> {
+        let mut live = self.live_green_groups();
+        if self.old_green_rules {
+            live.retain(|g| g.kind != GreenGroupKind::Reencoded);
+        }
+        live
+    }
+
+    /// Files already marked `Discard` in the groups that bulk commands skip.
+    #[must_use]
+    pub fn old_group_discards(&self) -> usize {
+        if !self.old_green_rules {
+            return 0;
+        }
+        let old: HashSet<u64> = self
+            .green_groups
+            .iter()
+            .filter(|g| g.kind == GreenGroupKind::Reencoded)
+            .map(|g| g.id)
+            .collect();
+        self.decisions
+            .iter()
+            .filter(|&((gid, pk), &d)| {
+                d == Decision::Discard && old.contains(gid) && !self.disposed_keys.contains(pk)
+            })
+            .count()
+    }
+
     /// Marks the highest-quality live copy as `Keep` and remaining live copies as `Discard`
-    /// across all green groups.
+    /// across the green groups that a bulk command may mark.
     ///
     /// # Errors
     /// Returns an error if persisting the batch decisions to SQLite fails.
     pub fn auto_select_best(&mut self) -> Result<usize, String> {
-        let live = self.live_green_groups();
+        let live = self.bulk_green_groups();
         let rows = session::auto_select(&live, &AutoSelectRule::KeepBestQuality);
         if let Some(sess) = &mut self.session {
             sess.set_decisions_batch(&rows).map_err(|e| e.to_string())?;
@@ -1316,7 +1352,7 @@ impl ReviewWorkspace {
         } else {
             (&fp.folder_b, &fp.folder_a)
         };
-        let live = self.live_green_groups();
+        let live = self.bulk_green_groups();
         let prev = session::preview_folder_rule(&live, keep, disc);
         self.folder_preview = Some(prev);
         self.folder_preview.as_ref()
@@ -2282,7 +2318,19 @@ pub fn load_session_snapshot(
         "Indexando visão Pasta A × Pasta B...",
         "Indexing Folder A × Folder B overview...",
     );
-    let folder_pairs = session::folder_pair_summaries(&green_groups);
+    let old_green_rules = green_groups
+        .iter()
+        .any(|g| g.kind == GreenGroupKind::Reencoded)
+        && sess
+            .has_old_green_rules(&yellow_alerts)
+            .map_err(|e| e.to_string())?;
+    let folder_pairs = if old_green_rules {
+        // Sorted by kind: the groups that a folder rule skips are at the end.
+        let end = green_groups.partition_point(|g| g.kind != GreenGroupKind::Reencoded);
+        session::folder_pair_summaries(&green_groups[..end])
+    } else {
+        session::folder_pair_summaries(&green_groups)
+    };
 
     Ok(LoadedSessionData {
         path: path.to_path_buf(),
@@ -2295,6 +2343,7 @@ pub fn load_session_snapshot(
         disposed_keys,
         folder_pairs,
         batches,
+        old_green_rules,
     })
 }
 
@@ -2813,8 +2862,29 @@ mod tests {
             disposed_keys: HashSet::new(),
             folder_pairs,
             batches: Vec::new(),
+            old_green_rules: false,
         });
         (ws, backend)
+    }
+
+    #[test]
+    fn bulk_commands_skip_reencoded_groups_of_an_old_session() {
+        let (mut ws, _) = make_workspace_with_group();
+        let sess = ReviewSession::in_memory().unwrap();
+        assert!(sess.has_old_green_rules(&[]).unwrap());
+
+        ws.old_green_rules = true;
+        assert_eq!(ws.auto_select_best().unwrap(), 0);
+        assert!(ws.select_folder_pair(0));
+        assert!(ws.folder_preview.as_ref().unwrap().items.is_empty());
+        // One file at a time still works, and the note counts it.
+        ws.select_green(0);
+        ws.set_member_decision(1, Decision::Discard).unwrap();
+        assert_eq!(ws.old_group_discards(), 1);
+
+        ws.old_green_rules = false;
+        assert_eq!(ws.old_group_discards(), 0);
+        assert_eq!(ws.auto_select_best().unwrap(), 2);
     }
 
     #[test]
@@ -3013,6 +3083,7 @@ mod tests {
             disposed_keys: HashSet::new(),
             folder_pairs: Vec::new(),
             batches: Vec::new(),
+            old_green_rules: false,
         });
         assert_eq!(ws.yellow_groups.len(), 2);
         assert_eq!(

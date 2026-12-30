@@ -32,6 +32,10 @@ pub const SESSION_APPLICATION_ID: i64 = 0x6D64_7373;
 /// Session database schema version.
 pub const SESSION_SCHEMA_VERSION: i64 = 1;
 
+/// Version of the rules behind the Green groups, saved with each scan. 2 = the worst pixel is
+/// checked too (ADR 0007, 1.4.2); versions 1.4.2 to 1.5.0 did not save it.
+const GREEN_RULES_VERSION: i64 = 2;
+
 /// Review decision for one physical file inside a [`GreenGroup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -599,9 +603,34 @@ impl ReviewSession {
                 ])?;
             }
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (name, value) VALUES ('green_rules', ?1)",
+            [GREEN_RULES_VERSION],
+        )?;
         tx.commit()?;
         let _ = self.conn.execute_batch("PRAGMA optimize;");
         Ok(())
+    }
+
+    /// True when the Green groups may come from a version before 1.4.2, which could put different
+    /// pictures in a re-encoded group. `alerts` are those of this session: a measured `geom_same`
+    /// also came with 1.4.2. In doubt (no such alert), the session counts as old.
+    ///
+    /// # Errors
+    /// On SQLite error.
+    pub fn has_old_green_rules(&self, alerts: &[StoredYellowAlert]) -> Result<bool, SessionError> {
+        let saved: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'green_rules'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match saved {
+            Some(v) => v < GREEN_RULES_VERSION,
+            None => alerts.iter().all(|a| a.geom_same.is_none()),
+        })
     }
 
     /// Reads the scanned roots recorded in this session.

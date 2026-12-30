@@ -545,10 +545,13 @@ fn build_session(
             .with_memory_pattern(false)?
             .with_parallel_execution(false)?
             .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])?,
-        EmbedBackend::CudaFp32 => builder.with_execution_providers([ort::ep::CUDA::default()
-            .with_tf32(false)
-            .build()
-            .error_on_failure()])?,
+        EmbedBackend::CudaFp32 => {
+            crate::ai::preload_cuda_runtime();
+            builder.with_execution_providers([ort::ep::CUDA::default()
+                .with_tf32(false)
+                .build()
+                .error_on_failure()])?
+        }
         EmbedBackend::Cpu => builder,
     };
     Ok(builder.commit_from_file(model_path)?)

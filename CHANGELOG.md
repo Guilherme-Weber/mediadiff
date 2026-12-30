@@ -3,11 +3,13 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
-## [Unreleased]
+## [1.5.1] - 2026-12-30
 
 ### Fixed
 
 - **Lower memory peaks while scanning folders with very large images (`src/decode.rs`).** Up to 16 images were opened at the same time without a limit on their total size. They now share 2 GiB. On 1,275 images of 12 megapixels or more, the peak goes from 11.3 to 5.9 GiB, with the same result.
+- **Review sessions from before 1.4.2 could still send a different image to the Recycle Bin in a bulk action (`src/session.rs`).** Those versions could put different images in a “Re-encoded” group, and a saved session keeps its groups. The app now warns when a session may be that old, and **Auto: keep best** and **Folder A × Folder B** skip its “Re-encoded” groups. Marking files one at a time still works, and a new scan fixes the groups.
+- **The neighbor search now uses CUDA in the installed app (`src/ai.rs`, `src/win.rs`).** The CUDA libraries that come with the local AI (CUDA version of `llama-server`) were not found, so the search ran on DirectML. On 200,000 images it goes from 201 s to 7 s. Without those libraries, nothing changes.
 
 ## [1.5.0] - 2026-12-29
 

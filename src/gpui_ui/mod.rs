@@ -144,6 +144,7 @@ pub(crate) struct WorkspaceView {
     pub(crate) cached_extra_bytes: u64,
     pub(crate) cached_pending: (u64, u64),
     pub(crate) cached_yellow_pending: (u64, u64),
+    pub(crate) cached_old_discards: usize,
     pub(crate) active_flat_copies: Vec<FlatCopySlot>,
     pub(crate) active_yellow_flat: Vec<FlatCopySlot>,
     pub(crate) _subscriptions: Vec<Subscription>,
@@ -246,6 +247,7 @@ impl WorkspaceView {
             cached_extra_bytes: 0,
             cached_pending: (0, 0),
             cached_yellow_pending: (0, 0),
+            cached_old_discards: 0,
             active_flat_copies: Vec::new(),
             active_yellow_flat: Vec::new(),
             _subscriptions: vec![focus_sub],
@@ -276,6 +278,7 @@ impl WorkspaceView {
             .sum();
         self.cached_pending = self.ws.pending_discard_counts();
         self.cached_yellow_pending = self.ws.pending_yellow_discard_counts();
+        self.cached_old_discards = self.ws.old_group_discards();
     }
 
     pub(crate) fn refresh_active_flat(&mut self) {
@@ -3288,6 +3291,7 @@ mod tests {
                     disposed_keys: HashSet::new(),
                     folder_pairs,
                     batches: Vec::new(),
+                    old_green_rules: false,
                 })
                 .unwrap();
             this.refresh_cached_counts();
