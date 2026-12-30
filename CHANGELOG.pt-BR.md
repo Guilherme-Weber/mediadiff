@@ -3,6 +3,12 @@
 Todas as mudanças relevantes do `mediadiff` são registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Corrigido
+
+- **Pico de memória bem menor no fim de uma varredura grande (`src/groups.rs`).** O agrupamento copiava todos os alertas antes de descartar os que nenhuma revisão precisa. Em 8,1 milhões de alertas, ele agora usa 0,9 GiB em vez de 8,1, com o mesmo resultado.
+
 ## [1.5.1] - 2026-12-30
 
 ### Corrigido

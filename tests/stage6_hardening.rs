@@ -627,10 +627,10 @@ proptest! {
             });
         }
 
-        let out1 = groups::build_groups(&contents, &same_pixels, &verdicts);
+        let out1 = groups::build_groups(&contents, &same_pixels, &verdicts, true);
         let rev_v: Vec<PairVerdict> = verdicts.into_iter().rev().collect();
         let rev_sp: Vec<SamePixelsGroup> = same_pixels.into_iter().rev().collect();
-        let out2 = groups::build_groups(&contents, &rev_sp, &rev_v);
+        let out2 = groups::build_groups(&contents, &rev_sp, &rev_v, true);
         prop_assert_eq!(&out1.green_groups, &out2.green_groups);
         prop_assert_eq!(&out1.yellow_alerts, &out2.yellow_alerts);
 

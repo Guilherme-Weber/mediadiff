@@ -405,8 +405,8 @@ pub fn verify_candidates<F: FsView + Opener>(
         return outcome;
     }
 
-    // Deterministic sort of verdicts.
-    all_verdicts.sort_by(|a, b| {
+    // Deterministic sort of verdicts (in place: each pair is there once, and there can be millions).
+    all_verdicts.sort_unstable_by(|a, b| {
         a.class
             .cmp(&b.class)
             .then_with(|| {

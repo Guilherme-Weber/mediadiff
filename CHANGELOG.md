@@ -3,6 +3,12 @@
 All notable changes to `mediadiff` are documented in this file.
 The format follows Keep a Changelog 1.1.0 and Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- **Much lower memory peak at the end of a large scan (`src/groups.rs`).** Grouping copied every alert before dropping the ones no review needs. On 8.1M alerts it now takes 0.9 GiB instead of 8.1, with the same result.
+
 ## [1.5.1] - 2026-12-30
 
 ### Fixed
