@@ -1,19 +1,21 @@
 //! Windows-only OS helpers that `std` does not expose: directory listings with the file id
 //! of each entry, the volume serial and file id of an open file, and detaching an owned console
-//! window when launched via double-click, and ending a child process together with this one.
+//! window when launched via double-click, ending a child process together with this one, and
+//! loading a library from a full path.
 //!
 //! The `unsafe` calls are `GetFileInformationByHandleEx` (records parsed from plain bytes with
 //! bounds checks in [`parse_extd_dir_info`]), `GetConsoleProcessList`/`FreeConsole` (used only
-//! when this process is the sole owner of its console), and the job object calls.
+//! when this process is the sole owner of its console), the job object calls, and
+//! `LoadLibraryExW`.
 #![expect(
     unsafe_code,
-    reason = "GetFileInformationByHandleEx, GetConsoleProcessList, FreeConsole, and job objects have no safe bindings in std"
+    reason = "GetFileInformationByHandleEx, GetConsoleProcessList, FreeConsole, job objects, and LoadLibraryExW have no safe bindings in std"
 )]
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -32,6 +34,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 
 use crate::scan::{ATTR_DIRECTORY, EntryInfo, EntryKind, FileKey, is_link};
 
@@ -43,6 +46,31 @@ const LIST_BUF_U32: u32 = 64 * 1024;
 /// The listing buffer, aligned for the `LARGE_INTEGER` fields of the records.
 #[repr(C, align(8))]
 struct ListBuf([u8; LIST_BUF]);
+
+/// Loads the library at `path` for the rest of the process. Later loads by file name alone, such
+/// as the imports of another library, then find this one.
+///
+/// # Errors
+/// When `path` is not absolute or Windows refuses the library.
+pub fn preload_library(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` ends in a null and lives past the call; the reserved handle is null. Loading
+    // runs the entry point of a library that the caller trusts. The module is never freed.
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+    };
+    if module.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Puts `child` in a job that Windows ends when the returned handle closes, which also happens
 /// when this process crashes or is killed and no destructor runs.
@@ -391,6 +419,15 @@ mod tests {
         assert_eq!(out[0].mtime, 7);
         assert_eq!(out[0].file_key, Some(FileKey { volume: 42, id: 99 }));
         assert_eq!(out[1].kind, EntryKind::Link);
+    }
+
+    #[test]
+    fn a_library_loads_only_from_a_full_path() {
+        assert!(preload_library(Path::new("version.dll")).is_err());
+        let system =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        preload_library(&system.join("version.dll")).unwrap();
+        assert!(preload_library(&system.join("no-such-library.dll")).is_err());
     }
 
     #[test]

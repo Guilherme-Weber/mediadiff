@@ -683,8 +683,11 @@ fn build_knn_session(
 ) -> Result<Session, KnnError> {
     let builder = Session::builder(env)?.with_optimization_level(GraphOptimizationLevel::Level3)?;
     let mut builder = match backend {
-        KnnBackend::Cuda => builder
-            .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?,
+        KnnBackend::Cuda => {
+            crate::ai::preload_cuda_runtime();
+            builder
+                .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?
+        }
         KnnBackend::DirectMl => builder
             .with_memory_pattern(false)?
             .with_parallel_execution(false)?

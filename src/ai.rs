@@ -390,21 +390,7 @@ pub fn discover_local_vlm(cfg: &AiConfig) -> Option<LocalVlmBundle> {
         });
     }
 
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        roots.push(dir.join("vlm"));
-        roots.push(dir.to_path_buf());
-    }
-    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
-        roots.push(PathBuf::from(la).join("mediadiff").join("vlm"));
-    }
-    if let Some(custom) = std::env::var_os("MEDIADIFF_VLM_DIR") {
-        roots.push(PathBuf::from(custom));
-    }
-
-    for root in roots {
+    for root in vlm_roots() {
         let bin = if root.join("llama-server").join("llama-server.exe").is_file() {
             root.join("llama-server").join("llama-server.exe")
         } else if root.join("llama-server.exe").is_file() {
@@ -426,6 +412,51 @@ pub fn discover_local_vlm(cfg: &AiConfig) -> Option<LocalVlmBundle> {
         }
     }
     None
+}
+
+/// Folders that may hold a portable `llama-server` bundle, in search order.
+fn vlm_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.join("vlm"));
+        roots.push(dir.to_path_buf());
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(la).join("mediadiff").join("vlm"));
+    }
+    if let Some(custom) = std::env::var_os("MEDIADIFF_VLM_DIR") {
+        roots.push(PathBuf::from(custom));
+    }
+    roots
+}
+
+/// The CUDA libraries that ONNX Runtime imports, in load order (the second needs the first).
+#[cfg(windows)]
+const CUDA_RUNTIME: [&str; 2] = ["cublasLt64_13.dll", "cublas64_13.dll"];
+
+/// Loads the CUDA libraries that come with the CUDA build of `llama-server`, once per process, so
+/// that ONNX Runtime finds them. Without them (or on failure) nothing changes: the CUDA session
+/// then reports what is missing.
+pub(crate) fn preload_cuda_runtime() {
+    #[cfg(windows)]
+    {
+        static LOADED: std::sync::Once = std::sync::Once::new();
+        LOADED.call_once(|| {
+            let dir = vlm_roots()
+                .into_iter()
+                .map(|root| root.join("llama-server"))
+                .find(|dir| CUDA_RUNTIME.iter().all(|dll| dir.join(dll).is_file()));
+            if let Some(dir) = dir {
+                for dll in CUDA_RUNTIME {
+                    if crate::win::preload_library(&dir.join(dll)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn find_gguf_pair(dir: &Path) -> Option<(PathBuf, PathBuf)> {
