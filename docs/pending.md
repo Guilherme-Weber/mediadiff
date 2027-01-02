@@ -30,4 +30,4 @@ Updated: 2026-12-30 (review of `v1.3.1`, [review-2026-12.md](review-2026-12.md))
 - [x] A session saved before 1.4.2 keeps its wrong Green groups: the app warns, and bulk commands skip its re-encoded groups.
 - [x] The installed app did not find the CUDA libraries of the local AI. With them, the search over the 652,835 embeddings of the full library takes 42 s; DirectML takes 201 s for 200,000.
 - [ ] Remove the `RUSTSEC-2026-0724` exception (`zbus`, Linux-only, not in the Windows build) from `.cargo/audit.toml` once no `zbus` older than 6.9.0 is in `Cargo.lock`. Version 5 comes from `atspi` through `gpui-kit` and has no fix yet.
-- [ ] From 2027-01-05, update `zbus` to 5.19.2 and 6.10.0 and `zvariant` to 5.15.2, and remove the `RUSTSEC-2026-0740` and `RUSTSEC-2026-0741` exceptions.
+- [ ] From 2027-01-08, update `zbus` to 5.19.3 and 6.12.0, `zvariant` to 5.15.3 and `zgvariant` to 2.1.0, and remove the `RUSTSEC-2026-0740`, `0741`, `0751` and `0752` exceptions.
